@@ -3,7 +3,8 @@
  *
  * Features:
  *   - Full AXP2101 PMIC management (ALDO3 EPD rail, hardware fuel gauge, USB VBUS
- *     charging detection, and deep-sleep rail shutdown for 6-12+ month battery life)
+ *     plug-in wake & charging monitor: Red LED charging, Green LED full, Off unplugged)
+ *   - On-screen top-right "LOW BAT" badge when battery <= 20% (cleared immediately on USB plug-in)
  *   - Browser Web-Serial USB provisioning (zero recompiling per frame!)
  *   - Multi-SSID Wi-Fi priority list (Home Wi-Fi, Phone Hotspot, Family Wi-Fi)
  *   - Van-Life open Wi-Fi opportunism (automatically tries open Wi-Fi when charging
@@ -22,14 +23,16 @@
 #include <WiFiClientSecure.h>
 #include <Wire.h>
 #include <XPowersLib.h>
+#include <driver/rtc_io.h>
 #include <esp_sleep.h>
 #include <vector>
 
 #include "spectra6_epd.h"
 
-static constexpr const char *FW_VERSION = "2.1.0";
+static constexpr const char *FW_VERSION = "2.2.0";
 static constexpr const char *BOARD_ID   = "waveshare-photopainter-73";
 static constexpr int MAX_WIFI_NETS = 5;
+static constexpr int LOW_BATTERY_PCT = 20;
 static constexpr size_t MAX_PHOTOS_LITTLEFS = 56;
 static constexpr size_t MAX_PHOTOS_SDCARD   = 500;
 
@@ -48,6 +51,7 @@ struct FrameConfig {
   String token;
   bool allowOpenWifi = false;
   bool rotate180 = false;  // Set true if keeping Waveshare's inverted stock wood frame mount
+  bool portrait = false;
   int refreshHours = 24;
   bool shuffle = true;
   String pinnedPhotoId;
@@ -58,6 +62,7 @@ struct BatteryReading {
   int mv;
   int pct;
   bool usbCharging;
+  bool isFull;
 };
 
 Preferences prefs;
@@ -164,26 +169,34 @@ void setEpdPower(bool on) {
 }
 
 BatteryReading readBattery() {
-  if (!pmuOk) return {0, 0, false};
+  if (!pmuOk) return {0, 0, false, false};
   int mv = static_cast<int>(pmu.getBattVoltage());
   int pct = static_cast<int>(pmu.getBatteryPercent());
   if (pct < 0 || pct > 100) {
     pct = constrain(map(mv, 3300, 4180, 0, 100), 0, 100);
   }
   bool usb = pmu.isVbusIn();
-  return {mv, pct, usb};
+  bool full = false;
+  if (usb) {
+    auto st = pmu.getChargerStatus();
+    full = (st == XPOWERS_AXP2101_CHG_DONE_STATE) ||
+           (!pmu.isCharging() && (pct >= 98 || mv >= 4150));
+  }
+  return {mv, pct, usb, full};
+}
+
+bool isLowBattery(const BatteryReading &bat) {
+  return !bat.usbCharging && bat.mv > 2500 && bat.pct <= LOW_BATTERY_PCT;
 }
 
 void preparePmuForDeepSleep() {
   if (!pmuOk) return;
   pmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
   pmu.clearIrqStatus();
-  pmu.wakeupControl(XPOWERS_AXP2101_WAKEUP_DC_DLO_SELECT, true);
-  pmu.wakeupControl(XPOWERS_AXP2101_WAKEUP_PWROK_TO_LOW, false);
-  pmu.wakeupControl(XPOWERS_AXP2101_WAKEUP_IRQ_PIN_TO_LOW, true);
+  // Arm VBUS_INSERT_IRQ so plugging in USB-C pulls PIN_PMU_IRQ (GPIO 21) LOW to wake ESP32
+  pmu.enableIRQ(XPOWERS_AXP2101_VBUS_INSERT_IRQ);
   pmu.disableBattVoltageMeasure();
   pmu.disableBattDetection();
-  pmu.enableSleep();
 
   pmu.disableDC2();
   pmu.disableDC3();
@@ -209,6 +222,7 @@ void loadConfig() {
   cfg.token = prefs.getString("token", "");
   cfg.allowOpenWifi = prefs.getBool("open_wifi", false);
   cfg.rotate180 = prefs.getBool("rot180", false);
+  cfg.portrait = prefs.getBool("portrait", false);
   cfg.refreshHours = prefs.getInt("refresh_h", 24);
   cfg.shuffle = prefs.getBool("shuffle", true);
   cfg.pinnedPhotoId = prefs.getString("pinned_id", "");
@@ -230,6 +244,7 @@ void saveConfig() {
   prefs.putString("token", cfg.token);
   prefs.putBool("open_wifi", cfg.allowOpenWifi);
   prefs.putBool("rot180", cfg.rotate180);
+  prefs.putBool("portrait", cfg.portrait);
   prefs.putInt("refresh_h", cfg.refreshHours);
   prefs.putBool("shuffle", cfg.shuffle);
   prefs.putString("pinned_id", cfg.pinnedPhotoId);
@@ -511,6 +526,9 @@ bool syncWithServer(const BatteryReading &bat) {
   if (!frameObj.isNull()) {
     cfg.refreshHours = frameObj["refresh_hours"] | cfg.refreshHours;
     cfg.shuffle = frameObj["shuffle"] | cfg.shuffle;
+    if (!frameObj["orientation"].isNull()) {
+      cfg.portrait = (String(frameObj["orientation"].as<const char *>()) == "portrait");
+    }
     cfg.pinnedPhotoId = frameObj["pinned_photo_id"].isNull()
                             ? ""
                             : String(frameObj["pinned_photo_id"].as<const char *>());
@@ -593,33 +611,47 @@ String pickNextPhotoId() {
   return ids[0];
 }
 
-void showNextCachedPhoto() {
-  String nextId = pickNextPhotoId();
-  if (nextId.isEmpty()) {
-    Serial.println("[display] No cached photos yet.");
-    return;
-  }
+bool renderPhotoById(const String &photoId, bool showLowBat) {
+  if (photoId.isEmpty() || !photoFs->exists(photoPath(photoId))) return false;
+  File f = photoFs->open(photoPath(photoId), FILE_READ);
+  if (!f) return false;
 
-  File f = photoFs->open(photoPath(nextId), FILE_READ);
-  if (!f) return;
-
-  Serial.printf("[display] Powering ALDO3 & rendering %s (rot180=%d)...\n",
-                nextId.c_str(), cfg.rotate180 ? 1 : 0);
+  Serial.printf("[display] Powering ALDO3 & rendering %s (rot180=%d, portrait=%d, lowBat=%d)...\n",
+                photoId.c_str(), cfg.rotate180 ? 1 : 0, cfg.portrait ? 1 : 0, showLowBat ? 1 : 0);
   setEpdPower(true);
   display.begin();
-  bool ok = display.displayBinFile(f, cfg.rotate180);
+  bool ok = display.displayBinFile(f, cfg.rotate180, showLowBat, cfg.portrait);
   f.close();
   display.endAndLowPowerPins();
   setEpdPower(false);
 
   if (ok) {
     prefs.begin("framehub", false);
-    prefs.putString("last_id", nextId);
+    prefs.putString("last_id", photoId);
+    prefs.putBool("low_bat_shown", showLowBat);
     prefs.end();
     Serial.println("[display] Refresh complete!");
   } else {
     Serial.println("[display] Refresh failed or timed out.");
   }
+  return ok;
+}
+
+void showNextCachedPhoto(bool showLowBat) {
+  String nextId = pickNextPhotoId();
+  if (nextId.isEmpty()) {
+    Serial.println("[display] No cached photos yet.");
+    return;
+  }
+  renderPhotoById(nextId, showLowBat);
+}
+
+bool hasPendingPinnedPhoto() {
+  if (cfg.pinnedPhotoId.isEmpty() || !photoFs->exists(photoPath(cfg.pinnedPhotoId))) return false;
+  prefs.begin("framehub", true);
+  String lastPinnedShown = prefs.getString("last_pin", "");
+  prefs.end();
+  return cfg.pinnedPhotoId != lastPinnedShown;
 }
 
 // ---------- Browser Web-Serial USB Provisioning ----------
@@ -680,7 +712,7 @@ void handleSerialCommand(const String &line) {
   if (strcmp(cmd, "sync") == 0) {
     auto bat = readBattery();
     bool synced = syncWithServer(bat);
-    showNextCachedPhoto();
+    showNextCachedPhoto(isLowBattery(bat));
     JsonDocument resp;
     resp["ok"] = synced;
     resp["cached_count"] = static_cast<int>(listCachedPhotoIds().size());
@@ -712,7 +744,7 @@ void runUsbConfigWindow(uint32_t durationMs) {
   }
 }
 
-// ---------- Deep Sleep ----------
+// ---------- Deep Sleep & USB Charging LED Monitor ----------
 
 void goToDeepSleep() {
   uint64_t sleepUs = static_cast<uint64_t>(max(1, cfg.refreshHours)) * 3600ULL * 1000000ULL;
@@ -722,22 +754,113 @@ void goToDeepSleep() {
   setLeds(false, false);
   preparePmuForDeepSleep();
 
-  // Wake on RTC timer OR physical KEY (GPIO4) / BOOT (GPIO0) button press (active LOW)
+  // Wake on RTC timer, KEY (GPIO4) / BOOT (GPIO0) buttons, or AXP2101 VBUS plug-in IRQ (GPIO21)
   esp_sleep_enable_timer_wakeup(sleepUs);
-  uint64_t btnMask = (1ULL << photopainter::PIN_BTN_KEY) | (1ULL << photopainter::PIN_BTN_BOOT);
-  esp_sleep_enable_ext1_wakeup(btnMask, ESP_EXT1_WAKEUP_ANY_LOW);
+  uint64_t wakeMask = (1ULL << photopainter::PIN_BTN_KEY) | (1ULL << photopainter::PIN_BTN_BOOT);
+
+  pinMode(photopainter::PIN_PMU_IRQ, INPUT_PULLUP);
+  rtc_gpio_pullup_en(static_cast<gpio_num_t>(photopainter::PIN_PMU_IRQ));
+  rtc_gpio_pulldown_dis(static_cast<gpio_num_t>(photopainter::PIN_PMU_IRQ));
+  delay(5);
+  if (digitalRead(photopainter::PIN_PMU_IRQ) == HIGH) {
+    wakeMask |= (1ULL << photopainter::PIN_PMU_IRQ);
+  } else {
+    Serial.println("[sleep] PMU IRQ pin is LOW; skipping IRQ ext1 wake to avoid wake loop.");
+  }
+
+  esp_sleep_enable_ext1_wakeup(wakeMask, ESP_EXT1_WAKEUP_ANY_LOW);
   esp_deep_sleep_start();
+}
+
+// Stays awake on USB wall power to drive charging status LEDs without touching the screen:
+//   - Solid RED LED while charging
+//   - Solid GREEN LED when fully charged (ready to unplug)
+//   - Both LEDs OFF immediately when USB-C is unplugged -> enters deep sleep
+void monitorUsbCharging() {
+  Serial.println("[usb] Entering charging monitor (RED=charging, GREEN=full, OFF=unplugged).");
+  uint32_t lastRefreshMs = millis();
+  const uint32_t refreshIntervalMs = static_cast<uint32_t>(max(1, cfg.refreshHours)) * 3600000UL;
+  String line;
+  int unplugStreak = 0;
+
+  while (true) {
+    auto bat = readBattery();
+    if (!bat.usbCharging) {
+      unplugStreak++;
+      if (unplugStreak >= 2) {
+        Serial.printf("[usb] USB unplugged at %d%% (%dmV). Turning LEDs off.\n", bat.pct, bat.mv);
+        setLeds(false, false);
+        // If unplugged early while still <= 20%, restore LOW BAT badge on current photo
+        if (isLowBattery(bat)) {
+          prefs.begin("framehub", true);
+          String lastId = prefs.getString("last_id", "");
+          prefs.end();
+          if (!lastId.isEmpty() && photoFs->exists(photoPath(lastId))) {
+            renderPhotoById(lastId, true);
+          }
+        }
+        return;
+      }
+    } else {
+      unplugStreak = 0;
+      if (bat.isFull) {
+        setLeds(true, false);   // Solid GREEN = full
+      } else {
+        setLeds(false, true);   // Solid RED = charging
+      }
+    }
+
+    // Keep Web-Serial responsive while plugged into a PC
+    while (Serial.available()) {
+      char c = static_cast<char>(Serial.read());
+      if (c == '\n') {
+        line.trim();
+        if (line.length() > 0) handleSerialCommand(line);
+        line = "";
+      } else if (c != '\r') {
+        line += c;
+      }
+    }
+
+    // Allow manual KEY button press to advance photo cleanly while charging
+    if (digitalRead(photopainter::PIN_BTN_KEY) == LOW) {
+      delay(40);
+      if (digitalRead(photopainter::PIN_BTN_KEY) == LOW) {
+        showNextCachedPhoto(false);
+        lastRefreshMs = millis();
+        while (digitalRead(photopainter::PIN_BTN_KEY) == LOW) delay(20);
+      }
+    }
+
+    // If left plugged in continuously, still sync & rotate on schedule
+    if (millis() - lastRefreshMs >= refreshIntervalMs) {
+      bat = readBattery();
+      syncWithServer(bat);
+      showNextCachedPhoto(false);
+      lastRefreshMs = millis();
+    }
+
+    delay(250);
+  }
 }
 
 // ---------- Entry Points ----------
 
 void setup() {
   Serial.begin(115200);
+  rtc_gpio_deinit(static_cast<gpio_num_t>(photopainter::PIN_PMU_IRQ));
   pinMode(photopainter::PIN_BTN_BOOT, INPUT_PULLUP);
   pinMode(photopainter::PIN_BTN_KEY, INPUT_PULLUP);
   setLeds(false, false);
 
+  auto wakeCause = esp_sleep_get_wakeup_cause();
+  uint64_t ext1Status = (wakeCause == ESP_SLEEP_WAKEUP_EXT1) ? esp_sleep_get_ext1_wakeup_status() : 0;
+  bool wokeFromPmuIrq = (ext1Status & (1ULL << photopainter::PIN_PMU_IRQ)) != 0;
+
   pmuOk = initPmu();
+  if (pmuOk) {
+    pmu.clearIrqStatus();
+  }
   initPhotoStorage();
 
   loadConfig();
@@ -749,17 +872,36 @@ void setup() {
     setLeds(true, false);
     runUsbConfigWindow(180000);
     setLeds(false, false);
-  } else if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UNDEFINED || bat.usbCharging) {
+  } else if (wakeCause == ESP_SLEEP_WAKEUP_UNDEFINED || bat.usbCharging) {
     // Give FrameHub browser 4s to connect when plugged into USB-C
     runUsbConfigWindow(4000);
   }
 
   bat = readBattery();
-  Serial.printf("[boot] %s | '%s' | Battery %d%% (%dmV, usb=%d)\n",
-                BOARD_ID, cfg.slug.c_str(), bat.pct, bat.mv, bat.usbCharging ? 1 : 0);
+  Serial.printf("[boot] %s | '%s' | Battery %d%% (%dmV, usb=%d, full=%d, pmuWake=%d)\n",
+                BOARD_ID, cfg.slug.c_str(), bat.pct, bat.mv,
+                bat.usbCharging ? 1 : 0, bat.isFull ? 1 : 0, wokeFromPmuIrq ? 1 : 0);
 
   syncWithServer(bat);
-  showNextCachedPhoto();
+
+  prefs.begin("framehub", true);
+  bool lowBatShown = prefs.getBool("low_bat_shown", false);
+  String lastId = prefs.getString("last_id", "");
+  prefs.end();
+
+  if (bat.usbCharging) {
+    // Plugged into USB-C: remove LOW BAT immediately and stay in LED charging monitor
+    if (hasPendingPinnedPhoto() || lastId.isEmpty() || !wokeFromPmuIrq) {
+      showNextCachedPhoto(false);
+    } else if (lowBatShown && photoFs->exists(photoPath(lastId))) {
+      // Woke directly from USB plug-in with LOW BAT on screen: re-render current photo cleanly
+      renderPhotoById(lastId, false);
+    }
+    monitorUsbCharging();
+  } else {
+    showNextCachedPhoto(isLowBattery(bat));
+  }
+
   goToDeepSleep();
 }
 
