@@ -1,6 +1,6 @@
 # FrameHub — Self-Hosted Spectra 6 E-Ink Photo Server
 
-A lightweight, self-hosted Docker web app for curating separate photo albums for your three 7.3" E Ink Spectra 6 frames (`Dad's Van`, `Mom's Frame`, `In-Laws' Frame`).
+A lightweight, self-hosted Docker web app for curating separate photo albums for multiple 7.3" E Ink Spectra 6 frames (`Living Room`, `Travel Frame`, `Kitchen`, or any custom frames).
 
 ## Highlights
 - **Per-frame albums & multi-frame upload:** Separate feed and Bearer token per frame, with checkboxes to push a family photo to 1, 2, or all 3 frames at once.
@@ -11,7 +11,7 @@ A lightweight, self-hosted Docker web app for curating separate photo albums for
 ## Quick Start (Docker)
 
 ```bash
-cd /home/devin/Projects/e-ink-frames/server
+cd server
 docker compose up -d --build
 ```
 

@@ -1,19 +1,19 @@
-# Spectra 6 E-Ink Photo Frames — Bill of Materials (3 Parent Frames)
+# Spectra 6 E-Ink Photo Frames — Bill of Materials (3 Frames)
 
 **Current Direction:**
-- **3 × 7.3" E Ink Spectra 6 battery-powered ESP32-S3 frames** (low power for months on a charge, ideal for older parents and van life).
+- **3 × 7.3" E Ink Spectra 6 battery-powered ESP32-S3 frames** (low power for months on a charge, ideal for family gifts and travel/van life).
 - **Offline-first caching:** Store a batch of photos locally (microSD card or flash) so the van frame rotates fresh pictures offline for months, and syncs new photos whenever connected to a known Wi-Fi network (phone hotspot, family Wi-Fi, or optional USB-charge open Wi-Fi).
 
 ---
 
-## Option 1 (Recommended for Parents): Turnkey Solid Wood Frame — ~$320–$365 total
+## Option 1 (Recommended): Turnkey Solid Wood Frame — ~$320–$365 total
 Best gift presentation, zero soldering, built-in microSD slot, RTC, and battery management.
 
 | Qty | Item | Est. Price (ea) | Subtotal | Notes / Link |
 |---:|---|---:|---:|---|
 | 3 | **Waveshare ESP32-S3-PhotoPainter 7.3" (With Battery)** | ~$100–$115 | ~$300–$345 | Solid wood frame, 7.3" Spectra 6 E6 screen, ESP32-S3, AXP2101 PMIC, PCF85063 RTC, onboard microSD slot. Make sure to pick the **"with Battery"** SKU (uses MX1.25 2-pin LiPo). [Waveshare](https://www.waveshare.com/esp32-s3-photopainter.htm) / Amazon ASINs: `B0FWRJD8HZ`, `B0G4RJSPJC` |
 | 3 | **MicroSD Cards (16GB or 32GB, FAT32)** | ~$5–$6 | ~$15–$18 | Stores hundreds/thousands of cached photos for offline van-life rotation. |
-| 3 | **USB-C Charging Cables** (optional if parents already have them) | ~$3–$5 | ~$0–$15 | Standard 5V USB-C for occasional recharges every few months. |
+| 3 | **USB-C Charging Cables** *(optional)* | ~$3–$5 | ~$0–$15 | Standard 5V USB-C for occasional recharges every few months. |
 
 **Alternative Turnkey Enclosure:**
 - **Seeed Studio reTerminal E1002** (~$109/ea, ~$327 for 3): Built-in 7.3" Spectra 6, ESP32-S3, 2000mAh battery, and microSD slot in a sleek modern plastic case ([Seeed](https://www.seeedstudio.com/reTerminal-E1002-p-6533.html)). Slightly less "traditional photo frame" look than the PhotoPainter's solid wood frame.

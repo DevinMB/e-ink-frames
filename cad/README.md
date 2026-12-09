@@ -1,6 +1,6 @@
 # 3D-Printable Ornate Filigree Magnetic Frame — Waveshare ESP32-S3-PhotoPainter 7.3"
 
-Parametric, watertight, zero-support STLs sized specifically for your ordered hardware:
+Parametric, watertight, zero-support STLs sized for off-the-shelf hardware:
 - **Electronics:** 3 × Waveshare ESP32-S3-PhotoPainter 7.3" Spectra 6 w/ Battery (`B0FWRJD8HZ`)
 - **Magnets:** 6 × 12mm × 3mm N52 neodymium discs per frame (`B0F4KQZ164`)
 - **Anti-Slip Pads:** 6 × 8.5mm × 2.5mm clear adhesive silicone bumpers (`B073W1B3G1`) — recessed 1.3mm so ~1.2mm grips vertical metal van walls & fridges
@@ -8,13 +8,13 @@ Parametric, watertight, zero-support STLs sized specifically for your ordered ha
 
 ---
 
-## What to Print Right Now (Before Parts Arrive!)
+## What to Print
 
-### Full 3D-Printed Ornate Filigree Magnetic Frame (Print 3× sets)
+### Full 3D-Printed Ornate Filigree Magnetic Frame
 1. **[`stl/filigree_front_bezel.stl`](stl/filigree_front_bezel.stl)** (`208.4 × 144.4 × 12.0 mm`)
    - Print **FACE-UP** (flat rear skirt on build plate — **zero supports**).
    - Recommended: **0.16 mm layer height**, 3 walls, 15% gyroid infill.
-   - Filament: **PETG** for Dad's Van (won't warp in summer van heat!); Silk Gold / Bronze / Wood-Fill PLA or PETG for home frames.
+   - Filament: **PETG** for vehicle/travel frames (won't warp in summer cabin heat!); Silk Gold / Bronze / Wood-Fill PLA or PETG for indoor frames.
    - Features: Baroque corner acanthus rosettes, symmetrical vine scrollwork, inner pearl fillet, exact `159.4 × 95.4 mm` active aperture, `171.1 × 112.1 × 1.9 mm` recessed glass display seat, and 6× M2.5 heat-set insert bosses (`Ø3.65 mm × 5.4 mm`).
 2. **[`stl/photopainter_magnetic_backplate.stl`](stl/photopainter_magnetic_backplate.stl)** (`196.7 × 132.7 × 18.9 mm`)
    - Print **BACK-DOWN** (magnet pockets facing the bed — **zero supports**).
@@ -29,7 +29,7 @@ Parametric, watertight, zero-support STLs sized specifically for your ordered ha
 
 ---
 
-## Pre-Arrival Prep Checklist (You Can Do Today!)
+## Assembly Prep Checklist
 - [ ] Print **1 test set** (`filigree_front_bezel.stl` + `photopainter_magnetic_backplate.stl`) first — verify magnet press-fit (`B0F4KQZ164`), silicone bumper recess (`B073W1B3G1`), and M2.5 insert/screw fit (`B0D3VHXQH5` + `B0B88RFGY9`).
 - [ ] Press 6 × **M2.5 brass heat-set inserts** into the front bezel bosses with a soldering iron (~220°C for PLA / ~250°C for PETG).
 - [ ] Glue 6 × **12mm × 3mm N52 magnets** into the rear pockets with a tiny drop of CA/superglue (align polarities the same way — optional but nice!) and stick 6 × **clear silicone bumpers** into the adjacent recesses.

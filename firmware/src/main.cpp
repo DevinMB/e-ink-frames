@@ -5,7 +5,7 @@
  *   - Full AXP2101 PMIC management (ALDO3 EPD rail, hardware fuel gauge, USB VBUS
  *     charging detection, and deep-sleep rail shutdown for 6-12+ month battery life)
  *   - Browser Web-Serial USB provisioning (zero recompiling per frame!)
- *   - Multi-SSID Wi-Fi priority list (Home Wi-Fi, Dad's Phone Hotspot, Family Wi-Fi)
+ *   - Multi-SSID Wi-Fi priority list (Home Wi-Fi, Phone Hotspot, Family Wi-Fi)
  *   - Van-Life open Wi-Fi opportunism (automatically tries open Wi-Fi when charging
  *     or when saved networks are out of range; safely skips captive portals)
  *   - Offline-first 16MB LittleFS cache (~56 full-res Spectra 6 photos)

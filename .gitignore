@@ -1,6 +1,11 @@
 # Local runtime data & secrets
 .env
+.env.*
 *.env
+*.db
+*.sqlite*
+*.pem
+*.key
 server/data/
 voice-log.md
 
