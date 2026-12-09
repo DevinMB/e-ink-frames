@@ -1,0 +1,766 @@
+/*
+ * FrameHub ESP32-S3 Firmware for Waveshare ESP32-S3-PhotoPainter 7.3" (B0FWRJD8HZ)
+ *
+ * Features:
+ *   - Full AXP2101 PMIC management (ALDO3 EPD rail, hardware fuel gauge, USB VBUS
+ *     charging detection, and deep-sleep rail shutdown for 6-12+ month battery life)
+ *   - Browser Web-Serial USB provisioning (zero recompiling per frame!)
+ *   - Multi-SSID Wi-Fi priority list (Home Wi-Fi, Dad's Phone Hotspot, Family Wi-Fi)
+ *   - Van-Life open Wi-Fi opportunism (automatically tries open Wi-Fi when charging
+ *     or when saved networks are out of range; safely skips captive portals)
+ *   - Offline-first 16MB LittleFS cache (~56 full-res Spectra 6 photos)
+ *   - Optional 180-degree display rotation toggle (stock wood frame vs 3D-printed frame)
+ */
+
+#include <Arduino.h>
+#include <ArduinoJson.h>
+#include <HTTPClient.h>
+#include <LittleFS.h>
+#include <Preferences.h>
+#include <SD_MMC.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <Wire.h>
+#include <XPowersLib.h>
+#include <esp_sleep.h>
+#include <vector>
+
+#include "spectra6_epd.h"
+
+static constexpr const char *FW_VERSION = "2.1.0";
+static constexpr const char *BOARD_ID   = "waveshare-photopainter-73";
+static constexpr int MAX_WIFI_NETS = 5;
+static constexpr size_t MAX_PHOTOS_LITTLEFS = 56;
+static constexpr size_t MAX_PHOTOS_SDCARD   = 500;
+
+FS *photoFs = &LittleFS;
+bool usingSdCard = false;
+size_t maxCachedPhotos = MAX_PHOTOS_LITTLEFS;
+
+struct WifiCred {
+  String ssid;
+  String pass;
+};
+
+struct FrameConfig {
+  String serverUrl;
+  String slug;
+  String token;
+  bool allowOpenWifi = false;
+  bool rotate180 = false;  // Set true if keeping Waveshare's inverted stock wood frame mount
+  int refreshHours = 24;
+  bool shuffle = true;
+  String pinnedPhotoId;
+  std::vector<WifiCred> wifiNets;
+};
+
+struct BatteryReading {
+  int mv;
+  int pct;
+  bool usbCharging;
+};
+
+Preferences prefs;
+FrameConfig cfg;
+XPowersAXP2101 pmu;
+bool pmuOk = false;
+photopainter::Spectra6Display display;
+
+// ---------- Status LEDs (active-low on PhotoPainter) ----------
+
+void setLeds(bool green, bool red) {
+  pinMode(photopainter::PIN_LED_GREEN, OUTPUT);
+  pinMode(photopainter::PIN_LED_RED, OUTPUT);
+  digitalWrite(photopainter::PIN_LED_GREEN, green ? LOW : HIGH);
+  digitalWrite(photopainter::PIN_LED_RED, red ? LOW : HIGH);
+}
+
+// ---------- AXP2101 PMIC Initialization, Telemetry & Ultra-Low-Power Sleep ----------
+
+void recoverI2cBus() {
+  pinMode(photopainter::PIN_I2C_SCL, OUTPUT_OPEN_DRAIN);
+  pinMode(photopainter::PIN_I2C_SDA, OUTPUT_OPEN_DRAIN);
+  digitalWrite(photopainter::PIN_I2C_SDA, HIGH);
+  for (int i = 0; i < 9; i++) {
+    digitalWrite(photopainter::PIN_I2C_SCL, LOW);
+    delayMicroseconds(5);
+    digitalWrite(photopainter::PIN_I2C_SCL, HIGH);
+    delayMicroseconds(5);
+  }
+  // STOP condition
+  digitalWrite(photopainter::PIN_I2C_SDA, LOW);
+  delayMicroseconds(5);
+  digitalWrite(photopainter::PIN_I2C_SCL, HIGH);
+  delayMicroseconds(5);
+  digitalWrite(photopainter::PIN_I2C_SDA, HIGH);
+  delayMicroseconds(5);
+}
+
+bool initPmu() {
+  // Pulse AXP2101 IRQ pin low >16ms to wake PMIC I2C after deep sleep
+  pinMode(photopainter::PIN_PMU_IRQ, OUTPUT);
+  digitalWrite(photopainter::PIN_PMU_IRQ, LOW);
+  delay(100);
+  digitalWrite(photopainter::PIN_PMU_IRQ, HIGH);
+  delay(200);
+  pinMode(photopainter::PIN_PMU_IRQ, INPUT);
+
+  recoverI2cBus();
+  Wire.begin(photopainter::PIN_I2C_SDA, photopainter::PIN_I2C_SCL, 100000);
+
+  if (!pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, photopainter::PIN_I2C_SDA, photopainter::PIN_I2C_SCL)) {
+    Serial.println("[pmu] AXP2101 init failed!");
+    return false;
+  }
+
+  pmu.disableTSPinMeasure();
+  pmu.enableWakeup();
+  pmu.wakeupControl(XPOWERS_AXP2101_WAKEUP_PWROK_TO_LOW, false);
+  pmu.setPowerKeyPressOffTime(XPOWERS_POWEROFF_4S);
+  pmu.setPowerKeyPressOnTime(XPOWERS_POWERON_128MS);
+  pmu.setChargingLedMode(XPOWERS_CHG_LED_OFF);
+  pmu.setChargeTargetVoltage(XPOWERS_AXP2101_CHG_VOL_4V2);
+  pmu.setVbusCurrentLimit(XPOWERS_AXP2101_VBUS_CUR_LIM_500MA);
+  pmu.setChargerConstantCurr(XPOWERS_AXP2101_CHG_CUR_500MA);
+  pmu.setPrechargeCurr(XPOWERS_AXP2101_PRECHARGE_50MA);
+  pmu.setChargerTerminationCurr(XPOWERS_AXP2101_CHG_ITERM_25MA);
+  pmu.setSysPowerDownVoltage(2900);
+
+  // Enable RTC coin/backup battery trickle charge + core 3.3V rails
+  pmu.setButtonBatteryChargeVoltage(3300);
+  pmu.enableButtonBatteryCharge();
+  pmu.setDC1Voltage(3300);
+  pmu.setALDO3Voltage(3300);  // EPD_VCC
+  pmu.setALDO4Voltage(3300);
+  pmu.enableBattVoltageMeasure();
+  pmu.enableBattDetection();
+
+  // Keep unused audio codec rails powered down
+  pmu.disableDC2();
+  pmu.disableDC3();
+  pmu.disableDC4();
+  pmu.disableDC5();
+  pmu.disableALDO1();
+  pmu.disableALDO2();
+  pmu.disableBLDO1();
+  pmu.disableBLDO2();
+  pmu.disableCPUSLDO();
+  pmu.disableDLDO1();
+  pmu.disableDLDO2();
+
+  Serial.println("[pmu] AXP2101 initialized cleanly.");
+  return true;
+}
+
+void setEpdPower(bool on) {
+  if (!pmuOk) return;
+  if (on) {
+    pmu.setALDO3Voltage(3300);
+    pmu.enableALDO3();
+    delay(40);
+  } else {
+    pmu.disableALDO3();
+  }
+}
+
+BatteryReading readBattery() {
+  if (!pmuOk) return {0, 0, false};
+  int mv = static_cast<int>(pmu.getBattVoltage());
+  int pct = static_cast<int>(pmu.getBatteryPercent());
+  if (pct < 0 || pct > 100) {
+    pct = constrain(map(mv, 3300, 4180, 0, 100), 0, 100);
+  }
+  bool usb = pmu.isVbusIn();
+  return {mv, pct, usb};
+}
+
+void preparePmuForDeepSleep() {
+  if (!pmuOk) return;
+  pmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
+  pmu.clearIrqStatus();
+  pmu.wakeupControl(XPOWERS_AXP2101_WAKEUP_DC_DLO_SELECT, true);
+  pmu.wakeupControl(XPOWERS_AXP2101_WAKEUP_PWROK_TO_LOW, false);
+  pmu.wakeupControl(XPOWERS_AXP2101_WAKEUP_IRQ_PIN_TO_LOW, true);
+  pmu.disableBattVoltageMeasure();
+  pmu.disableBattDetection();
+  pmu.enableSleep();
+
+  pmu.disableDC2();
+  pmu.disableDC3();
+  pmu.disableDC4();
+  pmu.disableDC5();
+  pmu.disableALDO1();
+  pmu.disableALDO2();
+  pmu.disableALDO3();
+  pmu.disableALDO4();
+  pmu.disableBLDO1();
+  pmu.disableBLDO2();
+  pmu.disableCPUSLDO();
+  pmu.disableDLDO1();
+  pmu.disableDLDO2();
+}
+
+// ---------- NVS Config Persistence ----------
+
+void loadConfig() {
+  prefs.begin("framehub", true);
+  cfg.serverUrl = prefs.getString("server_url", "");
+  cfg.slug = prefs.getString("slug", "");
+  cfg.token = prefs.getString("token", "");
+  cfg.allowOpenWifi = prefs.getBool("open_wifi", false);
+  cfg.rotate180 = prefs.getBool("rot180", false);
+  cfg.refreshHours = prefs.getInt("refresh_h", 24);
+  cfg.shuffle = prefs.getBool("shuffle", true);
+  cfg.pinnedPhotoId = prefs.getString("pinned_id", "");
+
+  cfg.wifiNets.clear();
+  for (int i = 0; i < MAX_WIFI_NETS; i++) {
+    String s = prefs.getString(("ssid_" + String(i)).c_str(), "");
+    if (s.length() > 0) {
+      cfg.wifiNets.push_back({s, prefs.getString(("pass_" + String(i)).c_str(), "")});
+    }
+  }
+  prefs.end();
+}
+
+void saveConfig() {
+  prefs.begin("framehub", false);
+  prefs.putString("server_url", cfg.serverUrl);
+  prefs.putString("slug", cfg.slug);
+  prefs.putString("token", cfg.token);
+  prefs.putBool("open_wifi", cfg.allowOpenWifi);
+  prefs.putBool("rot180", cfg.rotate180);
+  prefs.putInt("refresh_h", cfg.refreshHours);
+  prefs.putBool("shuffle", cfg.shuffle);
+  prefs.putString("pinned_id", cfg.pinnedPhotoId);
+
+  for (int i = 0; i < MAX_WIFI_NETS; i++) {
+    String sKey = "ssid_" + String(i);
+    String pKey = "pass_" + String(i);
+    if (i < static_cast<int>(cfg.wifiNets.size())) {
+      prefs.putString(sKey.c_str(), cfg.wifiNets[i].ssid);
+      prefs.putString(pKey.c_str(), cfg.wifiNets[i].pass);
+    } else {
+      prefs.remove(sKey.c_str());
+      prefs.remove(pKey.c_str());
+    }
+  }
+  prefs.end();
+}
+
+bool isConfigured() {
+  return cfg.serverUrl.length() > 0 && cfg.slug.length() > 0 && cfg.token.length() > 0;
+}
+
+// ---------- Local Photo Storage (MicroSD SDIO if present, else 16MB LittleFS) ----------
+
+void initPhotoStorage() {
+  // Try 4-bit SDIO microSD card first (gives 500+ offline cached photos for van life!)
+  SD_MMC.setPins(
+      photopainter::PIN_SD_CLK,
+      photopainter::PIN_SD_CMD,
+      photopainter::PIN_SD_D0,
+      photopainter::PIN_SD_D1,
+      photopainter::PIN_SD_D2,
+      photopainter::PIN_SD_D3);
+  if (SD_MMC.begin("/sdcard", false, false, SDMMC_FREQ_DEFAULT)) {
+    if (SD_MMC.cardType() != CARD_NONE) {
+      photoFs = &SD_MMC;
+      usingSdCard = true;
+      maxCachedPhotos = MAX_PHOTOS_SDCARD;
+      if (!photoFs->exists("/photos")) photoFs->mkdir("/photos");
+      Serial.println("[fs] Mounted 4-bit SDIO microSD card (/photos).");
+      return;
+    }
+    SD_MMC.end();
+  }
+
+  // Fallback: 16MB internal LittleFS (~56 full-res Spectra 6 photos, zero SD card required)
+  if (!LittleFS.begin(true)) {
+    Serial.println("[fs] LittleFS mount failed!");
+  }
+  photoFs = &LittleFS;
+  usingSdCard = false;
+  maxCachedPhotos = MAX_PHOTOS_LITTLEFS;
+  if (!photoFs->exists("/photos")) photoFs->mkdir("/photos");
+  Serial.println("[fs] Using internal 16MB LittleFS (/photos).");
+}
+
+std::vector<String> listCachedPhotoIds() {
+  std::vector<String> ids;
+  File dir = photoFs->open("/photos");
+  if (!dir || !dir.isDirectory()) return ids;
+  File entry = dir.openNextFile();
+  while (entry) {
+    if (!entry.isDirectory()) {
+      String name = String(entry.name());
+      int slash = name.lastIndexOf('/');
+      if (slash >= 0) name = name.substring(slash + 1);
+      if (name.endsWith(".bin") && entry.size() == photopainter::E6_BIN_BYTES) {
+        ids.push_back(name.substring(0, name.length() - 4));
+      }
+    }
+    entry = dir.openNextFile();
+  }
+  return ids;
+}
+
+String photoPath(const String &id) {
+  return "/photos/" + id + ".bin";
+}
+
+// ---------- Multi-SSID + Van-Life Open Wi-Fi Connect ----------
+
+bool connectToNetwork(const String &ssid, const String &pass, uint32_t timeoutMs = 10000) {
+  Serial.printf("[wifi] Trying '%s'...\n", ssid.c_str());
+  WiFi.disconnect(true);
+  delay(80);
+  if (pass.length() > 0) {
+    WiFi.begin(ssid.c_str(), pass.c_str());
+  } else {
+    WiFi.begin(ssid.c_str());
+  }
+  uint32_t start = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeoutMs) {
+    delay(200);
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("[wifi] Connected to '%s' (IP %s, RSSI %d)\n",
+                  ssid.c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    return true;
+  }
+  return false;
+}
+
+bool connectWifi(bool usbCharging) {
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(false);
+
+  int found = WiFi.scanNetworks(false, false);
+  if (found <= 0) {
+    Serial.println("[wifi] No networks found.");
+    return false;
+  }
+
+  // 1. Priority pass: known saved networks (Home, Phone Hotspot, Family)
+  for (const auto &cred : cfg.wifiNets) {
+    for (int i = 0; i < found; i++) {
+      if (WiFi.SSID(i) == cred.ssid) {
+        if (connectToNetwork(cred.ssid, cred.pass, 11000)) {
+          WiFi.scanDelete();
+          return true;
+        }
+        break;
+      }
+    }
+  }
+
+  // 2. Van-life opportunism: try open Wi-Fi if enabled (especially great while USB charging!)
+  if (cfg.allowOpenWifi || (cfg.allowOpenWifi && usbCharging)) {
+    Serial.printf("[wifi] Trying open Wi-Fi (usbCharging=%s)...\n", usbCharging ? "yes" : "no");
+    int tried = 0;
+    for (int i = 0; i < found && tried < 3; i++) {
+      if (WiFi.encryptionType(i) == WIFI_AUTH_OPEN && WiFi.RSSI(i) > -82) {
+        tried++;
+        if (connectToNetwork(WiFi.SSID(i), "", 8000)) {
+          WiFi.scanDelete();
+          return true;
+        }
+      }
+    }
+  }
+
+  WiFi.scanDelete();
+  return false;
+}
+
+// ---------- FrameHub HTTP/HTTPS Sync ----------
+
+void beginHttp(HTTPClient &http, WiFiClient &plainClient, WiFiClientSecure &tlsClient, const String &url) {
+  if (url.startsWith("https://")) {
+    tlsClient.setInsecure();
+    http.begin(tlsClient, url);
+  } else {
+    http.begin(plainClient, url);
+  }
+  http.setTimeout(15000);
+  http.addHeader("Authorization", "Bearer " + cfg.token);
+}
+
+bool downloadPhotoBin(const String &photoId) {
+  String url = cfg.serverUrl;
+  while (url.endsWith("/")) url.remove(url.length() - 1);
+  url += "/api/device/" + cfg.slug + "/photos/" + photoId + ".bin";
+
+  WiFiClient plainClient;
+  WiFiClientSecure tlsClient;
+  HTTPClient http;
+  beginHttp(http, plainClient, tlsClient, url);
+
+  int code = http.GET();
+  if (code != 200) {
+    Serial.printf("[sync] Photo %s HTTP %d\n", photoId.c_str(), code);
+    http.end();
+    return false;
+  }
+
+  String tmpPath = "/photos/" + photoId + ".tmp";
+  File f = photoFs->open(tmpPath, FILE_WRITE);
+  if (!f) {
+    http.end();
+    return false;
+  }
+
+  WiFiClient *stream = http.getStreamPtr();
+  uint8_t buf[2048];
+  size_t written = 0;
+  uint32_t lastData = millis();
+
+  while (http.connected() && written < photopainter::E6_BIN_BYTES && (millis() - lastData) < 15000) {
+    size_t avail = stream->available();
+    if (avail > 0) {
+      size_t n = stream->readBytes(buf, min(avail, sizeof(buf)));
+      f.write(buf, n);
+      written += n;
+      lastData = millis();
+    } else {
+      delay(5);
+    }
+  }
+  f.close();
+  http.end();
+
+  if (written == photopainter::E6_BIN_BYTES) {
+    String finalPath = photoPath(photoId);
+    photoFs->remove(finalPath);
+    photoFs->rename(tmpPath, finalPath);
+    Serial.printf("[sync] Cached %s (%u bytes)\n", photoId.c_str(), static_cast<unsigned>(written));
+    return true;
+  }
+
+  photoFs->remove(tmpPath);
+  return false;
+}
+
+void postTelemetry(const BatteryReading &bat, size_t cachedCount, const String &currentPhotoId) {
+  String url = cfg.serverUrl;
+  while (url.endsWith("/")) url.remove(url.length() - 1);
+  url += "/api/device/" + cfg.slug + "/telemetry";
+
+  WiFiClient plainClient;
+  WiFiClientSecure tlsClient;
+  HTTPClient http;
+  beginHttp(http, plainClient, tlsClient, url);
+  http.addHeader("Content-Type", "application/json");
+
+  JsonDocument doc;
+  doc["battery_pct"] = bat.pct;
+  doc["battery_mv"] = bat.mv;
+  doc["rssi"] = WiFi.RSSI();
+  doc["cached_count"] = static_cast<int>(cachedCount);
+  if (currentPhotoId.length() > 0) {
+    doc["current_photo_id"] = currentPhotoId;
+  }
+  String payload;
+  serializeJson(doc, payload);
+
+  int code = http.POST(payload);
+  Serial.printf("[telemetry] POST HTTP %d (bat=%d%%, %dmV, usb=%d, cached=%u)\n",
+                code, bat.pct, bat.mv, bat.usbCharging ? 1 : 0, static_cast<unsigned>(cachedCount));
+  http.end();
+}
+
+bool syncWithServer(const BatteryReading &bat) {
+  if (!isConfigured()) return false;
+  if (!connectWifi(bat.usbCharging)) return false;
+
+  setLeds(true, false);
+
+  String url = cfg.serverUrl;
+  while (url.endsWith("/")) url.remove(url.length() - 1);
+  url += "/api/device/" + cfg.slug + "/manifest";
+
+  WiFiClient plainClient;
+  WiFiClientSecure tlsClient;
+  HTTPClient http;
+  beginHttp(http, plainClient, tlsClient, url);
+
+  int code = http.GET();
+  if (code != 200) {
+    Serial.printf("[sync] Manifest HTTP %d (captive portal or server offline)\n", code);
+    http.end();
+    WiFi.disconnect(true);
+    setLeds(false, true);
+    delay(250);
+    setLeds(false, false);
+    return false;
+  }
+
+  String body = http.getString();
+  http.end();
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) {
+    Serial.println("[sync] Invalid JSON manifest (likely captive portal).");
+    WiFi.disconnect(true);
+    setLeds(false, false);
+    return false;
+  }
+
+  JsonObject frameObj = doc["frame"];
+  if (!frameObj.isNull()) {
+    cfg.refreshHours = frameObj["refresh_hours"] | cfg.refreshHours;
+    cfg.shuffle = frameObj["shuffle"] | cfg.shuffle;
+    cfg.pinnedPhotoId = frameObj["pinned_photo_id"].isNull()
+                            ? ""
+                            : String(frameObj["pinned_photo_id"].as<const char *>());
+    saveConfig();
+  }
+
+  std::vector<String> remoteIds;
+  JsonArray photos = doc["photos"].as<JsonArray>();
+  for (JsonObject p : photos) {
+    if (remoteIds.size() >= maxCachedPhotos) break;
+    const char *id = p["id"];
+    if (id) remoteIds.push_back(String(id));
+  }
+
+  // Prune deleted photos first
+  auto localIds = listCachedPhotoIds();
+  for (const auto &lid : localIds) {
+    bool keep = false;
+    for (const auto &rid : remoteIds) {
+      if (rid == lid) { keep = true; break; }
+    }
+    if (!keep) photoFs->remove(photoPath(lid));
+  }
+
+  // Download missing photos (allow full batch while USB charging, up to 12 on battery)
+  int maxBatch = bat.usbCharging ? static_cast<int>(maxCachedPhotos) : 12;
+  int downloaded = 0;
+  for (const auto &rid : remoteIds) {
+    if (!photoFs->exists(photoPath(rid))) {
+      if (downloadPhotoBin(rid)) downloaded++;
+      if (downloaded >= maxBatch) break;
+    }
+  }
+
+  auto afterIds = listCachedPhotoIds();
+  prefs.begin("framehub", true);
+  String lastShown = prefs.getString("last_id", "");
+  prefs.end();
+  postTelemetry(bat, afterIds.size(), lastShown);
+
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  setLeds(false, false);
+  return true;
+}
+
+// ---------- Pick & Render Next Photo ----------
+
+String pickNextPhotoId() {
+  auto ids = listCachedPhotoIds();
+  if (ids.empty()) return "";
+
+  prefs.begin("framehub", true);
+  String lastShown = prefs.getString("last_id", "");
+  String lastPinnedShown = prefs.getString("last_pin", "");
+  prefs.end();
+
+  if (cfg.pinnedPhotoId.length() > 0 && cfg.pinnedPhotoId != lastPinnedShown) {
+    if (photoFs->exists(photoPath(cfg.pinnedPhotoId))) {
+      prefs.begin("framehub", false);
+      prefs.putString("last_pin", cfg.pinnedPhotoId);
+      prefs.end();
+      return cfg.pinnedPhotoId;
+    }
+  }
+
+  if (ids.size() == 1) return ids[0];
+
+  if (cfg.shuffle) {
+    for (int tries = 0; tries < 6; tries++) {
+      String candidate = ids[esp_random() % ids.size()];
+      if (candidate != lastShown) return candidate;
+    }
+    return ids[0];
+  }
+
+  for (size_t i = 0; i < ids.size(); i++) {
+    if (ids[i] == lastShown) return ids[(i + 1) % ids.size()];
+  }
+  return ids[0];
+}
+
+void showNextCachedPhoto() {
+  String nextId = pickNextPhotoId();
+  if (nextId.isEmpty()) {
+    Serial.println("[display] No cached photos yet.");
+    return;
+  }
+
+  File f = photoFs->open(photoPath(nextId), FILE_READ);
+  if (!f) return;
+
+  Serial.printf("[display] Powering ALDO3 & rendering %s (rot180=%d)...\n",
+                nextId.c_str(), cfg.rotate180 ? 1 : 0);
+  setEpdPower(true);
+  display.begin();
+  bool ok = display.displayBinFile(f, cfg.rotate180);
+  f.close();
+  display.endAndLowPowerPins();
+  setEpdPower(false);
+
+  if (ok) {
+    prefs.begin("framehub", false);
+    prefs.putString("last_id", nextId);
+    prefs.end();
+    Serial.println("[display] Refresh complete!");
+  } else {
+    Serial.println("[display] Refresh failed or timed out.");
+  }
+}
+
+// ---------- Browser Web-Serial USB Provisioning ----------
+
+void handleSerialCommand(const String &line) {
+  JsonDocument doc;
+  if (deserializeJson(doc, line)) return;
+  const char *cmd = doc["cmd"];
+  if (!cmd) return;
+
+  if (strcmp(cmd, "ping") == 0) {
+    auto bat = readBattery();
+    JsonDocument resp;
+    resp["ok"] = true;
+    resp["board"] = BOARD_ID;
+    resp["version"] = FW_VERSION;
+    resp["configured"] = isConfigured();
+    resp["slug"] = cfg.slug;
+    resp["server_url"] = cfg.serverUrl;
+    resp["battery_mv"] = bat.mv;
+    resp["battery_pct"] = bat.pct;
+    resp["usb_charging"] = bat.usbCharging;
+    resp["storage"] = usingSdCard ? "sdcard" : "littlefs";
+    resp["cached_count"] = static_cast<int>(listCachedPhotoIds().size());
+    serializeJson(resp, Serial);
+    Serial.println();
+    return;
+  }
+
+  if (strcmp(cmd, "configure") == 0) {
+    cfg.serverUrl = String(doc["server_url"] | "");
+    cfg.slug = String(doc["slug"] | "");
+    cfg.token = String(doc["token"] | "");
+    cfg.allowOpenWifi = doc["allow_open_wifi"] | false;
+    cfg.rotate180 = doc["rotate_180"] | false;
+    cfg.wifiNets.clear();
+
+    JsonArray nets = doc["wifi"].as<JsonArray>();
+    for (JsonObject n : nets) {
+      if (cfg.wifiNets.size() >= MAX_WIFI_NETS) break;
+      String s = String(n["ssid"] | "");
+      String p = String(n["pass"] | "");
+      if (s.length() > 0) cfg.wifiNets.push_back({s, p});
+    }
+    saveConfig();
+
+    JsonDocument resp;
+    resp["ok"] = true;
+    resp["saved"] = true;
+    resp["board"] = BOARD_ID;
+    resp["slug"] = cfg.slug;
+    resp["wifi_count"] = static_cast<int>(cfg.wifiNets.size());
+    serializeJson(resp, Serial);
+    Serial.println();
+    return;
+  }
+
+  if (strcmp(cmd, "sync") == 0) {
+    auto bat = readBattery();
+    bool synced = syncWithServer(bat);
+    showNextCachedPhoto();
+    JsonDocument resp;
+    resp["ok"] = synced;
+    resp["cached_count"] = static_cast<int>(listCachedPhotoIds().size());
+    serializeJson(resp, Serial);
+    Serial.println();
+    return;
+  }
+}
+
+void runUsbConfigWindow(uint32_t durationMs) {
+  Serial.printf("{\"event\":\"ready\",\"board\":\"%s\",\"version\":\"%s\"}\n", BOARD_ID, FW_VERSION);
+  uint32_t start = millis();
+  String line;
+  while (millis() - start < durationMs) {
+    while (Serial.available()) {
+      char c = static_cast<char>(Serial.read());
+      if (c == '\n') {
+        line.trim();
+        if (line.length() > 0) {
+          handleSerialCommand(line);
+          start = millis();
+        }
+        line = "";
+      } else if (c != '\r') {
+        line += c;
+      }
+    }
+    delay(15);
+  }
+}
+
+// ---------- Deep Sleep ----------
+
+void goToDeepSleep() {
+  uint64_t sleepUs = static_cast<uint64_t>(max(1, cfg.refreshHours)) * 3600ULL * 1000000ULL;
+  Serial.printf("[sleep] Entering ultra-low-power deep sleep for %d hours.\n", cfg.refreshHours);
+  Serial.flush();
+
+  setLeds(false, false);
+  preparePmuForDeepSleep();
+
+  // Wake on RTC timer OR physical KEY (GPIO4) / BOOT (GPIO0) button press (active LOW)
+  esp_sleep_enable_timer_wakeup(sleepUs);
+  uint64_t btnMask = (1ULL << photopainter::PIN_BTN_KEY) | (1ULL << photopainter::PIN_BTN_BOOT);
+  esp_sleep_enable_ext1_wakeup(btnMask, ESP_EXT1_WAKEUP_ANY_LOW);
+  esp_deep_sleep_start();
+}
+
+// ---------- Entry Points ----------
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(photopainter::PIN_BTN_BOOT, INPUT_PULLUP);
+  pinMode(photopainter::PIN_BTN_KEY, INPUT_PULLUP);
+  setLeds(false, false);
+
+  pmuOk = initPmu();
+  initPhotoStorage();
+
+  loadConfig();
+  auto bat = readBattery();
+
+  // Stay awake in USB provisioning mode if unconfigured OR BOOT button held on boot
+  if (!isConfigured() || digitalRead(photopainter::PIN_BTN_BOOT) == LOW) {
+    Serial.println("[boot] Entering USB Web-Serial provisioning mode.");
+    setLeds(true, false);
+    runUsbConfigWindow(180000);
+    setLeds(false, false);
+  } else if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UNDEFINED || bat.usbCharging) {
+    // Give FrameHub browser 4s to connect when plugged into USB-C
+    runUsbConfigWindow(4000);
+  }
+
+  bat = readBattery();
+  Serial.printf("[boot] %s | '%s' | Battery %d%% (%dmV, usb=%d)\n",
+                BOARD_ID, cfg.slug.c_str(), bat.pct, bat.mv, bat.usbCharging ? 1 : 0);
+
+  syncWithServer(bat);
+  showNextCachedPhoto();
+  goToDeepSleep();
+}
+
+void loop() {}

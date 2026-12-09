@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FrameHub — Spectra 6 E-Ink Photo Frames</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Rail (Contra-inspired clean navigation + dark pill primary CTA) -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-top">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <span class="dot d-black"></span>
+            <span class="dot d-red"></span>
+            <span class="dot d-yellow"></span>
+            <span class="dot d-green"></span>
+            <span class="dot d-blue"></span>
+            <span class="dot d-white"></span>
+          </div>
+          <div>
+            <div class="brand-name">FrameHub</div>
+            <div class="brand-sub">Spectra 6 Studio</div>
+          </div>
+        </div>
+
+        <button class="btn-primary-pill btn-full" id="openUploadBtn" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          Upload photo
+        </button>
+      </div>
+
+      <div class="sidebar-section">
+        <div class="sidebar-label-row">
+          <span class="sidebar-label">Parent Frames</span>
+          <button class="icon-text-btn" id="openNewFrameBtn" type="button" title="Add frame">+ New</button>
+        </div>
+        <nav class="frame-nav" id="frameNav" aria-label="Frames"></nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="storage-card" id="sidebarSummary">
+          <div class="storage-row">
+            <span>16MB Flash Budget</span>
+            <span id="sidebarFlashText">0%</span>
+          </div>
+          <div class="storage-bar">
+            <div class="storage-fill" id="sidebarFlashFill" style="width: 0%"></div>
+          </div>
+          <p class="storage-hint" id="sidebarFlashHint">Select a frame to view offline cache</p>
+        </div>
+        <button class="btn-ghost btn-full hidden" id="logoutBtn" type="button" style="margin-top:8px;">Sign out</button>
+      </div>
+    </aside>
+
+    <!-- Mobile Top Bar -->
+    <header class="mobile-bar">
+      <button class="mobile-menu-btn" id="mobileMenuBtn" type="button" aria-label="Open frames menu">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <span class="mobile-title" id="mobileFrameTitle">FrameHub</span>
+      <button class="btn-primary-pill btn-sm" id="mobileUploadBtn" type="button">+ Upload</button>
+    </header>
+    <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
+
+    <!-- Main Gallery Stage -->
+    <main class="main-stage" id="mainStage">
+      <div class="drop-overlay" id="pageDropOverlay">
+        <div class="drop-overlay-inner">
+          <div class="drop-icon">
+            <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          </div>
+          <h2>Drop photo to crop for Spectra 6</h2>
+          <p>JPG, PNG, or WebP — live 6-color e-ink preview opens automatically</p>
+        </div>
+      </div>
+
+      <header class="stage-header">
+        <div class="stage-title-block">
+          <div class="stage-kicker" id="frameSubtitle">Loading frame...</div>
+          <h1 class="stage-title" id="frameTitle">Frames</h1>
+          <div class="telemetry-row" id="telemetryRow"></div>
+        </div>
+
+        <div class="stage-actions">
+          <div class="segmented" role="group" aria-label="Gallery preview mode">
+            <button class="seg-btn active" data-view="eink" type="button">E-Ink Preview</button>
+            <button class="seg-btn" data-view="original" type="button">Original</button>
+          </div>
+          <button class="btn-secondary" id="openFlashBtn" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            Flash via USB
+          </button>
+          <button class="btn-secondary" id="openSettingsBtn" type="button">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            Frame setup
+          </button>
+        </div>
+      </header>
+
+      <!-- Empty State (WeTransfer Albums-inspired warm tactile stack) -->
+      <section class="empty-state hidden" id="emptyState">
+        <div class="polaroid-stack" aria-hidden="true">
+          <div class="mini-print p1"></div>
+          <div class="mini-print p2"></div>
+          <div class="mini-print p3">
+            <span class="mini-print-badge">800 × 480 · E6</span>
+          </div>
+        </div>
+        <h2 class="empty-heading" id="emptyHeading">No photos in this album yet</h2>
+        <p class="empty-copy">
+          Upload a favorite memory, crop it for the 7.3-inch screen, and preview how the six Spectra pigment inks bring it to life.
+        </p>
+        <button class="btn-primary-pill btn-lg" id="emptyUploadBtn" type="button">
+          Upload your first photo
+        </button>
+      </section>
+
+      <!-- Photo Grid -->
+      <section class="photo-grid" id="photoGrid"></section>
+    </main>
+  </div>
+
+  <!-- Upload & Interactive Crop Modal (Workable + Contra + Later inspired) -->
+  <div class="modal-backdrop hidden" id="uploadModal" role="dialog" aria-modal="true" aria-labelledby="uploadModalTitle">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <div>
+          <h2 id="uploadModalTitle">Upload &amp; frame photo</h2>
+          <p class="modal-sub">Drag to reframe, tune pigment balance, and send to one or more parent frames.</p>
+        </div>
+        <button class="icon-close" data-close="uploadModal" type="button" aria-label="Close">✕</button>
+      </div>
+
+      <!-- Step 1: Dropzone (supports 1 photo for custom crop OR many photos for batch upload!) -->
+      <div class="upload-dropzone" id="uploadDropzone">
+        <input type="file" id="fileInput" accept="image/*" multiple hidden />
+        <div class="dropzone-icon">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
+        </div>
+        <h3>Choose photos or drop them here</h3>
+        <p>Pick 1 photo for custom crop &amp; live Spectra 6 preview, or drop a whole batch at once</p>
+        <button class="btn-primary-pill" id="pickFileBtn" type="button">Select photo(s)</button>
+      </div>
+
+      <!-- Step 2B: Multi-Photo Batch Upload Queue -->
+      <div class="batch-studio hidden" id="batchStudio">
+        <div class="studio-toolbar">
+          <div>
+            <strong id="batchCountTitle">0 photos selected</strong>
+            <span class="step-sub" style="margin-left:8px;">Auto-centered &amp; Floyd-Steinberg dithered for Spectra 6</span>
+          </div>
+          <button class="link-btn" id="batchChangeBtn" type="button">Choose different photos</button>
+        </div>
+        <div class="batch-thumbs" id="batchThumbs"></div>
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="batchOrientation">Orientation for batch</label>
+            <select id="batchOrientation">
+              <option value="landscape">Landscape (800×480)</option>
+              <option value="portrait">Portrait (480×800)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Send batch to frame albums</label>
+            <div class="frame-checkboxes" id="batchFrameCheckboxes"></div>
+          </div>
+        </div>
+        <div class="batch-progress hidden" id="batchProgressWrap">
+          <div class="storage-row">
+            <span id="batchProgressLabel">Uploading...</span>
+            <span id="batchProgressPct">0%</span>
+          </div>
+          <div class="storage-bar">
+            <div class="storage-fill" id="batchProgressFill" style="width:0%"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Step 2: Interactive Crop + Live E-Ink Preview Studio -->
+      <div class="studio-layout hidden" id="cropStudio">
+        <div class="studio-left">
+          <div class="studio-toolbar">
+            <div class="orientation-pills" role="group" aria-label="Orientation">
+              <button class="pill-btn active" data-orient="landscape" type="button">
+                <span class="orient-icon orient-land"></span> Landscape 5:3
+              </button>
+              <button class="pill-btn" data-orient="portrait" type="button">
+                <span class="orient-icon orient-port"></span> Portrait 3:5
+              </button>
+            </div>
+            <button class="link-btn" id="changeImageBtn" type="button">Use another image</button>
+          </div>
+
+          <div class="crop-stage" id="cropStage">
+            <canvas id="cropCanvas"></canvas>
+            <div class="crop-grid-overlay" aria-hidden="true"></div>
+            <div class="crop-hint">Drag to pan · Scroll or slide to zoom</div>
+          </div>
+
+          <div class="zoom-row">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
+            <input type="range" id="zoomSlider" min="1" max="3" step="0.01" value="1" aria-label="Zoom" />
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
+          </div>
+
+          <div class="tuning-grid">
+            <label class="tune-item">
+              <span>Brightness <strong id="valBrightness">1.00</strong></span>
+              <input type="range" id="brightnessSlider" min="0.7" max="1.4" step="0.02" value="1.0" />
+            </label>
+            <label class="tune-item">
+              <span>Contrast <strong id="valContrast">1.08</strong></span>
+              <input type="range" id="contrastSlider" min="0.8" max="1.5" step="0.02" value="1.08" />
+            </label>
+            <label class="tune-item">
+              <span>Color Pop <strong id="valSaturation">1.25</strong></span>
+              <input type="range" id="saturationSlider" min="0.6" max="1.9" step="0.05" value="1.25" />
+            </label>
+          </div>
+        </div>
+
+        <div class="studio-right">
+          <div class="preview-header">
+            <span class="preview-label">Live Spectra 6 E-Ink Preview</span>
+            <span class="preview-spec" id="previewDims">800 × 480 · 6 pigments</span>
+          </div>
+
+          <div class="filigree-frame-mockup">
+            <div class="filigree-mat">
+              <canvas id="einkPreviewCanvas"></canvas>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="captionInput">Caption (optional, shown in web gallery)</label>
+            <input type="text" id="captionInput" placeholder="Christmas morning in the living room..." maxlength="140" />
+          </div>
+
+          <div class="form-group">
+            <label>Send to frame albums</label>
+            <div class="frame-checkboxes" id="frameCheckboxes"></div>
+          </div>
+
+          <label class="checkbox-inline">
+            <input type="checkbox" id="pinImmediateCheckbox" />
+            <span>Pin to show first on next wakeup</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button class="btn-ghost" data-close="uploadModal" type="button">Cancel</button>
+        <button class="btn-primary-pill" id="submitUploadBtn" type="button" disabled>Upload to frames</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Photo Lightbox (E-Ink vs Original Inspection) -->
+  <div class="modal-backdrop hidden" id="lightboxModal" role="dialog" aria-modal="true">
+    <div class="modal-card modal-lightbox">
+      <div class="modal-header">
+        <div>
+          <h2 id="lightboxTitle">Photo preview</h2>
+          <p class="modal-sub" id="lightboxMeta"></p>
+        </div>
+        <button class="icon-close" data-close="lightboxModal" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="lightbox-body">
+        <div class="filigree-frame-mockup lightbox-frame">
+          <div class="filigree-mat">
+            <img id="lightboxImg" alt="Photo preview" />
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer lightbox-footer">
+        <div class="segmented" role="group">
+          <button class="seg-btn active" id="lbEinkBtn" type="button">E-Ink Pigment</button>
+          <button class="seg-btn" id="lbOrigBtn" type="button">Original</button>
+        </div>
+        <div class="lightbox-actions">
+          <button class="btn-secondary" id="lbPinBtn" type="button">Pin next</button>
+          <button class="btn-danger" id="lbDeleteBtn" type="button">Delete</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Frame Settings & ESP32 Pairing Drawer -->
+  <div class="drawer-backdrop hidden" id="settingsDrawer" role="dialog" aria-modal="true">
+    <div class="drawer-panel">
+      <div class="modal-header">
+        <div>
+          <h2>Frame setup &amp; pairing</h2>
+          <p class="modal-sub">Configure schedule and connect your XIAO EE04 firmware.</p>
+        </div>
+        <button class="icon-close" data-close="settingsDrawer" type="button" aria-label="Close">✕</button>
+      </div>
+
+      <form id="settingsForm" class="drawer-body">
+        <div class="form-group">
+          <label for="setFrameName">Frame name</label>
+          <input type="text" id="setFrameName" required maxlength="60" />
+        </div>
+        <div class="form-group">
+          <label for="setFrameSubtitle">Location / note</label>
+          <input type="text" id="setFrameSubtitle" maxlength="100" placeholder="e.g. On the road · van wall" />
+        </div>
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="setOrientation">Default orientation</label>
+            <select id="setOrientation">
+              <option value="landscape">Landscape (800×480)</option>
+              <option value="portrait">Portrait (480×800)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="setRefreshHours">Wake &amp; rotate every</label>
+            <select id="setRefreshHours">
+              <option value="6">6 hours</option>
+              <option value="12">12 hours</option>
+              <option value="24">24 hours (daily)</option>
+              <option value="48">48 hours</option>
+              <option value="168">Weekly</option>
+            </select>
+          </div>
+        </div>
+
+        <label class="checkbox-inline">
+          <input type="checkbox" id="setShuffle" />
+          <span>Shuffle cached photos offline</span>
+        </label>
+
+        <hr class="divider" />
+
+        <div class="pairing-box">
+          <div class="pairing-title">ESP32-S3 Device Sync Credentials</div>
+          <div class="form-group">
+            <label>Manifest URL</label>
+            <div class="copy-row">
+              <input type="text" id="pairManifestUrl" readonly />
+              <button class="btn-secondary btn-sm" id="copyUrlBtn" type="button">Copy</button>
+            </div>
+          </div>
+          <div class="form-group">
+            <label>Bearer Token</label>
+            <div class="copy-row">
+              <input type="text" id="pairToken" readonly />
+              <button class="btn-secondary btn-sm" id="copyTokenBtn" type="button">Copy</button>
+            </div>
+          </div>
+          <button class="link-btn danger-link" id="rotateTokenBtn" type="button">Rotate device token</button>
+        </div>
+
+        <div class="drawer-footer">
+          <button class="btn-danger-ghost" id="deleteFrameBtn" type="button">Delete frame</button>
+          <button class="btn-primary-pill" type="submit">Save changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- New Frame Modal -->
+  <div class="modal-backdrop hidden" id="newFrameModal" role="dialog" aria-modal="true">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <h2>Add a new frame</h2>
+          <p class="modal-sub">Each frame gets its own dedicated photo feed and API token.</p>
+        </div>
+        <button class="icon-close" data-close="newFrameModal" type="button" aria-label="Close">✕</button>
+      </div>
+      <form id="newFrameForm" class="modal-form">
+        <div class="form-group">
+          <label for="newFrameName">Name</label>
+          <input type="text" id="newFrameName" required placeholder="e.g. Grandma's Kitchen" maxlength="60" />
+        </div>
+        <div class="form-group">
+          <label for="newFrameSubtitle">Note (optional)</label>
+          <input type="text" id="newFrameSubtitle" placeholder="e.g. Fridge mount · daily refresh" maxlength="100" />
+        </div>
+        <div class="modal-footer">
+          <button class="btn-ghost" data-close="newFrameModal" type="button">Cancel</button>
+          <button class="btn-primary-pill" type="submit">Create frame</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- USB Flash & Wi-Fi Provisioning Modal (ESP Web Tools + Web Serial) -->
+  <div class="modal-backdrop hidden" id="flashModal" role="dialog" aria-modal="true" aria-labelledby="flashModalTitle">
+    <div class="modal-card modal-flash">
+      <div class="modal-header">
+        <div>
+          <h2 id="flashModalTitle">Flash &amp; Pair ESP32-S3 via USB</h2>
+          <p class="modal-sub" id="flashFrameTarget">Plug your Waveshare ESP32-S3-PhotoPainter into USB-C to flash firmware and save Wi-Fi credentials.</p>
+        </div>
+        <button class="icon-close" data-close="flashModal" type="button" aria-label="Close">✕</button>
+      </div>
+
+      <div class="flash-body">
+        <div class="alert-banner hidden" id="webSerialWarning">
+          <strong>USB Web Serial requires localhost or HTTPS.</strong>
+          Open FrameHub in Chrome or Edge at <code>http://localhost:8088</code> (on the computer connected via USB) or over HTTPS to enable one-click flashing.
+        </div>
+
+        <section class="flash-step">
+          <div class="step-head">
+            <span class="step-num">1</span>
+            <div>
+              <h3>Flash Spectra 6 Firmware</h3>
+              <p class="step-sub" id="fwStatusText">Checking compiled firmware...</p>
+            </div>
+          </div>
+          <div class="flash-action-row">
+            <esp-web-install-button id="espInstallBtn" manifest="/api/firmware/manifest.json">
+              <button slot="activate" class="btn-primary-pill" id="espFlashTriggerBtn" type="button">
+                Flash Firmware via USB
+              </button>
+              <span slot="unsupported" class="step-sub">Use Chrome or Edge on localhost/HTTPS for USB flashing.</span>
+            </esp-web-install-button>
+            <span class="step-tip">Tip: Hold <strong>BOOT</strong> while plugging in USB-C if the port doesn't appear.</span>
+          </div>
+        </section>
+
+        <section class="flash-step">
+          <div class="step-head">
+            <span class="step-num">2</span>
+            <div>
+              <h3>Save Frame Credentials &amp; Wi-Fi over USB</h3>
+              <p class="step-sub">Pushes this frame's unique album feed, token, and up to 3 Wi-Fi networks directly into ESP32 NVS memory.</p>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="usbServerUrl">FrameHub Server URL (reachable by the frame)</label>
+            <input type="text" id="usbServerUrl" placeholder="http://192.168.10.91:8088 or https://frames.yourdomain.com" />
+          </div>
+
+          <div class="wifi-grid">
+            <div class="form-row-2">
+              <div class="form-group">
+                <label for="wifiSsid1">Wi-Fi #1 (Primary / Home)</label>
+                <input type="text" id="wifiSsid1" placeholder="Network name (SSID)" />
+              </div>
+              <div class="form-group">
+                <label for="wifiPass1">Password</label>
+                <input type="password" id="wifiPass1" placeholder="Wi-Fi password" />
+              </div>
+            </div>
+            <div class="form-row-2">
+              <div class="form-group">
+                <label for="wifiSsid2">Wi-Fi #2 (Phone Hotspot / Backup)</label>
+                <input type="text" id="wifiSsid2" placeholder="Optional backup SSID" />
+              </div>
+              <div class="form-group">
+                <label for="wifiPass2">Password</label>
+                <input type="password" id="wifiPass2" placeholder="Hotspot password" />
+              </div>
+            </div>
+            <div class="form-row-2">
+              <div class="form-group">
+                <label for="wifiSsid3">Wi-Fi #3 (Family / Extra)</label>
+                <input type="text" id="wifiSsid3" placeholder="Optional third SSID" />
+              </div>
+              <div class="form-group">
+                <label for="wifiPass3">Password</label>
+                <input type="password" id="wifiPass3" placeholder="Password" />
+              </div>
+            </div>
+          </div>
+
+          <label class="checkbox-inline">
+            <input type="checkbox" id="usbAllowOpenWifi" />
+            <span>Van mode: try open Wi-Fi when charging or when saved networks are out of range (skips captive portals)</span>
+          </label>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="usbRotate180" />
+            <span>Flip image 180° (check this if keeping Waveshare's stock wood frame; leave unchecked for 3D-printed frame)</span>
+          </label>
+
+          <div class="flash-action-row">
+            <button class="btn-primary-pill" id="usbWriteConfigBtn" type="button">Connect &amp; Save Config via USB</button>
+            <button class="btn-secondary" id="usbTestSyncBtn" type="button">Trigger Test Sync</button>
+          </div>
+
+          <pre class="serial-console" id="serialConsole">Ready. Connect your XIAO EE04 via USB-C and click a button above.</pre>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- Admin Sign-In Gate (shown only when ADMIN_PASSWORD is enabled) -->
+  <div class="modal-backdrop hidden" id="loginModal" role="dialog" aria-modal="true">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <h2>Sign in to FrameHub</h2>
+          <p class="modal-sub">Enter your family upload password to manage parent frames.</p>
+        </div>
+      </div>
+      <form id="loginForm" class="modal-form">
+        <div class="form-group">
+          <label for="loginPassword">Password</label>
+          <input type="password" id="loginPassword" required autocomplete="current-password" placeholder="Enter password" />
+        </div>
+        <div class="modal-footer">
+          <button class="btn-primary-pill btn-full" id="loginSubmitBtn" type="submit">Unlock FrameHub</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

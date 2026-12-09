@@ -1,0 +1,239 @@
+# Made by Argus (pipeline 4). Argus opened this as a pull request; edit it as
+# you like. Argus offers updates to it while this first line stays.
+#
+# Builds e-ink-frames (FrameHub).
+#   pull requests   build the image, run pytest inside it, start it and wait
+#                   for its HEALTHCHECK, scan it with Trivy (fixable HIGH and
+#                   CRITICAL fail the build)
+#   Dependabot PRs  once the image passes: patch and minor updates merge,
+#                   majors get the waits-for-you label and wait for you
+#   main            the same checks, then the image goes to GHCR as sha-<7 chars>
+#
+# Values reach shell steps through env, never by ${{ }} inside a script.
+
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: "ghcr.io/devinmb/e-ink-frames"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - id: week
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: "."
+          file: "./Dockerfile"
+          pull: true
+          load: true
+          tags: app:ci
+          build-args: |
+            COMMIT=${{ github.sha }}
+          cache-from: type=gha,scope=ci-${{ steps.week.outputs.week }}
+          cache-to: type=gha,scope=ci-${{ steps.week.outputs.week }},mode=max
+
+      - name: Tests (inside the image)
+        env:
+          TEST_COMMAND: "python -m pytest -q"
+        run: docker run --rm --network none --entrypoint sh app:ci -c "$TEST_COMMAND"
+
+      - name: Smoke (healthcheck)
+        env:
+          SMOKE_ENV: "ADMIN_PASSWORD=ci-smoke-not-a-secret\nAUTH_SECRET=ci-smoke-secret\nDATA_DIR=/tmp/framehub-smoke\n"
+        run: |
+          set -eu
+          if [ "$(docker inspect -f '{{if .Config.Healthcheck}}yes{{end}}' app:ci)" != yes ]; then
+            echo "::error::the image has no HEALTHCHECK; add one, or delete this step"
+            exit 1
+          fi
+          printf '%s\n' "$SMOKE_ENV" > smoke.env
+          docker run -d --name smoke --env-file smoke.env app:ci
+          for i in $(seq 1 60); do
+            s=$(docker inspect -f '{{.State.Health.Status}}' smoke)
+            [ "$s" = healthy ] && { echo "healthy after ${i}x2 s"; exit 0; }
+            [ "$(docker inspect -f '{{.State.Running}}' smoke)" = true ] || break
+            sleep 2
+          done
+          echo "::error::the container did not become healthy (last: $s)"
+          docker logs --tail 50 smoke
+          exit 1
+
+      - name: Trivy (fixable HIGH and CRITICAL fail the build)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: app:ci
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Push to GHCR
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag="sha-${GITHUB_SHA::7}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for t in "$tag" main; do docker tag app:ci "$IMAGE:$t"; docker push -q "$IMAGE:$t"; done
+          echo "### Pushed \`$IMAGE:$tag\`" >> "$GITHUB_STEP_SUMMARY"
+
+  gate:
+    needs: [ci]
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]')
+      || (github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'dependabot/'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - name: Which update
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          set -eu
+          owner=${GITHUB_REPOSITORY%%/*}
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls?head=$owner:$BRANCH&state=open" \
+            --jq '[.[] | select(.user.login == "dependabot[bot]")][0].number // empty')
+          [ -n "$pr" ] || { echo "No open Dependabot pull request for $BRANCH"; exit 0; }
+          types=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr/commits" \
+            --jq '.[] | select(.author.login == "dependabot[bot]") | .commit.message' \
+            | grep -o 'version-update:semver-[a-z]*' || true)
+          kind=
+          case $types in *major*) kind=major ;; *minor*) kind=minor ;; *patch*) kind=patch ;; esac
+          if [ -z "$kind" ]; then
+            title=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq .title)
+            pair=$(printf '%s\n' "$title" | sed -nE 's/.* from [^0-9]*([0-9][0-9.]*)[^ ]* to [^0-9]*([0-9][0-9.]*).*/\1 \2/p')
+            if [ -n "$pair" ]; then
+              from=${pair% *} to=${pair#* }
+              part() { v=$1.0.0; v=${v#*.}; echo "${v%%.*}"; }
+              if [ "${from%%.*}" != "${to%%.*}" ]; then kind=major
+              elif [ "$(part "$from")" != "$(part "$to")" ]; then kind=minor
+              else kind=patch; fi
+            fi
+          fi
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
+          echo "#$pr: ${kind:-unknown} update"
+
+      - name: Merge patch and minor updates, then build main
+        if: steps.meta.outputs.kind == 'patch' || steps.meta.outputs.kind == 'minor'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.meta.outputs.pr }}
+          UPDATE: ${{ steps.meta.outputs.kind }}
+        run: |
+          set -eu
+          merged=
+          for try in 1 2 3 4 5 6; do
+            for how in squash merge rebase; do
+              if out=$(gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --$how --delete-branch 2>&1); then merged=$how; break 2; fi
+              case $out in *"not allowed"*) ;; *) break ;; esac
+            done
+            echo "Merge attempt $try: $out"; sleep 20
+          done
+          [ -n "$merged" ] || { echo "::error::Could not merge #$PR: $out"; exit 1; }
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "main"
+          echo "### Merged #$PR ($UPDATE) and started the main build" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Majors wait for you
+        if: steps.meta.outputs.kind == 'major'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.meta.outputs.pr }}
+        run: |
+          gh label create waits-for-you --repo "$GITHUB_REPOSITORY" --color FBCA04 \
+            --description "A major update: merge it after a look" 2>/dev/null || true
+          gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --add-label waits-for-you
+
+  retry:
+    needs: [ci]
+    if: failure() && github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - name: Which update
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          set -eu
+          owner=${GITHUB_REPOSITORY%%/*}
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls?head=$owner:$BRANCH&state=open" \
+            --jq '[.[] | select(.user.login == "dependabot[bot]")][0].number // empty')
+          [ -n "$pr" ] || { echo "No open Dependabot pull request for $BRANCH"; exit 0; }
+          types=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr/commits" \
+            --jq '.[] | select(.author.login == "dependabot[bot]") | .commit.message' \
+            | grep -o 'version-update:semver-[a-z]*' || true)
+          kind=
+          case $types in *major*) kind=major ;; *minor*) kind=minor ;; *patch*) kind=patch ;; esac
+          if [ -z "$kind" ]; then
+            title=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq .title)
+            pair=$(printf '%s\n' "$title" | sed -nE 's/.* from [^0-9]*([0-9][0-9.]*)[^ ]* to [^0-9]*([0-9][0-9.]*).*/\1 \2/p')
+            if [ -n "$pair" ]; then
+              from=${pair% *} to=${pair#* }
+              part() { v=$1.0.0; v=${v#*.}; echo "${v%%.*}"; }
+              if [ "${from%%.*}" != "${to%%.*}" ]; then kind=major
+              elif [ "$(part "$from")" != "$(part "$to")" ]; then kind=minor
+              else kind=patch; fi
+            fi
+          fi
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
+          echo "#$pr: ${kind:-unknown} update"
+
+      - name: Try again on the current main
+        if: steps.meta.outputs.kind == 'patch' || steps.meta.outputs.kind == 'minor'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.meta.outputs.pr }}
+          BRANCH: ${{ github.head_ref }}
+          BASE: ${{ github.base_ref }}
+          BUILT_ON: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          now=$(gh api "repos/$GITHUB_REPOSITORY/branches/$BASE" --jq .commit.sha)
+          if [ "$now" = "$BUILT_ON" ]; then
+            echo "Built on the current $BASE: the failure is the update's own."; exit 0
+          fi
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$PR/update-branch" -f expected_head_sha="$HEAD_SHA"
+          for i in $(seq 1 30); do
+            head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha)
+            [ "$head" != "$HEAD_SHA" ] && break
+            sleep 4
+          done
+          [ "$head" != "$HEAD_SHA" ] || { echo "::error::$BASE did not reach #$PR's branch"; exit 1; }
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+          echo "### #$PR was built on an older $BASE: merged $BASE into it and started CI again" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spectra 6 E-Ink Photo Frames — FrameHub</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --paper: #f7f5f0;
+      --surface: #ffffff;
+      --border: #e5dfd3;
+      --ink: #171614;
+      --muted: #676259;
+      --brass: #a8762d;
+      --brass-bg: #f6ebd9;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+      line-height: 1.6;
+    }
+    .wrap { max-width: 1040px; margin: 0 auto; padding: 48px 24px 88px; }
+    .top { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 52px; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: -0.02em; }
+    .dots { display: grid; grid-template-columns: repeat(3, 6px); gap: 3px; }
+    .dots span { width: 6px; height: 6px; border-radius: 50%; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 8px; padding: 10px 18px;
+      border-radius: 999px; background: var(--ink); color: #fff; text-decoration: none;
+      font-size: 13.5px; font-weight: 600;
+    }
+    .pill.light { background: var(--surface); color: var(--ink); border: 1px solid var(--border); }
+    .hero { max-width: 740px; margin-bottom: 48px; }
+    .kicker {
+      display: inline-block; font-size: 12px; font-weight: 700; letter-spacing: 0.08em;
+      text-transform: uppercase; color: #7a5219; background: var(--brass-bg);
+      padding: 4px 11px; border-radius: 999px; margin-bottom: 16px;
+    }
+    h1 {
+      font-family: "Instrument Serif", Georgia, serif;
+      font-size: clamp(42px, 6vw, 64px);
+      line-height: 1.03; font-weight: 400; margin: 0 0 18px; letter-spacing: -0.01em;
+    }
+    .lead { font-size: 17px; color: var(--muted); margin: 0 0 26px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 12px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 18px; margin: 44px 0; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 16px; padding: 22px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 16px; }
+    .card p { margin: 0; font-size: 14px; color: var(--muted); }
+    .section-title {
+      font-family: "Instrument Serif", Georgia, serif;
+      font-size: 34px; font-weight: 400; margin: 54px 0 16px;
+    }
+    .renders { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px; }
+    .render-card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 16px; overflow: hidden;
+    }
+    .render-card img { width: 100%; display: block; aspect-ratio: 4 / 3; object-fit: cover; }
+    .render-cap { padding: 12px 16px; font-size: 13.5px; font-weight: 600; }
+    .render-sub { font-size: 12px; color: var(--muted); font-weight: 400; margin-top: 2px; }
+    .specs {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+      padding: 24px; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 18px;
+    }
+    .spec-k { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 700; }
+    .spec-v { font-size: 15px; font-weight: 600; margin-top: 4px; }
+    footer { margin-top: 64px; padding-top: 24px; border-top: 1px solid var(--border); font-size: 13px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <div class="brand">
+        <div class="dots" aria-hidden="true">
+          <span style="background:#1c1c1e"></span><span style="background:#b8342a"></span><span style="background:#e2c52b"></span>
+          <span style="background:#347e46"></span><span style="background:#2c58a6"></span><span style="background:#efece4;border:1px solid #c9c3b6"></span>
+        </div>
+        <span>Spectra 6 FrameHub</span>
+      </div>
+      <a class="pill light" href="https://github.com/DevinMB/e-ink-frames">View on GitHub</a>
+    </header>
+
+    <section class="hero">
+      <span class="kicker">Open Hardware · E Ink Spectra 6 · Self-Hosted</span>
+      <h1>Low-power color e-ink photo frames for family &amp; van life.</h1>
+      <p class="lead">
+        Three 7.3-inch 6-color Spectra 6 frames lasting 6–12 months per charge — wrapped in 3D-printed baroque filigree magnetic enclosures and backed by a self-hosted photo studio with browser USB flashing.
+      </p>
+      <div class="cta-row">
+        <a class="pill" href="https://github.com/DevinMB/e-ink-frames/tree/main/cad/stl">Download 3D Print STLs</a>
+        <a class="pill light" href="https://github.com/DevinMB/e-ink-frames/tree/main/firmware">ESP32-S3 Firmware</a>
+        <a class="pill light" href="https://github.com/DevinMB/e-ink-frames/blob/main/SHOPPING_LIST.md">Bill of Materials</a>
+      </div>
+    </section>
+
+    <section class="grid-3">
+      <div class="card">
+        <h3>Per-Parent Photo Studio</h3>
+        <p>Independent album feeds, interactive crop with live 6-color Floyd-Steinberg e-ink preview, multi-photo batch uploads, and Home Assistant low-battery alerts.</p>
+      </div>
+      <div class="card">
+        <h3>Offline-First Van Life Sync</h3>
+        <p>Caches 56 photos in 16 MB internal flash (or 500+ on 4-bit SDIO microSD), tries saved home/hotspot Wi-Fi plus open Wi-Fi when charging, and skips captive portals.</p>
+      </div>
+      <div class="card">
+        <h3>One-Click Browser USB Flash</h3>
+        <p>Plug a Waveshare PhotoPainter into USB-C and flash compiled ESP32-S3 firmware + Wi-Fi credentials straight from FrameHub using ESP Web Tools and Web Serial.</p>
+      </div>
+    </section>
+
+    <h2 class="section-title">3D-Printed Filigree Magnetic Enclosure</h2>
+    <section class="renders">
+      <div class="render-card">
+        <img src="assets/preview_filigree_front_bezel.png" alt="Ornate filigree front bezel 3D render" />
+        <div class="render-cap">Ornate Filigree Front Bezel<div class="render-sub">Prints face-up at 0.16 mm · zero supports · 6× M2.5 heat-set inserts</div></div>
+      </div>
+      <div class="render-card">
+        <img src="assets/preview_photopainter_backplate_magnets.png" alt="Magnetic backplate 3D render" />
+        <div class="render-cap">Magnetic Van-Ready Backplate<div class="render-sub">6× 12×3 mm N52 neodymium magnets + 6× silicone anti-slip pads</div></div>
+      </div>
+      <div class="render-card">
+        <img src="assets/preview_tolerance_test_coupon.png" alt="15-minute tolerance test coupon 3D render" />
+        <div class="render-cap">15-Min Tolerance Test Coupon<div class="render-sub">Verify magnet, silicone bumper, M2.5 insert &amp; filigree relief before full print</div></div>
+      </div>
+    </section>
+
+    <h2 class="section-title">Hardware &amp; Architecture Specs</h2>
+    <section class="specs">
+      <div><div class="spec-k">Display Panel</div><div class="spec-v">7.3" E Ink Spectra 6 (800×480, 6 pigments)</div></div>
+      <div><div class="spec-k">Board</div><div class="spec-v">Waveshare ESP32-S3-PhotoPainter (16 MB Flash, 8 MB PSRAM)</div></div>
+      <div><div class="spec-k">Power Management</div><div class="spec-v">AXP2101 PMIC (ALDO3 rail + fuel gauge + deep sleep)</div></div>
+      <div><div class="spec-k">Deployment</div><div class="spec-v">Docker + GHCR + Trivy CI + Argus on Proxmox</div></div>
+    </section>
+
+    <footer>
+      Built by Devin · Hardware, CAD, ESP32-S3 firmware, and self-hosted FrameHub server in <a href="https://github.com/DevinMB/e-ink-frames">DevinMB/e-ink-frames</a>.
+    </footer>
+  </div>
+</body>
+</html>

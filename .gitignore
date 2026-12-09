@@ -1,0 +1,18 @@
+# Local runtime data & secrets
+.env
+*.env
+server/data/
+voice-log.md
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# PlatformIO build artifacts (compiled release binaries live in server/app/firmware_dist/)
+firmware/.pio/
+firmware/.vscode/
+
+# OS
+.DS_Store

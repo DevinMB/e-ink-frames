@@ -1,0 +1,652 @@
+from __future__ import annotations
+
+import base64
+import datetime
+import hashlib
+import hmac
+import json
+import logging
+import os
+import pathlib
+import secrets
+import time
+import urllib.request
+import uuid
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import db, spectra6
+
+log = logging.getLogger("framehub")
+
+STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
+FIRMWARE_DIR = pathlib.Path(__file__).resolve().parent / "firmware_dist"
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
+FIRMWARE_VERSION = "2.1.0"
+FIRMWARE_PARTS = [
+    ("bootloader.bin", 0x0000),
+    ("partitions.bin", 0x8000),
+    ("boot_app0.bin", 0xE000),
+    ("firmware.bin", 0x10000),
+]
+
+SESSION_COOKIE = "framehub_session"
+SESSION_TTL_SECONDS = 30 * 24 * 3600  # 30 days
+_FALLBACK_SECRET = secrets.token_hex(32)
+
+
+def _admin_password() -> str:
+    return os.environ.get("ADMIN_PASSWORD", "").strip()
+
+
+def _auth_secret() -> bytes:
+    return (os.environ.get("AUTH_SECRET", "").strip() or _FALLBACK_SECRET).encode("utf-8")
+
+
+def _sign_session(exp: int) -> str:
+    payload = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode("utf-8")).decode("ascii")
+    sig = hmac.new(_auth_secret(), payload.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def _verify_session(cookie_val: str | None) -> bool:
+    if not cookie_val or "." not in cookie_val:
+        return False
+    payload, sig = cookie_val.rsplit(".", 1)
+    expected = hmac.new(_auth_secret(), payload.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return False
+    try:
+        data = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8"))
+        return int(data.get("exp", 0)) > int(time.time())
+    except Exception:
+        return False
+
+
+def require_admin(request: Request) -> None:
+    """Enforce session cookie auth when ADMIN_PASSWORD is configured."""
+    if not _admin_password():
+        return
+    if not _verify_session(request.cookies.get(SESSION_COOKIE)):
+        raise HTTPException(status_code=401, detail="Authentication required")
+
+
+def _maybe_send_low_battery_alert(frame: dict[str, Any], battery_pct: int | None) -> None:
+    if battery_pct is None:
+        return
+    threshold = int(os.environ.get("LOW_BATTERY_THRESHOLD", "20"))
+    if battery_pct > threshold:
+        # Reset alert latch once recharged above threshold + 10%
+        if battery_pct >= threshold + 10 and frame.get("low_battery_alerted_at"):
+            db.mark_low_battery_alerted(frame["id"], None)
+        return
+
+    # Suppress duplicate alerts within 72 hours
+    last_alert = frame.get("low_battery_alerted_at")
+    if last_alert:
+        try:
+            prev = datetime.datetime.fromisoformat(last_alert.replace("Z", "+00:00"))
+            age_hours = (datetime.datetime.now(datetime.timezone.utc) - prev).total_seconds() / 3600
+            if age_hours < 72:
+                return
+        except Exception:
+            pass
+
+    webhook_url = os.environ.get("HA_WEBHOOK_URL", "").strip()
+    if not webhook_url:
+        return
+
+    payload = json.dumps(
+        {
+            "event": "frame_low_battery",
+            "frame_name": frame["name"],
+            "frame_slug": frame["slug"],
+            "battery_pct": battery_pct,
+            "threshold": threshold,
+            "message": f"{frame['name']} e-ink frame battery is low ({battery_pct}%).",
+        }
+    ).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            webhook_url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5):
+            pass
+        db.mark_low_battery_alerted(frame["id"], db.utc_now_iso())
+    except Exception as exc:
+        log.warning("Low-battery webhook failed for %s: %s", frame["slug"], exc)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    db.init_db()
+    yield
+
+
+app = FastAPI(title="Spectra 6 FrameHub", version=FIRMWARE_VERSION, lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+# ---------- Pydantic Schemas ----------
+
+
+class LoginIn(BaseModel):
+    password: str
+
+
+class FrameCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
+    subtitle: str = Field("", max_length=100)
+    orientation: str = Field("landscape")
+    refresh_hours: int = Field(24, ge=1, le=168)
+    shuffle: bool = True
+
+
+class FrameUpdate(BaseModel):
+    name: str | None = Field(None, min_length=1, max_length=60)
+    subtitle: str | None = Field(None, max_length=100)
+    orientation: str | None = None
+    refresh_hours: int | None = Field(None, ge=1, le=168)
+    shuffle: bool | None = None
+    rotate_token: bool = False
+
+
+class TelemetryIn(BaseModel):
+    battery_pct: int | None = Field(None, ge=0, le=100)
+    battery_mv: int | None = Field(None, ge=2500, le=5000)
+    rssi: int | None = Field(None, ge=-120, le=0)
+    cached_count: int | None = Field(None, ge=0, le=10000)
+    current_photo_id: str | None = None
+
+
+# ---------- Helpers ----------
+
+
+def _media_url(rel_path: str | None) -> str | None:
+    return f"/media/{rel_path}" if rel_path else None
+
+
+def _serialize_frame(frame: dict[str, Any]) -> dict[str, Any]:
+    out = dict(frame)
+    out["shuffle"] = bool(out.get("shuffle", 1))
+    out["cover_preview_url"] = _media_url(out.pop("cover_preview_rel", None))
+    out["flash_budget_bytes"] = 11_500_000
+    return out
+
+
+def _serialize_photo(photo: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": photo["id"],
+        "frame_id": photo["frame_id"],
+        "caption": photo["caption"],
+        "sha256": photo["sha256"],
+        "orientation": photo["orientation"],
+        "width": photo["width"],
+        "height": photo["height"],
+        "bytes_raw": photo["bytes_raw"],
+        "bytes_gz": photo["bytes_gz"],
+        "pinned": bool(photo.get("pinned", False)),
+        "created_at": photo["created_at"],
+        "original_url": _media_url(photo["original_rel"]),
+        "preview_url": _media_url(photo["preview_rel"]),
+    }
+
+
+def _safe_unlink(rel_path: str) -> None:
+    target = (db.MEDIA_DIR / rel_path).resolve()
+    try:
+        target.relative_to(db.MEDIA_DIR.resolve())
+    except ValueError:
+        return
+    if target.exists():
+        target.unlink(missing_ok=True)
+
+
+def _auth_device(slug: str, authorization: str | None, query_token: str | None) -> dict[str, Any]:
+    frame = db.get_frame_by_slug(slug)
+    if not frame:
+        raise HTTPException(status_code=404, detail="Frame not found")
+
+    presented = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        presented = authorization[7:].strip()
+    elif query_token:
+        presented = query_token.strip()
+
+    if not presented or not secrets.compare_digest(presented, frame["token"]):
+        raise HTTPException(status_code=401, detail="Invalid frame token")
+    return frame
+
+
+# ---------- Frontend, Health & Auth ----------
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> HTMLResponse:
+    return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"))
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/auth/status")
+def auth_status(request: Request) -> dict[str, bool]:
+    required = bool(_admin_password())
+    authenticated = (not required) or _verify_session(request.cookies.get(SESSION_COOKIE))
+    return {"auth_required": required, "authenticated": authenticated}
+
+
+@app.post("/api/auth/login")
+def auth_login(body: LoginIn, request: Request) -> JSONResponse:
+    expected = _admin_password()
+    if not expected:
+        return JSONResponse({"ok": True, "auth_required": False})
+    if not secrets.compare_digest(body.password, expected):
+        raise HTTPException(status_code=401, detail="Incorrect password")
+
+    exp = int(time.time()) + SESSION_TTL_SECONDS
+    token = _sign_session(exp)
+    is_https = (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    )
+    resp = JSONResponse({"ok": True, "authenticated": True})
+    resp.set_cookie(
+        key=SESSION_COOKIE,
+        value=token,
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+def auth_logout() -> JSONResponse:
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(SESSION_COOKIE)
+    return resp
+
+
+@app.get("/media/{rel_path:path}", dependencies=[Depends(require_admin)])
+def serve_media(rel_path: str) -> FileResponse:
+    target = (db.MEDIA_DIR / rel_path).resolve()
+    try:
+        target.relative_to(db.MEDIA_DIR.resolve())
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="Forbidden") from exc
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Media not found")
+    return FileResponse(target, headers={"Cache-Control": "private, max-age=86400"})
+
+
+# ---------- Web Management API (Protected when ADMIN_PASSWORD is set) ----------
+
+
+@app.get("/api/frames", dependencies=[Depends(require_admin)])
+def api_list_frames() -> dict[str, Any]:
+    return {"frames": [_serialize_frame(f) for f in db.list_frames()]}
+
+
+@app.post("/api/frames", status_code=201, dependencies=[Depends(require_admin)])
+def api_create_frame(body: FrameCreate) -> dict[str, Any]:
+    frame = db.create_frame(
+        name=body.name,
+        subtitle=body.subtitle,
+        orientation=body.orientation,
+        refresh_hours=body.refresh_hours,
+        shuffle=body.shuffle,
+    )
+    return {"frame": _serialize_frame(frame)}
+
+
+@app.patch("/api/frames/{frame_id}", dependencies=[Depends(require_admin)])
+def api_update_frame(frame_id: str, body: FrameUpdate) -> dict[str, Any]:
+    existing = db.get_frame(frame_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Frame not found")
+
+    updates = body.model_dump(exclude_none=True, exclude={"rotate_token"})
+    if body.rotate_token:
+        updates["token"] = secrets.token_urlsafe(24)
+
+    updated = db.update_frame(frame_id, updates)
+    return {"frame": _serialize_frame(updated)}  # type: ignore[arg-type]
+
+
+@app.delete("/api/frames/{frame_id}", dependencies=[Depends(require_admin)])
+def api_delete_frame(frame_id: str) -> dict[str, str]:
+    existing = db.get_frame(frame_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Frame not found")
+    photos = db.delete_frame(frame_id)
+    for p in photos:
+        for key in ("original_rel", "preview_rel", "bin_rel", "gz_rel"):
+            _safe_unlink(p[key])
+    return {"status": "deleted"}
+
+
+@app.get("/api/frames/{frame_id}/photos", dependencies=[Depends(require_admin)])
+def api_list_photos(frame_id: str) -> dict[str, Any]:
+    frame = db.get_frame(frame_id)
+    if not frame:
+        raise HTTPException(status_code=404, detail="Frame not found")
+    photos = db.list_photos(frame_id)
+    return {
+        "frame": _serialize_frame(frame),
+        "photos": [_serialize_photo(p) for p in photos],
+    }
+
+
+@app.post("/api/photos/preview", dependencies=[Depends(require_admin)])
+async def api_preview_photo(
+    file: UploadFile = File(...),
+    orientation: str = Form("landscape"),
+    crop_x: float = Form(0.0),
+    crop_y: float = Form(0.0),
+    crop_w: float = Form(1.0),
+    crop_h: float = Form(1.0),
+    brightness: float = Form(1.0),
+    contrast: float = Form(1.08),
+    saturation: float = Form(1.25),
+) -> Response:
+    raw = await file.read()
+    if not raw or len(raw) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=400, detail="Invalid or oversized image")
+    try:
+        processed = spectra6.process_photo_bytes(
+            raw,
+            orientation=orientation,
+            crop_x=crop_x,
+            crop_y=crop_y,
+            crop_w=crop_w,
+            crop_h=crop_h,
+            brightness=brightness,
+            contrast=contrast,
+            saturation=saturation,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not process image: {exc}") from exc
+    return Response(content=processed.preview_png, media_type="image/png")
+
+
+@app.post("/api/photos/upload", status_code=201, dependencies=[Depends(require_admin)])
+async def api_upload_photo(
+    file: UploadFile = File(...),
+    frame_ids: str = Form(...),
+    caption: str = Form(""),
+    orientation: str = Form("landscape"),
+    crop_x: float = Form(0.0),
+    crop_y: float = Form(0.0),
+    crop_w: float = Form(1.0),
+    crop_h: float = Form(1.0),
+    brightness: float = Form(1.0),
+    contrast: float = Form(1.08),
+    saturation: float = Form(1.25),
+    pin_immediately: bool = Form(False),
+) -> dict[str, Any]:
+    target_ids = [fid.strip() for fid in frame_ids.split(",") if fid.strip()]
+    if not target_ids:
+        raise HTTPException(status_code=400, detail="Select at least one frame album")
+
+    frames = []
+    for fid in target_ids:
+        f = db.get_frame(fid)
+        if not f:
+            raise HTTPException(status_code=404, detail=f"Frame {fid} not found")
+        frames.append(f)
+
+    raw = await file.read()
+    if not raw or len(raw) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=400, detail="Invalid or oversized image (max 25 MB)")
+
+    try:
+        processed = spectra6.process_photo_bytes(
+            raw,
+            orientation=orientation,
+            crop_x=crop_x,
+            crop_y=crop_y,
+            crop_w=crop_w,
+            crop_h=crop_h,
+            brightness=brightness,
+            contrast=contrast,
+            saturation=saturation,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not decode image: {exc}") from exc
+
+    created: list[dict[str, Any]] = []
+    now = db.utc_now_iso()
+
+    for frame in frames:
+        photo_id = str(uuid.uuid4())
+        frame_dir = db.MEDIA_DIR / frame["slug"]
+        frame_dir.mkdir(parents=True, exist_ok=True)
+
+        orig_rel = f"{frame['slug']}/{photo_id}_orig.jpg"
+        prev_rel = f"{frame['slug']}/{photo_id}_eink.png"
+        bin_rel = f"{frame['slug']}/{photo_id}.bin"
+        gz_rel = f"{frame['slug']}/{photo_id}.bin.gz"
+
+        (db.MEDIA_DIR / orig_rel).write_bytes(processed.original_jpeg)
+        (db.MEDIA_DIR / prev_rel).write_bytes(processed.preview_png)
+        (db.MEDIA_DIR / bin_rel).write_bytes(processed.eink_bin)
+        (db.MEDIA_DIR / gz_rel).write_bytes(processed.eink_gz)
+
+        record = db.insert_photo(
+            {
+                "id": photo_id,
+                "frame_id": frame["id"],
+                "caption": caption.strip()[:140],
+                "sha256": processed.sha256,
+                "orientation": "portrait" if orientation == "portrait" else "landscape",
+                "width": processed.width,
+                "height": processed.height,
+                "original_rel": orig_rel,
+                "preview_rel": prev_rel,
+                "bin_rel": bin_rel,
+                "gz_rel": gz_rel,
+                "bytes_raw": len(processed.eink_bin),
+                "bytes_gz": len(processed.eink_gz),
+                "created_at": now,
+            }
+        )
+        if pin_immediately:
+            db.update_frame(frame["id"], {"pinned_photo_id": photo_id})
+            record["pinned"] = True
+        created.append(_serialize_photo(record))
+
+    return {"photos": created}
+
+
+@app.post("/api/frames/{frame_id}/photos/{photo_id}/pin", dependencies=[Depends(require_admin)])
+def api_pin_photo(frame_id: str, photo_id: str) -> dict[str, Any]:
+    frame = db.get_frame(frame_id)
+    if not frame:
+        raise HTTPException(status_code=404, detail="Frame not found")
+    photo = db.get_photo(frame_id, photo_id)
+    if not photo:
+        raise HTTPException(status_code=404, detail="Photo not found")
+
+    new_pinned = None if frame.get("pinned_photo_id") == photo_id else photo_id
+    updated = db.update_frame(frame_id, {"pinned_photo_id": new_pinned})
+    return {"frame": _serialize_frame(updated), "pinned_photo_id": new_pinned}  # type: ignore[arg-type]
+
+
+@app.delete("/api/frames/{frame_id}/photos/{photo_id}", dependencies=[Depends(require_admin)])
+def api_delete_photo(frame_id: str, photo_id: str) -> dict[str, str]:
+    removed = db.delete_photo(frame_id, photo_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Photo not found")
+    for key in ("original_rel", "preview_rel", "bin_rel", "gz_rel"):
+        _safe_unlink(removed[key])
+    return {"status": "deleted"}
+
+
+# ---------- ESP32-S3 Device Sync API (Per-Frame Bearer Token Auth) ----------
+
+
+@app.get("/api/device/{slug}/manifest")
+def device_manifest(
+    slug: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    token: str | None = Query(default=None),
+) -> dict[str, Any]:
+    frame = _auth_device(slug, authorization, token)
+    db.record_telemetry(frame["id"])
+    photos = db.list_photos(frame["id"])
+    base = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
+
+    return {
+        "frame": {
+            "id": frame["id"],
+            "slug": frame["slug"],
+            "name": frame["name"],
+            "orientation": frame["orientation"],
+            "refresh_hours": frame["refresh_hours"],
+            "shuffle": bool(frame["shuffle"]),
+            "pinned_photo_id": frame.get("pinned_photo_id"),
+        },
+        "photos": [
+            {
+                "id": p["id"],
+                "sha256": p["sha256"],
+                "width": p["width"],
+                "height": p["height"],
+                "bytes_raw": p["bytes_raw"],
+                "bytes_gz": p["bytes_gz"],
+                "url_bin": f"{base}/api/device/{slug}/photos/{p['id']}.bin",
+                "url_gz": f"{base}/api/device/{slug}/photos/{p['id']}.bin.gz",
+            }
+            for p in photos
+        ],
+    }
+
+
+@app.get("/api/device/{slug}/photos/{photo_id}.bin")
+def device_photo_bin(
+    slug: str,
+    photo_id: str,
+    authorization: str | None = Header(default=None),
+    token: str | None = Query(default=None),
+) -> FileResponse:
+    frame = _auth_device(slug, authorization, token)
+    photo = db.get_photo(frame["id"], photo_id)
+    if not photo:
+        raise HTTPException(status_code=404, detail="Photo not found")
+    path = (db.MEDIA_DIR / photo["bin_rel"]).resolve()
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Binary payload missing")
+    return FileResponse(path, media_type="application/octet-stream")
+
+
+@app.get("/api/device/{slug}/photos/{photo_id}.bin.gz")
+def device_photo_gz(
+    slug: str,
+    photo_id: str,
+    authorization: str | None = Header(default=None),
+    token: str | None = Query(default=None),
+) -> FileResponse:
+    frame = _auth_device(slug, authorization, token)
+    photo = db.get_photo(frame["id"], photo_id)
+    if not photo:
+        raise HTTPException(status_code=404, detail="Photo not found")
+    path = (db.MEDIA_DIR / photo["gz_rel"]).resolve()
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Compressed payload missing")
+    return FileResponse(
+        path,
+        media_type="application/gzip",
+        headers={"X-Uncompressed-Size": str(photo["bytes_raw"])},
+    )
+
+
+@app.post("/api/device/{slug}/telemetry")
+def device_telemetry(
+    slug: str,
+    body: TelemetryIn,
+    authorization: str | None = Header(default=None),
+    token: str | None = Query(default=None),
+) -> dict[str, Any]:
+    frame = _auth_device(slug, authorization, token)
+    updated = db.record_telemetry(
+        frame["id"],
+        battery_pct=body.battery_pct,
+        battery_mv=body.battery_mv,
+        rssi=body.rssi,
+        cached_count=body.cached_count,
+        current_photo_id=body.current_photo_id,
+    )
+    if updated:
+        _maybe_send_low_battery_alert(updated, body.battery_pct)
+    return {"status": "ok", "last_seen_at": updated["last_seen_at"] if updated else None}
+
+
+# ---------- Browser USB Flasher (ESP Web Tools) ----------
+
+
+@app.get("/api/firmware/status", dependencies=[Depends(require_admin)])
+def firmware_status() -> dict[str, Any]:
+    FIRMWARE_DIR.mkdir(parents=True, exist_ok=True)
+    present = [name for name, _ in FIRMWARE_PARTS if (FIRMWARE_DIR / name).is_file()]
+    missing = [name for name, _ in FIRMWARE_PARTS if name not in present]
+    fw_path = FIRMWARE_DIR / "firmware.bin"
+    return {
+        "available": len(missing) == 0,
+        "version": FIRMWARE_VERSION,
+        "board": "Waveshare ESP32-S3-PhotoPainter 7.3\" (16MB Flash + MicroSD + AXP2101)",
+        "present": present,
+        "missing": missing,
+        "firmware_bytes": fw_path.stat().st_size if fw_path.is_file() else 0,
+    }
+
+
+@app.get("/api/firmware/manifest.json", dependencies=[Depends(require_admin)])
+def firmware_manifest() -> dict[str, Any]:
+    missing = [name for name, _ in FIRMWARE_PARTS if not (FIRMWARE_DIR / name).is_file()]
+    if missing:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Compiled firmware binaries missing: {', '.join(missing)}",
+        )
+    return {
+        "name": "FrameHub Spectra 6 (Waveshare PhotoPainter 7.3\")",
+        "version": FIRMWARE_VERSION,
+        "new_install_prompt_erase": False,
+        "builds": [
+            {
+                "chipFamily": "ESP32-S3",
+                "parts": [
+                    {"path": f"/api/firmware/files/{name}", "offset": offset}
+                    for name, offset in FIRMWARE_PARTS
+                ],
+            }
+        ],
+    }
+
+
+@app.api_route("/api/firmware/files/{filename}", methods=["GET", "HEAD"], dependencies=[Depends(require_admin)])
+def firmware_file(filename: str) -> FileResponse:
+    allowed = {name for name, _ in FIRMWARE_PARTS}
+    if filename not in allowed:
+        raise HTTPException(status_code=404, detail="Firmware file not found")
+    path = (FIRMWARE_DIR / filename).resolve()
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Firmware binary not built yet")
+    return FileResponse(
+        path,
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "no-store"},
+    )

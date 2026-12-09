@@ -1,0 +1,1110 @@
+/* FrameHub — Spectra 6 E-Ink Photo Frame Studio Frontend */
+
+const state = {
+  frames: [],
+  activeFrameId: null,
+  photos: [],
+  viewMode: "eink", // "eink" | "original"
+  lightboxPhoto: null,
+  lightboxMode: "eink",
+  authRequired: false,
+  batchFiles: [],
+};
+
+// Spectra 6 calibrated quantization + realistic pigment preview palettes
+const QUANT_PALETTE = [
+  [20, 20, 20],
+  [242, 240, 234],
+  [238, 212, 32],
+  [195, 42, 34],
+  [34, 82, 178],
+  [44, 134, 62],
+];
+
+const PREVIEW_PALETTE = [
+  [28, 28, 30],
+  [239, 236, 228],
+  [232, 206, 52],
+  [184, 52, 42],
+  [44, 88, 166],
+  [52, 126, 70],
+];
+
+// Interactive Crop Studio state
+const crop = {
+  file: null,
+  img: null,
+  orientation: "landscape",
+  zoom: 1.0,
+  offsetX: 0, // normalized pan offset (-0.5..0.5)
+  offsetY: 0,
+  brightness: 1.0,
+  contrast: 1.08,
+  saturation: 1.25,
+  dragging: false,
+  dragStartX: 0,
+  dragStartY: 0,
+  startOffX: 0,
+  startOffY: 0,
+  previewTimer: null,
+};
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+function toast(msg) {
+  const el = document.createElement("div");
+  el.className = "toast";
+  el.textContent = msg;
+  $("#toastStack").appendChild(el);
+  setTimeout(() => el.remove(), 3200);
+}
+
+function fmtBytes(n) {
+  if (!n) return "0 KB";
+  if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function fmtRelative(iso) {
+  if (!iso) return "Waiting for first sync";
+  const diff = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+  if (diff < 60) return "Synced just now";
+  if (diff < 3600) return `Synced ${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `Synced ${Math.floor(diff / 3600)}h ago`;
+  return `Synced ${Math.floor(diff / 86400)}d ago`;
+}
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, opts);
+  if (res.status === 401 && !url.startsWith("/api/auth/")) {
+    $("#loginModal").classList.remove("hidden");
+    throw new Error("Please sign in to continue");
+  }
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data.detail) msg = data.detail;
+    } catch (_) {}
+    throw new Error(msg);
+  }
+  return res.json();
+}
+
+async function initAuthAndLoad() {
+  try {
+    const status = await api("/api/auth/status");
+    state.authRequired = Boolean(status.auth_required);
+    $("#logoutBtn").classList.toggle("hidden", !state.authRequired || !status.authenticated);
+    if (status.auth_required && !status.authenticated) {
+      $("#loginModal").classList.remove("hidden");
+      setTimeout(() => $("#loginPassword")?.focus(), 80);
+      return;
+    }
+    await loadFrames(false);
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+// ---------- Data Loading & Rendering ----------
+
+async function loadFrames(preserveSelection = true) {
+  const data = await api("/api/frames");
+  state.frames = data.frames || [];
+  if (!preserveSelection || !state.frames.some((f) => f.id === state.activeFrameId)) {
+    state.activeFrameId = state.frames[0]?.id || null;
+  }
+  renderSidebar();
+  if (state.activeFrameId) {
+    await loadPhotos(state.activeFrameId);
+  } else {
+    renderEmptyApp();
+  }
+}
+
+async function loadPhotos(frameId) {
+  const data = await api(`/api/frames/${frameId}/photos`);
+  // Refresh frame record with latest counts
+  const idx = state.frames.findIndex((f) => f.id === frameId);
+  if (idx >= 0) state.frames[idx] = { ...state.frames[idx], ...data.frame };
+  state.photos = data.photos || [];
+  renderSidebar();
+  renderStage();
+}
+
+function activeFrame() {
+  return state.frames.find((f) => f.id === state.activeFrameId) || null;
+}
+
+function renderSidebar() {
+  const nav = $("#frameNav");
+  nav.innerHTML = "";
+
+  for (const frame of state.frames) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `frame-nav-item ${frame.id === state.activeFrameId ? "active" : ""}`;
+    const battText = frame.battery_pct != null ? `${frame.battery_pct}% bat` : "Unpaired";
+
+    btn.innerHTML = `
+      <div class="frame-thumb">
+        ${frame.cover_preview_url ? `<img src="${frame.cover_preview_url}" alt="" />` : "E6"}
+      </div>
+      <div class="frame-nav-meta">
+        <div class="frame-nav-name"></div>
+        <div class="frame-nav-sub"><span>${battText}</span></div>
+      </div>
+      <span class="count-pill">${frame.photo_count || 0}</span>
+    `;
+    btn.querySelector(".frame-nav-name").textContent = frame.name;
+    btn.addEventListener("click", () => {
+      state.activeFrameId = frame.id;
+      closeMobileSidebar();
+      loadPhotos(frame.id);
+    });
+    nav.appendChild(btn);
+  }
+
+  const cur = activeFrame();
+  if (cur) {
+    const used = cur.total_gz_bytes || 0;
+    const budget = cur.flash_budget_bytes || 11_500_000;
+    const pct = Math.min(100, Math.round((used / budget) * 100));
+    $("#sidebarFlashText").textContent = `${pct}%`;
+    $("#sidebarFlashFill").style.width = `${pct}%`;
+    $("#sidebarFlashHint").textContent = `${fmtBytes(used)} of ${fmtBytes(budget)} used (${cur.photo_count || 0} photos cached)`;
+  }
+}
+
+function renderEmptyApp() {
+  $("#frameTitle").textContent = "No frames yet";
+  $("#frameSubtitle").textContent = "Create your first parent frame in the sidebar";
+  $("#telemetryRow").innerHTML = "";
+  $("#photoGrid").innerHTML = "";
+  $("#emptyState").classList.remove("hidden");
+}
+
+function renderStage() {
+  const frame = activeFrame();
+  if (!frame) return renderEmptyApp();
+
+  $("#frameTitle").textContent = frame.name;
+  $("#mobileFrameTitle").textContent = frame.name;
+  $("#frameSubtitle").textContent = frame.subtitle || `${frame.slug} · 7.3" Spectra 6`;
+
+  const chips = [];
+  if (frame.battery_pct != null) {
+    chips.push(`<span class="meta-chip ok">Battery ${frame.battery_pct}%</span>`);
+  } else {
+    chips.push(`<span class="meta-chip">Not synced yet</span>`);
+  }
+  chips.push(`<span class="meta-chip">${fmtRelative(frame.last_seen_at)}</span>`);
+  chips.push(`<span class="meta-chip brass">Rotates every ${frame.refresh_hours}h${frame.shuffle ? " · Shuffle" : ""}</span>`);
+  chips.push(`<span class="meta-chip">${state.photos.length} photo${state.photos.length === 1 ? "" : "s"} · ${fmtBytes(frame.total_gz_bytes)}</span>`);
+  $("#telemetryRow").innerHTML = chips.join("");
+
+  const grid = $("#photoGrid");
+  const empty = $("#emptyState");
+
+  if (!state.photos.length) {
+    grid.innerHTML = "";
+    $("#emptyHeading").textContent = `Start filling ${frame.name}`;
+    empty.classList.remove("hidden");
+    return;
+  }
+
+  empty.classList.add("hidden");
+  grid.innerHTML = "";
+
+  for (const photo of state.photos) {
+    const card = document.createElement("article");
+    card.className = "photo-card";
+    const imgSrc = state.viewMode === "eink" ? photo.preview_url : photo.original_url;
+    const isPort = photo.orientation === "portrait";
+    const dateStr = new Date(photo.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+
+    card.innerHTML = `
+      <div class="photo-mat">
+        <div class="photo-frame-wrap ${isPort ? "portrait" : ""}">
+          <img src="${imgSrc}" alt="" loading="lazy" />
+          ${photo.pinned ? `<span class="pinned-badge">Next up</span>` : ""}
+          <div class="card-hover-actions">
+            <button class="card-action-btn pin-btn" type="button">${photo.pinned ? "Unpin" : "Show next"}</button>
+            <button class="card-action-btn del del-btn" type="button">Delete</button>
+          </div>
+        </div>
+      </div>
+      <div class="photo-card-body">
+        <div class="photo-caption"></div>
+        <div class="photo-meta-line">
+          <span>${dateStr} · ${photo.width}×${photo.height}</span>
+          <span>${fmtBytes(photo.bytes_gz)} gz</span>
+        </div>
+      </div>
+    `;
+
+    card.querySelector(".photo-caption").textContent = photo.caption || "Untitled memory";
+    card.querySelector(".photo-frame-wrap").addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      openLightbox(photo);
+    });
+    card.querySelector(".pin-btn").addEventListener("click", () => togglePin(photo));
+    card.querySelector(".del-btn").addEventListener("click", () => deletePhoto(photo));
+    grid.appendChild(card);
+  }
+}
+
+async function togglePin(photo) {
+  try {
+    await api(`/api/frames/${photo.frame_id}/photos/${photo.id}/pin`, { method: "POST" });
+    toast(photo.pinned ? "Unpinned photo" : "Pinned to display next on wakeup");
+    await loadPhotos(state.activeFrameId);
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function deletePhoto(photo) {
+  try {
+    await api(`/api/frames/${photo.frame_id}/photos/${photo.id}`, { method: "DELETE" });
+    toast("Photo removed from album");
+    closeModal("lightboxModal");
+    await loadPhotos(state.activeFrameId);
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+// ---------- Lightbox ----------
+
+function openLightbox(photo) {
+  state.lightboxPhoto = photo;
+  state.lightboxMode = state.viewMode;
+  updateLightboxView();
+  $("#lightboxModal").classList.remove("hidden");
+}
+
+function updateLightboxView() {
+  const p = state.lightboxPhoto;
+  if (!p) return;
+  $("#lightboxTitle").textContent = p.caption || "Photo preview";
+  $("#lightboxMeta").textContent = `${p.width}×${p.height} · ${fmtBytes(p.bytes_gz)} compressed (${fmtBytes(p.bytes_raw)} raw E6)`;
+  $("#lightboxImg").src = state.lightboxMode === "eink" ? p.preview_url : p.original_url;
+  $("#lbEinkBtn").classList.toggle("active", state.lightboxMode === "eink");
+  $("#lbOrigBtn").classList.toggle("active", state.lightboxMode === "original");
+  $("#lbPinBtn").textContent = p.pinned ? "Unpin" : "Pin to show next";
+}
+
+// ---------- Upload & Interactive Crop Studio ----------
+
+function openUploadModal(preloadedFiles = null) {
+  resetCropStudio();
+  populateFrameCheckboxes();
+  const cur = activeFrame();
+  if (cur) {
+    setOrientation(cur.orientation || "landscape");
+    $("#batchOrientation").value = cur.orientation || "landscape";
+  }
+  $("#uploadModal").classList.remove("hidden");
+  if (preloadedFiles) handleSelectedFiles(preloadedFiles);
+}
+
+function resetCropStudio() {
+  crop.file = null;
+  crop.img = null;
+  state.batchFiles = [];
+  crop.zoom = 1.0;
+  crop.offsetX = 0;
+  crop.offsetY = 0;
+  crop.brightness = 1.0;
+  crop.contrast = 1.08;
+  crop.saturation = 1.25;
+  $("#zoomSlider").value = "1";
+  $("#brightnessSlider").value = "1.0";
+  $("#contrastSlider").value = "1.08";
+  $("#saturationSlider").value = "1.25";
+  $("#valBrightness").textContent = "1.00";
+  $("#valContrast").textContent = "1.08";
+  $("#valSaturation").textContent = "1.25";
+  $("#captionInput").value = "";
+  $("#pinImmediateCheckbox").checked = false;
+  $("#fileInput").value = "";
+  $("#uploadDropzone").classList.remove("hidden");
+  $("#cropStudio").classList.add("hidden");
+  $("#batchStudio").classList.add("hidden");
+  $("#batchProgressWrap").classList.add("hidden");
+  $("#submitUploadBtn").disabled = true;
+  $("#submitUploadBtn").textContent = "Upload to frames";
+}
+
+function populateFrameCheckboxes() {
+  for (const selector of ["#frameCheckboxes", "#batchFrameCheckboxes"]) {
+    const box = $(selector);
+    if (!box) continue;
+    box.innerHTML = "";
+    for (const f of state.frames) {
+      const lbl = document.createElement("label");
+      lbl.className = "frame-check-pill";
+      const checked = f.id === state.activeFrameId ? "checked" : "";
+      lbl.innerHTML = `<input type="checkbox" value="${f.id}" ${checked} /><span></span>`;
+      lbl.querySelector("span").textContent = f.name;
+      box.appendChild(lbl);
+    }
+  }
+}
+
+function handleSelectedFiles(fileList) {
+  const imgs = Array.from(fileList || []).filter((f) => f && f.type.startsWith("image/"));
+  if (!imgs.length) {
+    toast("Please select JPG, PNG, or WebP images");
+    return;
+  }
+  if (imgs.length === 1) {
+    state.batchFiles = [];
+    handleSelectedFile(imgs[0]);
+    return;
+  }
+  // Multi-photo batch mode!
+  crop.file = null;
+  crop.img = null;
+  state.batchFiles = imgs;
+  $("#uploadDropzone").classList.add("hidden");
+  $("#cropStudio").classList.add("hidden");
+  $("#batchStudio").classList.remove("hidden");
+  $("#batchCountTitle").textContent = `${imgs.length} photos queued`;
+  const grid = $("#batchThumbs");
+  grid.innerHTML = "";
+  imgs.forEach((f) => {
+    const card = document.createElement("div");
+    card.className = "batch-thumb-card";
+    const url = URL.createObjectURL(f);
+    card.innerHTML = `<img src="${url}" alt="" /><div class="batch-thumb-name"></div>`;
+    card.querySelector(".batch-thumb-name").textContent = f.name.replace(/\.[^.]+$/, "");
+    grid.appendChild(card);
+  });
+  $("#submitUploadBtn").disabled = false;
+  $("#submitUploadBtn").textContent = `Upload ${imgs.length} photos`;
+}
+
+function setOrientation(orient) {
+  crop.orientation = orient === "portrait" ? "portrait" : "landscape";
+  crop.offsetX = 0;
+  crop.offsetY = 0;
+  $$(".pill-btn").forEach((b) => b.classList.toggle("active", b.dataset.orient === crop.orientation));
+  $("#cropStage").classList.toggle("portrait", crop.orientation === "portrait");
+  $("#previewDims").textContent =
+    crop.orientation === "portrait" ? "480 × 800 · 6 pigments" : "800 × 480 · 6 pigments";
+  if (crop.img) {
+    drawCropCanvas();
+    scheduleEinkPreview();
+  }
+}
+
+function handleSelectedFile(file) {
+  if (!file || !file.type.startsWith("image/")) {
+    toast("Please select a JPG, PNG, or WebP image");
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      crop.file = file;
+      crop.img = img;
+      crop.zoom = 1.0;
+      crop.offsetX = 0;
+      crop.offsetY = 0;
+      $("#zoomSlider").value = "1";
+      $("#uploadDropzone").classList.add("hidden");
+      $("#cropStudio").classList.remove("hidden");
+      $("#submitUploadBtn").disabled = false;
+      drawCropCanvas();
+      renderEinkPreview();
+    };
+    img.src = reader.result;
+  };
+  reader.readAsDataURL(file);
+}
+
+function computeCropRect() {
+  const img = crop.img;
+  const targetRatio = crop.orientation === "portrait" ? 480 / 800 : 800 / 480;
+  const imgRatio = img.width / img.height;
+
+  // Base cover rectangle in normalized [0..1] image coordinates
+  let baseW = 1.0;
+  let baseH = 1.0;
+  if (imgRatio > targetRatio) {
+    baseW = targetRatio / imgRatio;
+  } else {
+    baseH = imgRatio / targetRatio;
+  }
+
+  const w = baseW / crop.zoom;
+  const h = baseH / crop.zoom;
+
+  const maxPanX = Math.max(0, (1.0 - w) / 2);
+  const maxPanY = Math.max(0, (1.0 - h) / 2);
+
+  crop.offsetX = Math.max(-maxPanX, Math.min(maxPanX, crop.offsetX));
+  crop.offsetY = Math.max(-maxPanY, Math.min(maxPanY, crop.offsetY));
+
+  const x = (1.0 - w) / 2 + crop.offsetX;
+  const y = (1.0 - h) / 2 + crop.offsetY;
+  return { x, y, w, h };
+}
+
+function drawCropCanvas() {
+  if (!crop.img) return;
+  const canvas = $("#cropCanvas");
+  const isPort = crop.orientation === "portrait";
+  canvas.width = isPort ? 480 : 800;
+  canvas.height = isPort ? 800 : 480;
+
+  const ctx = canvas.getContext("2d");
+  const r = computeCropRect();
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(
+    crop.img,
+    r.x * crop.img.width,
+    r.y * crop.img.height,
+    r.w * crop.img.width,
+    r.h * crop.img.height,
+    0,
+    0,
+    canvas.width,
+    canvas.height
+  );
+}
+
+function scheduleEinkPreview() {
+  clearTimeout(crop.previewTimer);
+  crop.previewTimer = setTimeout(renderEinkPreview, 40);
+}
+
+function renderEinkPreview() {
+  if (!crop.img) return;
+  const isPort = crop.orientation === "portrait";
+  // Render at crisp 400x240 (half-res) for instant 60fps interactive Floyd-Steinberg feedback
+  const pw = isPort ? 240 : 400;
+  const ph = isPort ? 400 : 240;
+
+  const canvas = $("#einkPreviewCanvas");
+  canvas.width = pw;
+  canvas.height = ph;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+
+  const r = computeCropRect();
+  ctx.filter = `brightness(${crop.brightness}) contrast(${crop.contrast}) saturate(${crop.saturation})`;
+  ctx.drawImage(
+    crop.img,
+    r.x * crop.img.width,
+    r.y * crop.img.height,
+    r.w * crop.img.width,
+    r.h * crop.img.height,
+    0,
+    0,
+    pw,
+    ph
+  );
+  ctx.filter = "none";
+
+  const imgData = ctx.getImageData(0, 0, pw, ph);
+  const d = imgData.data;
+  const buf = new Float32Array(pw * ph * 3);
+  for (let i = 0, j = 0; i < d.length; i += 4, j += 3) {
+    buf[j] = d[i];
+    buf[j + 1] = d[i + 1];
+    buf[j + 2] = d[i + 2];
+  }
+
+  for (let y = 0; y < ph; y++) {
+    for (let x = 0; x < pw; x++) {
+      const idx = (y * pw + x) * 3;
+      const r0 = buf[idx];
+      const g0 = buf[idx + 1];
+      const b0 = buf[idx + 2];
+
+      let best = 0;
+      let bestDist = 1e18;
+      for (let p = 0; p < 6; p++) {
+        const dr = r0 - QUANT_PALETTE[p][0];
+        const dg = g0 - QUANT_PALETTE[p][1];
+        const db = b0 - QUANT_PALETTE[p][2];
+        const dist = dr * dr * 2.5 + dg * dg * 4.0 + db * db * 2.0;
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = p;
+        }
+      }
+
+      const qr = QUANT_PALETTE[best][0];
+      const qg = QUANT_PALETTE[best][1];
+      const qb = QUANT_PALETTE[best][2];
+      const er = r0 - qr;
+      const eg = g0 - qg;
+      const eb = b0 - qb;
+
+      const px = (y * pw + x) * 4;
+      d[px] = PREVIEW_PALETTE[best][0];
+      d[px + 1] = PREVIEW_PALETTE[best][1];
+      d[px + 2] = PREVIEW_PALETTE[best][2];
+      d[px + 3] = 255;
+
+      const diffuse = (nx, ny, w) => {
+        if (nx < 0 || nx >= pw || ny >= ph) return;
+        const ni = (ny * pw + nx) * 3;
+        buf[ni] = Math.max(0, Math.min(255, buf[ni] + er * w));
+        buf[ni + 1] = Math.max(0, Math.min(255, buf[ni + 1] + eg * w));
+        buf[ni + 2] = Math.max(0, Math.min(255, buf[ni + 2] + eb * w));
+      };
+
+      diffuse(x + 1, y, 7 / 16);
+      diffuse(x - 1, y + 1, 3 / 16);
+      diffuse(x, y + 1, 5 / 16);
+      diffuse(x + 1, y + 1, 1 / 16);
+    }
+  }
+  ctx.putImageData(imgData, 0, 0);
+}
+
+async function submitBatchUpload() {
+  const selectedIds = $$("#batchFrameCheckboxes input:checked").map((el) => el.value);
+  if (!selectedIds.length) {
+    toast("Pick at least one parent frame album");
+    return;
+  }
+
+  const files = state.batchFiles;
+  const orient = $("#batchOrientation").value;
+  const btn = $("#submitUploadBtn");
+  btn.disabled = true;
+  $("#batchProgressWrap").classList.remove("hidden");
+
+  let done = 0;
+  try {
+    for (const file of files) {
+      $("#batchProgressLabel").textContent = `Dithering & uploading ${done + 1} of ${files.length}...`;
+      const pct = Math.round((done / files.length) * 100);
+      $("#batchProgressPct").textContent = `${pct}%`;
+      $("#batchProgressFill").style.width = `${pct}%`;
+
+      const form = new FormData();
+      form.append("file", file);
+      form.append("frame_ids", selectedIds.join(","));
+      form.append("caption", file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").slice(0, 100));
+      form.append("orientation", orient);
+      form.append("crop_x", "0");
+      form.append("crop_y", "0");
+      form.append("crop_w", "1");
+      form.append("crop_h", "1");
+      form.append("brightness", "1.0");
+      form.append("contrast", "1.08");
+      form.append("saturation", "1.25");
+      form.append("pin_immediately", "false");
+      await api("/api/photos/upload", { method: "POST", body: form });
+      done++;
+    }
+    $("#batchProgressPct").textContent = "100%";
+    $("#batchProgressFill").style.width = "100%";
+    closeModal("uploadModal");
+    toast(`Uploaded ${done} photos to ${selectedIds.length} frame${selectedIds.length > 1 ? "s" : ""}`);
+    await loadFrames(true);
+  } catch (err) {
+    toast(`Stopped at ${done}/${files.length}: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Upload to frames";
+  }
+}
+
+async function submitUpload() {
+  if (state.batchFiles.length > 1) return submitBatchUpload();
+  if (!crop.file || !crop.img) return;
+  const selectedIds = $$("#frameCheckboxes input:checked").map((el) => el.value);
+  if (!selectedIds.length) {
+    toast("Pick at least one parent frame album");
+    return;
+  }
+
+  const btn = $("#submitUploadBtn");
+  btn.disabled = true;
+  btn.textContent = "Dithering & uploading...";
+
+  try {
+    const r = computeCropRect();
+    const form = new FormData();
+    form.append("file", crop.file);
+    form.append("frame_ids", selectedIds.join(","));
+    form.append("caption", $("#captionInput").value.trim());
+    form.append("orientation", crop.orientation);
+    form.append("crop_x", r.x.toFixed(6));
+    form.append("crop_y", r.y.toFixed(6));
+    form.append("crop_w", r.w.toFixed(6));
+    form.append("crop_h", r.h.toFixed(6));
+    form.append("brightness", crop.brightness.toFixed(2));
+    form.append("contrast", crop.contrast.toFixed(2));
+    form.append("saturation", crop.saturation.toFixed(2));
+    form.append("pin_immediately", $("#pinImmediateCheckbox").checked ? "true" : "false");
+
+    await api("/api/photos/upload", { method: "POST", body: form });
+    closeModal("uploadModal");
+    toast(`Uploaded to ${selectedIds.length} frame${selectedIds.length > 1 ? "s" : ""}`);
+    await loadFrames(true);
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Upload to frames";
+  }
+}
+
+// ---------- USB Flash & Web Serial Provisioning ----------
+
+function logSerial(line) {
+  const box = $("#serialConsole");
+  const ts = new Date().toLocaleTimeString([], { hour12: false });
+  box.textContent += `\n[${ts}] ${line}`;
+  box.scrollTop = box.scrollHeight;
+}
+
+async function openFlashModal() {
+  const f = activeFrame();
+  if (!f) return;
+
+  $("#flashFrameTarget").textContent = `Provisioning "${f.name}" (${f.slug}) — Waveshare ESP32-S3-PhotoPainter 7.3"`;
+  const savedUrl = localStorage.getItem("framehub_usb_url");
+  $("#usbServerUrl").value = savedUrl || window.location.origin;
+  $("#usbAllowOpenWifi").checked = f.slug.includes("van");
+  $("#usbRotate180").checked = false;
+
+  // Warn if browser doesn't expose Web Serial (e.g. non-localhost HTTP or Safari/Firefox)
+  const hasSerial = "serial" in navigator;
+  $("#webSerialWarning").classList.toggle("hidden", hasSerial);
+  $("#usbWriteConfigBtn").disabled = !hasSerial;
+  $("#usbTestSyncBtn").disabled = !hasSerial;
+
+  $("#serialConsole").textContent = `Ready to configure "${f.name}" (${f.slug}). Plug in XIAO EE04 via USB-C.`;
+  $("#flashModal").classList.remove("hidden");
+
+  try {
+    const fw = await api("/api/firmware/status");
+    if (fw.available) {
+      $("#fwStatusText").textContent = `Compiled v${fw.version} ready (${Math.round(fw.firmware_bytes / 1024)} KB) — ${fw.board}`;
+      $("#espFlashTriggerBtn").disabled = false;
+    } else {
+      $("#fwStatusText").textContent = `Firmware binary not built yet (missing: ${fw.missing.join(", ")}).`;
+      $("#espFlashTriggerBtn").disabled = true;
+    }
+  } catch (err) {
+    $("#fwStatusText").textContent = `Could not check firmware: ${err.message}`;
+  }
+}
+
+async function sendUsbCommand(payloadObj, waitMs = 6000) {
+  if (!("serial" in navigator)) {
+    toast("Web Serial requires Chrome/Edge on localhost or HTTPS");
+    return null;
+  }
+
+  let port = null;
+  let reader = null;
+  let writer = null;
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    logSerial("Connected to USB serial port (115200 baud).");
+
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    writer = port.writable.getWriter();
+    reader = port.readable.getReader();
+
+    // Send a ping first, then the requested JSON command
+    const msg = JSON.stringify(payloadObj) + "\n";
+    await writer.write(encoder.encode(msg));
+    logSerial(`Sent command: ${payloadObj.cmd}`);
+
+    const deadline = Date.now() + waitMs;
+    let buf = "";
+    let jsonReply = null;
+
+    while (Date.now() < deadline) {
+      const timeoutPromise = new Promise((r) => setTimeout(() => r({ timeout: true }), 400));
+      const res = await Promise.race([reader.read(), timeoutPromise]);
+      if (res.timeout) continue;
+      if (res.done) break;
+      buf += decoder.decode(res.value, { stream: true });
+
+      const lines = buf.split("\n");
+      buf = lines.pop() || "";
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        logSerial(line);
+        if (line.startsWith("{") && line.endsWith("}")) {
+          try {
+            const parsed = JSON.parse(line);
+            if ("ok" in parsed) {
+              jsonReply = parsed;
+              break;
+            }
+          } catch (_) {}
+        }
+      }
+      if (jsonReply) break;
+    }
+
+    return jsonReply;
+  } catch (err) {
+    logSerial(`USB error: ${err.message}`);
+    toast(err.message);
+    return null;
+  } finally {
+    try { if (reader) { await reader.cancel(); reader.releaseLock(); } } catch (_) {}
+    try { if (writer) { writer.releaseLock(); } } catch (_) {}
+    try { if (port) { await port.close(); } } catch (_) {}
+  }
+}
+
+async function writeConfigViaUsb() {
+  const f = activeFrame();
+  if (!f) return;
+
+  const serverUrl = $("#usbServerUrl").value.trim().replace(/\/+$/, "");
+  if (!serverUrl) {
+    toast("Enter the FrameHub Server URL first");
+    return;
+  }
+  localStorage.setItem("framehub_usb_url", serverUrl);
+
+  const wifi = [];
+  for (const idx of [1, 2, 3]) {
+    const ssid = $(`#wifiSsid${idx}`).value.trim();
+    const pass = $(`#wifiPass${idx}`).value;
+    if (ssid) wifi.push({ ssid, pass });
+  }
+  if (!wifi.length && !$("#usbAllowOpenWifi").checked) {
+    toast("Add at least one Wi-Fi network (or enable Van open Wi-Fi mode)");
+    return;
+  }
+
+  const reply = await sendUsbCommand({
+    cmd: "configure",
+    server_url: serverUrl,
+    slug: f.slug,
+    token: f.token,
+    allow_open_wifi: $("#usbAllowOpenWifi").checked,
+    rotate_180: $("#usbRotate180").checked,
+    wifi,
+  });
+
+  if (reply?.ok) {
+    toast(`Saved config for "${f.name}" to ESP32!`);
+  } else {
+    toast("No reply from ESP32 — press Reset or hold KEY2 on boot and try again");
+  }
+}
+
+async function triggerUsbSync() {
+  logSerial("Requesting immediate Wi-Fi sync & Spectra 6 refresh (may take ~25s)...");
+  const reply = await sendUsbCommand({ cmd: "sync" }, 45000);
+  if (reply?.ok) {
+    toast(`Synced! ${reply.cached_count} photos cached on frame`);
+    await loadFrames(true);
+  } else {
+    toast("Sync command finished — check serial log above");
+  }
+}
+
+// ---------- Settings Drawer & New Frame ----------
+
+function openSettingsDrawer() {
+  const f = activeFrame();
+  if (!f) return;
+  $("#setFrameName").value = f.name;
+  $("#setFrameSubtitle").value = f.subtitle || "";
+  $("#setOrientation").value = f.orientation || "landscape";
+  $("#setRefreshHours").value = String(f.refresh_hours || 24);
+  $("#setShuffle").checked = Boolean(f.shuffle);
+  $("#pairManifestUrl").value = `${window.location.origin}/api/device/${f.slug}/manifest`;
+  $("#pairToken").value = f.token;
+  $("#settingsDrawer").classList.remove("hidden");
+}
+
+function closeModal(id) {
+  $(`#${id}`).classList.add("hidden");
+}
+
+function closeMobileSidebar() {
+  $("#sidebar").classList.remove("open");
+  $("#sidebarBackdrop").classList.remove("open");
+}
+
+// ---------- Event Wiring ----------
+
+function bindEvents() {
+  // Primary upload triggers
+  $("#openUploadBtn").addEventListener("click", () => openUploadModal());
+  $("#mobileUploadBtn").addEventListener("click", () => openUploadModal());
+  $("#emptyUploadBtn").addEventListener("click", () => openUploadModal());
+  $("#openFlashBtn").addEventListener("click", openFlashModal);
+  $("#openSettingsBtn").addEventListener("click", openSettingsDrawer);
+  $("#usbWriteConfigBtn").addEventListener("click", writeConfigViaUsb);
+  $("#usbTestSyncBtn").addEventListener("click", triggerUsbSync);
+  $("#openNewFrameBtn").addEventListener("click", () => {
+    $("#newFrameForm").reset();
+    $("#newFrameModal").classList.remove("hidden");
+  });
+
+  // Mobile sidebar drawer
+  $("#mobileMenuBtn").addEventListener("click", () => {
+    $("#sidebar").classList.add("open");
+    $("#sidebarBackdrop").classList.add("open");
+  });
+  $("#sidebarBackdrop").addEventListener("click", closeMobileSidebar);
+
+  // Gallery view mode toggle
+  $$(".stage-actions .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.viewMode = btn.dataset.view;
+      $$(".stage-actions .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      renderStage();
+    });
+  });
+
+  // Close buttons & backdrop click
+  $$("[data-close]").forEach((btn) => {
+    btn.addEventListener("click", () => closeModal(btn.dataset.close));
+  });
+  ["uploadModal", "lightboxModal", "settingsDrawer", "newFrameModal", "flashModal"].forEach((id) => {
+    $(`#${id}`).addEventListener("click", (e) => {
+      if (e.target.id === id) closeModal(id);
+    });
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      ["uploadModal", "lightboxModal", "settingsDrawer", "newFrameModal", "flashModal"].forEach(closeModal);
+    }
+  });
+
+  // Upload dropzone & file picker
+  $("#pickFileBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    $("#fileInput").click();
+  });
+  $("#uploadDropzone").addEventListener("click", () => $("#fileInput").click());
+  $("#changeImageBtn").addEventListener("click", () => $("#fileInput").click());
+  $("#batchChangeBtn").addEventListener("click", () => $("#fileInput").click());
+  $("#fileInput").addEventListener("change", (e) => {
+    if (e.target.files?.length) handleSelectedFiles(e.target.files);
+  });
+
+  // Auth login / logout
+  $("#loginForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = $("#loginSubmitBtn");
+    btn.disabled = true;
+    try {
+      await api("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: $("#loginPassword").value }),
+      });
+      $("#loginPassword").value = "";
+      closeModal("loginModal");
+      $("#logoutBtn").classList.remove("hidden");
+      await loadFrames(false);
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("#logoutBtn").addEventListener("click", async () => {
+    await api("/api/auth/logout", { method: "POST" });
+    $("#logoutBtn").classList.add("hidden");
+    $("#loginModal").classList.remove("hidden");
+  });
+
+  // Drag & drop anywhere on page
+  let dragDepth = 0;
+  window.addEventListener("dragenter", (e) => {
+    if (e.dataTransfer?.types?.includes("Files")) {
+      dragDepth++;
+      $("#pageDropOverlay").classList.add("active");
+    }
+  });
+  window.addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) $("#pageDropOverlay").classList.remove("active");
+  });
+  window.addEventListener("dragover", (e) => e.preventDefault());
+  window.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    $("#pageDropOverlay").classList.remove("active");
+    if (e.dataTransfer?.files?.length) openUploadModal(e.dataTransfer.files);
+  });
+
+  // Orientation toggles & sliders
+  $$(".pill-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setOrientation(btn.dataset.orient));
+  });
+
+  $("#zoomSlider").addEventListener("input", (e) => {
+    crop.zoom = parseFloat(e.target.value);
+    drawCropCanvas();
+    scheduleEinkPreview();
+  });
+  $("#brightnessSlider").addEventListener("input", (e) => {
+    crop.brightness = parseFloat(e.target.value);
+    $("#valBrightness").textContent = crop.brightness.toFixed(2);
+    scheduleEinkPreview();
+  });
+  $("#contrastSlider").addEventListener("input", (e) => {
+    crop.contrast = parseFloat(e.target.value);
+    $("#valContrast").textContent = crop.contrast.toFixed(2);
+    scheduleEinkPreview();
+  });
+  $("#saturationSlider").addEventListener("input", (e) => {
+    crop.saturation = parseFloat(e.target.value);
+    $("#valSaturation").textContent = crop.saturation.toFixed(2);
+    scheduleEinkPreview();
+  });
+
+  // Interactive pan & wheel zoom on crop canvas
+  const stage = $("#cropStage");
+  stage.addEventListener("pointerdown", (e) => {
+    if (!crop.img) return;
+    crop.dragging = true;
+    crop.dragStartX = e.clientX;
+    crop.dragStartY = e.clientY;
+    crop.startOffX = crop.offsetX;
+    crop.startOffY = crop.offsetY;
+    stage.setPointerCapture(e.pointerId);
+  });
+  stage.addEventListener("pointermove", (e) => {
+    if (!crop.dragging || !crop.img) return;
+    const rect = stage.getBoundingClientRect();
+    const dx = (e.clientX - crop.dragStartX) / rect.width;
+    const dy = (e.clientY - crop.dragStartY) / rect.height;
+    crop.offsetX = crop.startOffX - dx / crop.zoom;
+    crop.offsetY = crop.startOffY - dy / crop.zoom;
+    drawCropCanvas();
+    scheduleEinkPreview();
+  });
+  stage.addEventListener("pointerup", () => {
+    crop.dragging = false;
+  });
+  stage.addEventListener("wheel", (e) => {
+    if (!crop.img) return;
+    e.preventDefault();
+    crop.zoom = Math.max(1, Math.min(3, crop.zoom - e.deltaY * 0.0015));
+    $("#zoomSlider").value = String(crop.zoom);
+    drawCropCanvas();
+    scheduleEinkPreview();
+  }, { passive: false });
+
+  $("#submitUploadBtn").addEventListener("click", submitUpload);
+
+  // Lightbox controls
+  $("#lbEinkBtn").addEventListener("click", () => {
+    state.lightboxMode = "eink";
+    updateLightboxView();
+  });
+  $("#lbOrigBtn").addEventListener("click", () => {
+    state.lightboxMode = "original";
+    updateLightboxView();
+  });
+  $("#lbPinBtn").addEventListener("click", async () => {
+    if (!state.lightboxPhoto) return;
+    await togglePin(state.lightboxPhoto);
+    state.lightboxPhoto.pinned = !state.lightboxPhoto.pinned;
+    updateLightboxView();
+  });
+  $("#lbDeleteBtn").addEventListener("click", () => {
+    if (state.lightboxPhoto) deletePhoto(state.lightboxPhoto);
+  });
+
+  // Settings drawer form
+  $("#settingsForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = activeFrame();
+    if (!f) return;
+    try {
+      await api(`/api/frames/${f.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: $("#setFrameName").value.trim(),
+          subtitle: $("#setFrameSubtitle").value.trim(),
+          orientation: $("#setOrientation").value,
+          refresh_hours: parseInt($("#setRefreshHours").value, 10),
+          shuffle: $("#setShuffle").checked,
+        }),
+      });
+      toast("Frame settings saved");
+      closeModal("settingsDrawer");
+      await loadFrames(true);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("#copyUrlBtn").addEventListener("click", () => {
+    navigator.clipboard.writeText($("#pairManifestUrl").value);
+    toast("Manifest URL copied");
+  });
+  $("#copyTokenBtn").addEventListener("click", () => {
+    navigator.clipboard.writeText($("#pairToken").value);
+    toast("Bearer token copied");
+  });
+  $("#rotateTokenBtn").addEventListener("click", async () => {
+    const f = activeFrame();
+    if (!f) return;
+    const res = await api(`/api/frames/${f.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rotate_token: true }),
+    });
+    $("#pairToken").value = res.frame.token;
+    toast("New device token generated");
+    await loadFrames(true);
+  });
+  $("#deleteFrameBtn").addEventListener("click", async () => {
+    const f = activeFrame();
+    if (!f) return;
+    if (!window.confirm(`Delete "${f.name}" and all of its photos?`)) return;
+    await api(`/api/frames/${f.id}`, { method: "DELETE" });
+    closeModal("settingsDrawer");
+    toast("Frame deleted");
+    await loadFrames(false);
+  });
+
+  // Create new frame
+  $("#newFrameForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api("/api/frames", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: $("#newFrameName").value.trim(),
+          subtitle: $("#newFrameSubtitle").value.trim(),
+        }),
+      });
+      state.activeFrameId = res.frame.id;
+      closeModal("newFrameModal");
+      toast(`Created "${res.frame.name}"`);
+      await loadFrames(true);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+}
+
+bindEvents();
+initAuthAndLoad();
