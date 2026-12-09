@@ -137,10 +137,10 @@ def list_frames() -> list[dict[str, Any]]:
             SELECT f.*,
                    COUNT(p.id) AS photo_count,
                    COALESCE(SUM(p.bytes_gz), 0) AS total_gz_bytes,
-                   (SELECT preview_rel FROM photos p2
-                    WHERE p2.frame_id = f.id
-                    ORDER BY (p2.id = f.pinned_photo_id) DESC, p2.created_at DESC
-                    LIMIT 1) AS cover_preview_rel
+                   COALESCE(
+                       (SELECT p1.preview_rel FROM photos p1 WHERE p1.id = f.pinned_photo_id LIMIT 1),
+                       (SELECT p2.preview_rel FROM photos p2 WHERE p2.frame_id = f.id ORDER BY p2.created_at DESC LIMIT 1)
+                   ) AS cover_preview_rel
             FROM frames f
             LEFT JOIN photos p ON p.frame_id = f.id
             GROUP BY f.id
