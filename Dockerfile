@@ -1,4 +1,12 @@
-FROM python:3.12-slim
+FROM python:3.13-slim
+
+# Debian security fixes land between base image releases, and CI's Trivy gate
+# fails on fixable HIGH and CRITICAL findings.
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 1000 appuser \
+    && useradd -u 1000 -g 1000 -m -s /usr/sbin/nologin appuser
 
 ARG COMMIT=dev
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -6,19 +14,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DATA_DIR=/data \
     APP_COMMIT=${COMMIT}
 
-RUN apt-get update \
-    && apt-get upgrade -y --no-install-recommends \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd -g 1000 appuser \
-    && useradd -u 1000 -g 1000 -m -s /usr/sbin/nologin appuser
-
 WORKDIR /app
 
 COPY server/requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir -r requirements.txt \
-    && pip uninstall -y setuptools wheel 2>/dev/null || true \
-    && rm -rf /usr/local/lib/python3.12/ensurepip /root/.cache/pip
+# Uninstall pip/setuptools/wheel after installing deps so Trivy only scans runtime code.
+RUN pip install --no-cache-dir -r requirements.txt \
+    && pip check \
+    && pip uninstall -y pip setuptools wheel 2>/dev/null || true \
+    && rm -rf /usr/local/lib/python*/ensurepip /root/.cache/pip
 
 COPY server/app ./app
 COPY server/tests ./tests
