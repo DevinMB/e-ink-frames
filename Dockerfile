@@ -15,8 +15,10 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY server/requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir --upgrade pip setuptools wheel \
-    && pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r requirements.txt \
+    && pip uninstall -y setuptools wheel 2>/dev/null || true \
+    && rm -rf /usr/local/lib/python3.12/ensurepip /root/.cache/pip
 
 COPY server/app ./app
 COPY server/tests ./tests
