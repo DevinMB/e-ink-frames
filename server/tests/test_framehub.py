@@ -52,16 +52,16 @@ def test_health_and_seeded_frames(client: TestClient):
 
     frames = client.get("/api/frames").json()["frames"]
     assert len(frames) == 3
-    assert [f["slug"] for f in frames] == ["dad-van", "moms-frame", "in-laws"]
+    assert [f["slug"] for f in frames] == ["travel-frame", "living-room", "kitchen"]
 
     # Rename frame inline via PATCH
     renamed = client.patch(
         f"/api/frames/{frames[0]['id']}",
-        json={"name": "Dad's Road Frame", "subtitle": "Sprinter van"},
+        json={"name": "Road Trip Frame", "subtitle": "Camper van"},
     )
     assert renamed.status_code == 200
-    assert renamed.json()["frame"]["name"] == "Dad's Road Frame"
-    assert renamed.json()["frame"]["subtitle"] == "Sprinter van"
+    assert renamed.json()["frame"]["name"] == "Road Trip Frame"
+    assert renamed.json()["frame"]["subtitle"] == "Camper van"
 
 
 def test_multi_frame_upload_and_device_sync(client: TestClient):
@@ -166,7 +166,7 @@ def test_low_battery_webhook_triggers_once(client: TestClient, monkeypatch: pyte
         )
         assert r1.status_code == 200
         assert len(called) == 1
-        assert called[0]["frame_slug"] == "dad-van"
+        assert called[0]["frame_slug"] == "travel-frame"
         assert called[0]["battery_pct"] == 15
 
         # Second low reading within 72h is deduplicated

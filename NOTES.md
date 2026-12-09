@@ -2,10 +2,10 @@
 
 **Goal:** Build ~3 low-power, affordable E Ink Spectra 6 full-color photo frames that you can easily upload pictures to.
 
-## Use Case & Requirements (Updated Dec 6, 2026)
-- **Recipients:** Older parents (non-technical, needs to be zero-maintenance / dead simple for them).
-- **Van-life parent:** One parent lives in a van and drives all over the country → **low-power battery operation is essential** (strongly favors ESP32-S3 deep sleep over Raspberry Pi).
-- **Van internet:** Only has his phone for internet (no Starlink/router in the van).
+## Use Case & Requirements
+- **Recipients:** Non-technical family members (needs to be zero-maintenance / dead simple to use).
+- **Mobile / van-life frame:** Supports off-grid travel → **low-power battery operation is essential** (strongly favors ESP32-S3 deep sleep over Raspberry Pi).
+- **Intermittent internet:** Works even when the only internet connection is an occasional phone hotspot.
 
 ### Connectivity & Sync Architecture Ideas (Especially for Van Life)
 1. **Local MicroSD Offline Cache (Key Enabler):**
@@ -15,12 +15,12 @@
    - ESP32-S3 can detect USB charging (VBUS) and scan for `WIFI_AUTH_OPEN` networks, connect, verify real internet via HTTPS (TLS ensures safety on untrusted Wi-Fi), and pull a batch of new photos from a cloud/home endpoint.
    - **Caveat:** Most public open Wi-Fi (coffee shops, campgrounds, hotels) uses **captive portals** ("click to accept"), which blocks automated ESP32 connections. Great as a *bonus* opportunism feature, unreliable as the sole sync method.
 3. **Multi-SSID Known List (Recommended Primary Sync):**
-   - Pre-program multiple Wi-Fi credentials on the frame: his **phone hotspot**, **Devin's home Wi-Fi**, and any family/friends' Wi-Fi he visits.
-   - Whenever he turns on his phone hotspot (or visits family) and taps a button—or plugs it in to charge—it auto-connects and batch-downloads all new photos to the SD card in ~10–20 seconds.
+   - Pre-program multiple Wi-Fi credentials on the frame: a **phone hotspot**, **home Wi-Fi**, and any family/friends' Wi-Fi.
+   - Whenever a phone hotspot is enabled (or visiting family) and the sync button is tapped—or plugged in to charge—it auto-connects and batch-downloads all new photos to the SD card in ~10–20 seconds.
 4. **Optional Cellular Fallback (LTE-M / NB-IoT):**
    - A compressed 800×480 6-color image is tiny (~50–150 KB). An IoT SIM + LTE-M module (e.g., SIM7080G or Blues Notecard) could pull new photos anywhere in the country with zero user effort, though it adds ~$25–$45 hardware + minimal data cost and complexity.
 
-## Initial Research Summary (Dec 6, 2026)
+## Initial Research Summary
 
 ### Display Technology: E Ink Spectra 6 (E6)
 - 6 native pigment colors (black, white, red, yellow, blue, green) + dithering for print-like color saturation.
@@ -56,7 +56,7 @@
 
 ## Open Decisions to Iterate On
 - **Decided:** Battery-powered ESP32-S3, 7.3" Spectra 6, 3D-printed ornate filigree frame with recessed 12×3mm N52 magnets + silicone grip pads.
-- **Decided:** Self-hosted photo server on Devin's server — handles web/phone upload, per-frame albums, and server-side 800×480 Spectra 6 cropping/dithering so the ESP32 just pulls ready-to-display images over HTTPS.
+- **Decided:** Self-hosted photo server — handles web/phone upload, per-frame albums, and server-side 800×480 Spectra 6 cropping/dithering so the ESP32 just pulls ready-to-display images over HTTPS.
 - **Next to decide:**
   - Upload UX on the server: standalone web upload page, Immich album sync, or both?
   - Exact storage on the DIY XIAO EE04 build: internal flash (~20–40 photos) vs. adding a tiny SPI microSD breakout (hundreds of photos for van life)?

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Parametric 3D-printable Ornate Filigree Magnetic Frame Generator
-Tailored to Devin's Ordered Hardware (Dec 6, 2026):
+Matched to off-the-shelf hardware dimensions:
   - Electronics: Waveshare ESP32-S3-PhotoPainter 7.3" Spectra 6 w/ Battery (B0FWRJD8HZ)
     (7.3" GDEP073E01 display: 170.2 x 111.2 x 0.91 mm; active 160.0 x 96.0 mm)
   - Magnets: 6 x 12mm x 3mm N52 neodymium discs (B0F4KQZ164)

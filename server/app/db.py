@@ -80,14 +80,14 @@ def init_db() -> None:
         if "low_battery_alerted_at" not in cols:
             conn.execute("ALTER TABLE frames ADD COLUMN low_battery_alerted_at TEXT")
 
-        # Seed 3 starter parent frames on first boot
+        # Seed 3 starter frames on first boot
         count = conn.execute("SELECT COUNT(*) FROM frames").fetchone()[0]
         if count == 0:
             now = utc_now_iso()
             starters = [
-                ("dad-van", "Dad's Van", "On the road • offline-cached", "landscape", 24, 1),
-                ("moms-frame", "Mom's Frame", "Kitchen / Living room", "landscape", 24, 1),
-                ("in-laws", "In-Laws' Frame", "Family highlights", "landscape", 24, 1),
+                ("travel-frame", "Travel Frame", "On the road • offline-cached", "landscape", 24, 1),
+                ("living-room", "Living Room", "Main gallery display", "landscape", 24, 1),
+                ("kitchen", "Kitchen", "Family highlights", "landscape", 24, 1),
             ]
             for slug, name, subtitle, orientation, refresh_hours, shuffle in starters:
                 conn.execute(

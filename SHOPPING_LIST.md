@@ -5,14 +5,14 @@
 
 ---
 
-## Ready-to-Buy Amazon Cart (Verified In Stock, Dec 6, 2026)
+## Ready-to-Buy Amazon Parts List (3-Frame Build)
 
 > **1-Click Add Everything to Your Signed-In Amazon Cart:**  
 > [Add All 5 Items (7 units) to Amazon Cart](https://www.amazon.com/gp/aws/cart/add.html?ASIN.1=B0FWRJD8HZ&Quantity.1=3&ASIN.2=B0F4KQZ164&Quantity.2=1&ASIN.3=B073W1B3G1&Quantity.3=1&ASIN.4=B0D3VHXQH5&Quantity.4=1&ASIN.5=B0B88RFGY9&Quantity.5=1)
 
 | Qty | Item | Live Amazon Price | Subtotal | Direct Link |
 |---:|---|---:|---:|---|
-| **3** | **Waveshare ESP32-S3-PhotoPainter 7.3" Spectra 6 (with Battery)** — All-in-one 7.3" Spectra 6 + ESP32-S3 + LiPo battery + PMIC + RTC + microSD + solid wood frame *(arrives before Christmas)* | $108.99 | $326.97 | [Amazon (`B0FWRJD8HZ`)](https://www.amazon.com/dp/B0FWRJD8HZ) |
+| **3** | **Waveshare ESP32-S3-PhotoPainter 7.3" Spectra 6 (with Battery)** — All-in-one 7.3" Spectra 6 + ESP32-S3 + LiPo battery + PMIC + RTC + microSD + solid wood frame | $108.99 | $326.97 | [Amazon (`B0FWRJD8HZ`)](https://www.amazon.com/dp/B0FWRJD8HZ) |
 | **1** | **30pcs 12mm × 3mm N52 Neodymium Disc Magnets** | $16.99 | $16.99 | [Amazon (`B0F4KQZ164`)](https://www.amazon.com/dp/B0F4KQZ164) |
 | **1** | **300pcs Clear Silicone Adhesive Bumper Pads** (anti-slip for vertical van walls/fridges) | $8.99 | $8.99 | [Amazon (`B073W1B3G1`)](https://www.amazon.com/dp/B073W1B3G1) |
 | **1** | **150pcs M2.5 Brass Heat-Set Inserts** *(for 3D-printed filigree frames)* | $8.98 | $8.98 | [Amazon (`B0D3VHXQH5`)](https://www.amazon.com/dp/B0D3VHXQH5) |
@@ -20,7 +20,7 @@
 | | **Estimated Amazon Subtotal** | | **~$371.91** | *(Drop M2.5 inserts + screws if keeping the wood frames to save ~$19)* |
 
 > [!NOTE]
-> **Firmware note for PhotoPainter (`B0FWRJD8HZ`):** Since PhotoPainter uses different SPI pins than the Seeed EE04 (and also has a built-in AXP2101 PMIC + RTC + microSD slot), just say the word after ordering and I'll add a `Waveshare PhotoPainter` build target right into our FrameHub USB Flasher!
+> **Firmware support (`B0FWRJD8HZ`):** Pre-compiled `Waveshare ESP32-S3-PhotoPainter` firmware (`v2.1.0`) is bundled right into the FrameHub browser USB Flasher with full AXP2101 PMIC and 4-bit SDIO microSD support.
 
 ---
 
@@ -35,7 +35,7 @@ Ships fast from **Amazon** + **Adafruit** (zero 50-pin ribbon headaches; 8-pin S
 - **3 × ESP32-S3 Controller w/ Built-In LiPo Charger** (pick one):
   - **Best plug-and-play:** [Adafruit ESP32-S3 Feather 8MB Flash (PID 5323, $17.50)](https://www.adafruit.com/product/5323) — built-in USB-C LiPo charger, fuel gauge, standard JST-PH 2.0 polarity, fast NYC shipping!
   - **Budget option:** [Seeed XIAO ESP32S3 on Amazon](https://www.amazon.com/s?k=Seeed+Studio+XIAO+ESP32S3) (~$7–$10/ea)
-- **Note:** Once you pick this board, I'll update the 6 GPIO pin numbers in our ESP32 firmware and recompile the browser USB flasher in ~10 seconds!
+- **Note:** If you use an alternative ESP32-S3 board instead of the PhotoPainter, update the 6 SPI GPIO pin constants in `firmware/src/spectra6_epd.h` and rebuild with PlatformIO.
 
 ### Alternative B (All-in-One Amazon Board + Display) — ~$95–$115/ea (~$285–$345 for 3)
 - **3 × Waveshare ESP32-S3-PhotoPainter 7.3" (with Battery)** — Includes the 7.3" Spectra 6 display, ESP32-S3, battery charger, RTC, microSD slot, and solid wood frame (you can keep the wood frames OR move the electronics into your 3D-printed filigree magnetic frames!):
@@ -89,6 +89,6 @@ Ships fast from **Amazon** + **Adafruit** (zero 50-pin ribbon headaches; 8-pin S
 ---
 
 ## Quick Pre-Order Sanity Check
-- [ ] Double-check Seeed Studio US warehouse availability vs. China shipping lead time (especially if targeting Christmas delivery!).
-- [ ] Confirm LiPo pouch dimensions (`L × W × H`) when ordering so we plug exact battery dimensions into our 3D-printed enclosure CAD!
-- [ ] Order **1 extra** 7.3" display or EE04 only if you want a spare (e-ink glass panels are thin and fragile during prototyping — optional!).
+- [ ] Double-check regional warehouse availability vs. overseas shipping lead times if targeting a specific gift date.
+- [ ] Confirm LiPo pouch dimensions (`L × W × H`) when ordering if building a custom DIY enclosure.
+- [ ] Consider ordering **1 extra** 7.3" display if prototyping (e-ink glass panels are thin and fragile).

@@ -182,7 +182,7 @@ function renderEmptyApp() {
   cancelInlineRename();
   $("#renameFrameBtn").classList.add("hidden");
   $("#frameTitle").textContent = "No frames yet";
-  $("#frameSubtitle").textContent = "Create your first parent frame in the sidebar";
+  $("#frameSubtitle").textContent = "Create your first frame in the sidebar";
   $("#telemetryRow").innerHTML = "";
   $("#photoGrid").innerHTML = "";
   $("#emptyState").classList.remove("hidden");
@@ -620,7 +620,7 @@ function renderEinkPreview() {
 async function submitBatchUpload() {
   const selectedIds = $$("#batchFrameCheckboxes input:checked").map((el) => el.value);
   if (!selectedIds.length) {
-    toast("Pick at least one parent frame album");
+    toast("Pick at least one frame album");
     return;
   }
 
@@ -672,7 +672,7 @@ async function submitUpload() {
   if (!crop.file || !crop.img) return;
   const selectedIds = $$("#frameCheckboxes input:checked").map((el) => el.value);
   if (!selectedIds.length) {
-    toast("Pick at least one parent frame album");
+    toast("Pick at least one frame album");
     return;
   }
 
@@ -724,7 +724,7 @@ async function openFlashModal() {
   $("#flashFrameTarget").textContent = `Provisioning "${f.name}" (${f.slug}) — Waveshare ESP32-S3-PhotoPainter 7.3"`;
   const savedUrl = localStorage.getItem("framehub_usb_url");
   $("#usbServerUrl").value = savedUrl || window.location.origin;
-  $("#usbAllowOpenWifi").checked = f.slug.includes("van");
+  $("#usbAllowOpenWifi").checked = f.slug.includes("van") || f.slug.includes("travel");
   $("#usbRotate180").checked = false;
 
   // Warn if browser doesn't expose Web Serial (e.g. non-localhost HTTP or Safari/Firefox)

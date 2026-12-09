@@ -1,13 +1,13 @@
 # Spectra 6 E-Ink Photo Frames — System Architecture
 
 ## Overview
-Three 7.3" E Ink Spectra 6 DIY battery-powered frames (Seeed 7.3" E6 + XIAO ePaper Display Board EE04 + 3.7V LiPo + 3D-printed filigree magnetic enclosure) backed by a lightweight self-hosted web app on Devin's server.
+Three 7.3" E Ink Spectra 6 DIY battery-powered frames backed by a lightweight self-hosted web app.
 
 ---
 
 ## 1. Self-Hosted Photo Hub (Docker / FastAPI + SQLite)
 - **Web Upload UI (Mobile-friendly):**
-  - Separate album/feed for each of the 3 frames (e.g., `dad-van`, `mom`, `in-laws`), plus multi-select checkboxes to push one photo to multiple frames at once.
+  - Separate album/feed for each frame (e.g., `living-room`, `travel-frame`, `kitchen`), plus multi-select checkboxes to push one photo to multiple frames at once.
   - Interactive **crop + Spectra 6 dithering preview** before saving, so faces/colors look great on the 6-color e-ink screen.
   - Per-frame status dashboard showing **last check-in time**, **battery voltage / percentage**, **cached photo count**, and **current photo displayed**.
 - **Device Sync API (HTTPS + per-frame Bearer token):**
@@ -22,8 +22,8 @@ Three 7.3" E Ink Spectra 6 DIY battery-powered frames (Seeed 7.3" E6 + XIAO ePap
   1. Wakes on RTC timer (e.g., once every 24h) OR physical button press (next photo / force sync) OR USB-C plug-in (charging sync).
   2. **Offline-first display:** Picks the next photo from local cache (internal flash or microSD) and refreshes the Spectra 6 display (~15–20s).
   3. **Smart Wi-Fi sync (on schedule or when plugged into USB):**
-     - Tries a priority list of known Wi-Fi networks (home Wi-Fi, family Wi-Fi, dad's phone hotspot).
-     - Optional van-life mode when on USB power: scans for open Wi-Fi, tests HTTPS connectivity to Devin's server (strict TLS verification, automatically skips captive portals).
+     - Tries a priority list of known Wi-Fi networks (home Wi-Fi, family Wi-Fi, phone hotspot).
+     - Optional travel/van-life mode when on USB power: scans for open Wi-Fi, tests HTTPS connectivity to your self-hosted server (strict TLS verification, automatically skips captive portals).
      - Downloads only new/missing photos from its feed manifest, prunes deleted ones, reports battery telemetry, and immediately returns to deep sleep (~10–50 µA).
 
 ---
