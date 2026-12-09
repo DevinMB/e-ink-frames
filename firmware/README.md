@@ -1,6 +1,6 @@
 # FrameHub ESP32-S3 Firmware — Waveshare ESP32-S3-PhotoPainter 7.3" (`B0FWRJD8HZ`)
 
-Compiled, ready-to-flash ESP32-S3 firmware (`v2.1.0`) specifically built for the **Waveshare ESP32-S3-PhotoPainter 7.3" Spectra 6 (with Battery)** using its onboard **AXP2101 PMIC**, **16 MB Flash / 8 MB PSRAM**, and **7.3" GDEP073E01 Spectra 6 display**.
+Compiled, ready-to-flash ESP32-S3 firmware (`v2.2.0`) specifically built for the **Waveshare ESP32-S3-PhotoPainter 7.3" Spectra 6 (with Battery)** using its onboard **AXP2101 PMIC**, **16 MB Flash / 8 MB PSRAM**, and **7.3" GDEP073E01 Spectra 6 display**.
 
 ## How to Flash & Pair (No IDE Needed!)
 1. Open FrameHub in **Chrome or Edge** at **`http://localhost:8088`** (or HTTPS).
@@ -10,7 +10,10 @@ Compiled, ready-to-flash ESP32-S3 firmware (`v2.1.0`) specifically built for the
 
 ## Verified Hardware Map (`Waveshare ESP32-S3-PhotoPainter 7.3"`)
 - **Spectra 6 SPI:** `SCK=10`, `MOSI=11`, `CS=9`, `DC=8`, `RST=12`, `BUSY=13`
-- **AXP2101 PMIC (`0x34`):** `SDA=47`, `SCL=48`, `IRQ=21`; powers display via **ALDO3 (3.3V)**, reports real battery `%` + `mV` + USB VBUS charging detection, and shuts down all unused rails in deep sleep!
+- **AXP2101 PMIC (`0x34`):** `SDA=47`, `SCL=48`, `IRQ=21`; powers display via **ALDO3 (3.3V)**, reports real battery `%` + `mV`, wakes immediately on USB-C plug-in (`VBUS_INSERT_IRQ`), and shuts down unused rails in deep sleep.
+- **Low-Battery & Charging UX:**
+  - When unplugged at `≤ 20%`, renders a crisp **`LOW BAT`** badge in the top-right corner of the display (supports landscape, portrait, and 180° flip).
+  - Plugging in USB-C wakes the frame immediately, removes `LOW BAT`, syncs new photos, and lights the **Red LED** while charging → **Solid Green LED** when full → **LEDs OFF** on unplug.
 - **Buttons:** `KEY` (`GPIO 4`) wakes & advances photo; `BOOT` (`GPIO 0`) held on boot enters 3-minute USB provisioning mode.
 - **LEDs (active-low):** Green (`GPIO 42`), Red (`GPIO 45`).
 

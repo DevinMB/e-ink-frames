@@ -27,7 +27,7 @@ log = logging.getLogger("framehub")
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
 FIRMWARE_DIR = pathlib.Path(__file__).resolve().parent / "firmware_dist"
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
-FIRMWARE_VERSION = "2.1.0"
+FIRMWARE_VERSION = "2.2.0"
 FIRMWARE_PARTS = [
     ("bootloader.bin", 0x0000),
     ("partitions.bin", 0x8000),

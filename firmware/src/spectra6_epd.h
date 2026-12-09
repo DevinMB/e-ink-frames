@@ -49,7 +49,16 @@ constexpr int PIN_SD_D3  = 38;
 
 constexpr size_t E6_WIDTH     = 800;
 constexpr size_t E6_HEIGHT    = 480;
+constexpr size_t E6_ROW_BYTES = E6_WIDTH / 2;              // 400 bytes per scanline
 constexpr size_t E6_BIN_BYTES = (E6_WIDTH * E6_HEIGHT) / 2;  // 192,000 bytes (4-bit packed)
+
+// Native 4-bit Spectra 6 (E6) pigment color codes
+constexpr uint8_t E6_BLACK  = 0x0;
+constexpr uint8_t E6_WHITE  = 0x1;
+constexpr uint8_t E6_YELLOW = 0x2;
+constexpr uint8_t E6_RED    = 0x3;
+constexpr uint8_t E6_BLUE   = 0x5;
+constexpr uint8_t E6_GREEN  = 0x6;
 
 class Spectra6Display {
  public:
@@ -125,53 +134,135 @@ class Spectra6Display {
     return waitBusy(5000);
   }
 
-  bool displayBinFile(File &file, bool rotate180 = false) {
+  bool displayBinFile(File &file, bool rotate180 = false, bool showLowBat = false,
+                      bool portrait = false) {
     if (!file || file.size() < E6_BIN_BYTES) return false;
     if (!initPanel()) return false;
 
     sendCmd(0x10);  // Data Start Transmission (DTM)
-    uint8_t chunk[2048];
+    uint8_t rowBuf[E6_ROW_BYTES];
+    uint8_t txBuf[E6_ROW_BYTES];
     digitalWrite(PIN_DC, HIGH);
     digitalWrite(PIN_CS, LOW);
 
-    if (!rotate180) {
-      size_t remaining = E6_BIN_BYTES;
-      while (remaining > 0) {
-        size_t toRead = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
-        size_t got = file.read(chunk, toRead);
-        if (got == 0) break;
-        spi_.transferBytes(chunk, nullptr, got);
-        remaining -= got;
+    // Precompute file-coordinate bounding box for the LOW BAT badge
+    constexpr int BADGE_W = 156;
+    constexpr int BADGE_H = 42;
+    constexpr int MARGIN  = 14;
+    const int fyMin = MARGIN;
+    const int fyMax = portrait ? (MARGIN + BADGE_W - 1) : (MARGIN + BADGE_H - 1);
+    const int fxMin = portrait ? MARGIN : (static_cast<int>(E6_WIDTH) - MARGIN - BADGE_W);
+    const int fxMax = portrait ? (MARGIN + BADGE_H - 1) : (static_cast<int>(E6_WIDTH) - MARGIN - 1);
+
+    for (int outRow = 0; outRow < static_cast<int>(E6_HEIGHT); outRow++) {
+      const int fy = rotate180 ? (static_cast<int>(E6_HEIGHT) - 1 - outRow) : outRow;
+      if (rotate180) {
+        file.seek(static_cast<size_t>(fy) * E6_ROW_BYTES);
       }
-      digitalWrite(PIN_CS, HIGH);
-      if (remaining != 0) return false;
-    } else {
-      // Stream from end to start, reversing byte order & swapping 4-bit pixel nibbles
-      size_t offset = E6_BIN_BYTES;
-      uint8_t rev[2048];
-      while (offset > 0) {
-        size_t n = offset < sizeof(chunk) ? offset : sizeof(chunk);
-        offset -= n;
-        file.seek(offset);
-        size_t got = file.read(chunk, n);
-        if (got != n) {
-          digitalWrite(PIN_CS, HIGH);
-          return false;
-        }
-        for (size_t i = 0; i < n; i++) {
-          uint8_t b = chunk[n - 1 - i];
-          rev[i] = static_cast<uint8_t>(((b & 0x0F) << 4) | ((b >> 4) & 0x0F));
-        }
-        spi_.transferBytes(rev, nullptr, n);
+      if (file.read(rowBuf, E6_ROW_BYTES) != E6_ROW_BYTES) {
+        digitalWrite(PIN_CS, HIGH);
+        return false;
       }
-      digitalWrite(PIN_CS, HIGH);
+
+      if (showLowBat && fy >= fyMin && fy <= fyMax) {
+        for (int fx = fxMin; fx <= fxMax; fx++) {
+          uint8_t color = E6_BLACK;
+          if (sampleLowBatBadge(fx, fy, portrait, color)) {
+            uint8_t &slot = rowBuf[fx >> 1];
+            if ((fx & 1) == 0) {
+              slot = static_cast<uint8_t>((color << 4) | (slot & 0x0F));
+            } else {
+              slot = static_cast<uint8_t>((slot & 0xF0) | (color & 0x0F));
+            }
+          }
+        }
+      }
+
+      if (!rotate180) {
+        spi_.transferBytes(rowBuf, nullptr, E6_ROW_BYTES);
+      } else {
+        for (size_t i = 0; i < E6_ROW_BYTES; i++) {
+          uint8_t b = rowBuf[E6_ROW_BYTES - 1 - i];
+          txBuf[i] = static_cast<uint8_t>(((b & 0x0F) << 4) | ((b >> 4) & 0x0F));
+        }
+        spi_.transferBytes(txBuf, nullptr, E6_ROW_BYTES);
+      }
     }
 
+    digitalWrite(PIN_CS, HIGH);
     return refreshAndSleep();
   }
 
  private:
   SPIClass spi_{FSPI};
+
+  // Renders a high-contrast 156x42 "LOW BAT" rectangle in the viewer's top-right corner.
+  // Coordinates are evaluated in source .bin space so rotate180 automatically keeps it
+  // right-side up in the viewer's top-right corner on inverted panel mounts.
+  static bool sampleLowBatBadge(int fx, int fy, bool portrait, uint8_t &outColor) {
+    constexpr int BADGE_W = 156;
+    constexpr int BADGE_H = 42;
+    constexpr int MARGIN  = 14;
+
+    int bx, by;
+    if (!portrait) {
+      bx = fx - (static_cast<int>(E6_WIDTH) - MARGIN - BADGE_W);
+      by = fy - MARGIN;
+    } else {
+      // Portrait images (480x800) are rotated 90 deg CCW into 800x480 by server:
+      // (px, py) -> (fx = py, fy = 479 - px), so px = 479 - fy and py = fx.
+      const int px = (static_cast<int>(E6_HEIGHT) - 1) - fy;
+      const int py = fx;
+      bx = px - (static_cast<int>(E6_HEIGHT) - MARGIN - BADGE_W);
+      by = py - MARGIN;
+    }
+
+    if (bx < 0 || bx >= BADGE_W || by < 0 || by >= BADGE_H) return false;
+
+    // 2px Black outer border + 2px White inner frame + Red fill + bold 3x White text
+    if (bx < 2 || bx >= BADGE_W - 2 || by < 2 || by >= BADGE_H - 2) {
+      outColor = E6_BLACK;
+      return true;
+    }
+    if (bx < 4 || bx >= BADGE_W - 4 || by < 4 || by >= BADGE_H - 4) {
+      outColor = E6_WHITE;
+      return true;
+    }
+
+    // 5x7 bitmaps for "LOW BAT" scaled 3x (15x21 px per letter, 9px space, 4px gap)
+    static constexpr uint8_t GLYPHS[7][7] = {
+      {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F},  // L
+      {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E},  // O
+      {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11},  // W
+      {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},  // (space)
+      {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E},  // B
+      {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},  // A
+      {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04},  // T
+    };
+    static constexpr int CHAR_X[7] = {16, 35, 54, 73, 86, 105, 124};
+    static constexpr int CHAR_W[7] = {15, 15, 15,  9, 15,  15,  15};
+    constexpr int TEXT_Y0 = 10;
+    constexpr int SCALE   = 3;
+
+    if (by >= TEXT_Y0 && by < TEXT_Y0 + 7 * SCALE) {
+      const int gy = (by - TEXT_Y0) / SCALE;
+      for (int c = 0; c < 7; c++) {
+        if (bx >= CHAR_X[c] && bx < CHAR_X[c] + CHAR_W[c]) {
+          if (c != 3) {
+            const int gx = (bx - CHAR_X[c]) / SCALE;
+            if ((GLYPHS[c][gy] >> (4 - gx)) & 1) {
+              outColor = E6_WHITE;
+              return true;
+            }
+          }
+          break;
+        }
+      }
+    }
+
+    outColor = E6_RED;
+    return true;
+  }
 
   void reset() {
     digitalWrite(PIN_RST, HIGH);
