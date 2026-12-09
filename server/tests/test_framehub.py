@@ -54,6 +54,15 @@ def test_health_and_seeded_frames(client: TestClient):
     assert len(frames) == 3
     assert [f["slug"] for f in frames] == ["dad-van", "moms-frame", "in-laws"]
 
+    # Rename frame inline via PATCH
+    renamed = client.patch(
+        f"/api/frames/{frames[0]['id']}",
+        json={"name": "Dad's Road Frame", "subtitle": "Sprinter van"},
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["frame"]["name"] == "Dad's Road Frame"
+    assert renamed.json()["frame"]["subtitle"] == "Sprinter van"
+
 
 def test_multi_frame_upload_and_device_sync(client: TestClient):
     frames = client.get("/api/frames").json()["frames"]

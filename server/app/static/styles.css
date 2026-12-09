@@ -416,6 +416,13 @@ html, body {
   margin-bottom: 4px;
 }
 
+.stage-title-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
 .stage-title {
   font-family: var(--font-serif);
   font-size: clamp(32px, 4vw, 44px);
@@ -423,6 +430,55 @@ html, body {
   line-height: 1.05;
   margin: 0;
   letter-spacing: -0.01em;
+  cursor: pointer;
+}
+
+.stage-title:hover {
+  color: #3d3830;
+}
+
+.rename-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--ink-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.rename-icon-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--ink);
+  border-color: var(--border-strong);
+}
+
+.inline-rename-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inline-rename-form input {
+  font-family: var(--font-serif);
+  font-size: clamp(26px, 3.5vw, 36px);
+  line-height: 1.1;
+  padding: 4px 12px;
+  border: 1.5px solid var(--brass);
+  border-radius: 10px;
+  background: var(--bg-surface);
+  color: var(--ink);
+  box-shadow: 0 0 0 3px var(--brass-soft);
+  outline: none;
+  min-width: 220px;
+  max-width: 100%;
 }
 
 .telemetry-row {

@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=2" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -84,7 +84,18 @@
       <header class="stage-header">
         <div class="stage-title-block">
           <div class="stage-kicker" id="frameSubtitle">Loading frame...</div>
-          <h1 class="stage-title" id="frameTitle">Frames</h1>
+          <div class="stage-title-row" id="titleDisplayRow">
+            <h1 class="stage-title" id="frameTitle" title="Click to rename frame">Frames</h1>
+            <button class="rename-icon-btn" id="renameFrameBtn" type="button" title="Rename frame" aria-label="Rename frame">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>
+              <span>Rename</span>
+            </button>
+          </div>
+          <form class="inline-rename-form hidden" id="inlineRenameForm">
+            <input type="text" id="inlineRenameInput" maxlength="60" required aria-label="Frame name" />
+            <button class="btn-primary-pill btn-sm" type="submit">Save</button>
+            <button class="btn-ghost btn-sm" id="inlineRenameCancel" type="button">Cancel</button>
+          </form>
           <div class="telemetry-row" id="telemetryRow"></div>
         </div>
 
@@ -519,6 +530,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=2"></script>
 </body>
 </html>

@@ -179,6 +179,8 @@ function renderSidebar() {
 }
 
 function renderEmptyApp() {
+  cancelInlineRename();
+  $("#renameFrameBtn").classList.add("hidden");
   $("#frameTitle").textContent = "No frames yet";
   $("#frameSubtitle").textContent = "Create your first parent frame in the sidebar";
   $("#telemetryRow").innerHTML = "";
@@ -186,10 +188,55 @@ function renderEmptyApp() {
   $("#emptyState").classList.remove("hidden");
 }
 
+function startInlineRename() {
+  const frame = activeFrame();
+  if (!frame) return;
+  $("#inlineRenameInput").value = frame.name;
+  $("#titleDisplayRow").classList.add("hidden");
+  $("#inlineRenameForm").classList.remove("hidden");
+  const inp = $("#inlineRenameInput");
+  inp.focus();
+  inp.select();
+}
+
+function cancelInlineRename() {
+  $("#inlineRenameForm").classList.add("hidden");
+  $("#titleDisplayRow").classList.remove("hidden");
+}
+
+async function saveInlineRename(e) {
+  e.preventDefault();
+  const frame = activeFrame();
+  if (!frame) return;
+  const newName = $("#inlineRenameInput").value.trim();
+  if (!newName) {
+    toast("Frame name cannot be empty");
+    return;
+  }
+  if (newName === frame.name) {
+    cancelInlineRename();
+    return;
+  }
+  try {
+    await api(`/api/frames/${frame.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: newName }),
+    });
+    cancelInlineRename();
+    toast(`Renamed to "${newName}"`);
+    await loadFrames(true);
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
 function renderStage() {
   const frame = activeFrame();
   if (!frame) return renderEmptyApp();
 
+  cancelInlineRename();
+  $("#renameFrameBtn").classList.remove("hidden");
   $("#frameTitle").textContent = frame.name;
   $("#mobileFrameTitle").textContent = frame.name;
   $("#frameSubtitle").textContent = frame.subtitle || `${frame.slug} · 7.3" Spectra 6`;
@@ -852,6 +899,13 @@ function bindEvents() {
   $("#emptyUploadBtn").addEventListener("click", () => openUploadModal());
   $("#openFlashBtn").addEventListener("click", openFlashModal);
   $("#openSettingsBtn").addEventListener("click", openSettingsDrawer);
+  $("#renameFrameBtn").addEventListener("click", startInlineRename);
+  $("#frameTitle").addEventListener("click", startInlineRename);
+  $("#inlineRenameForm").addEventListener("submit", saveInlineRename);
+  $("#inlineRenameCancel").addEventListener("click", cancelInlineRename);
+  $("#inlineRenameInput").addEventListener("keydown", (e) => {
+    if (e.key === "Escape") cancelInlineRename();
+  });
   $("#usbWriteConfigBtn").addEventListener("click", writeConfigViaUsb);
   $("#usbTestSyncBtn").addEventListener("click", triggerUsbSync);
   $("#openNewFrameBtn").addEventListener("click", () => {
