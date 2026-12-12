@@ -47,17 +47,15 @@ class FrameParams:
     active_h: float = 95.4
     active_offset_y: float = 1.6    # shifts active aperture slightly up from bottom FPC chin
 
-    # Outer ornate filigree frame dimensions
+    # Outer ornate filigree frame dimensions (100% flat-bottom, zero-support face-up print)
     border_w: float = 24.5          # lush scrollwork + M2.5 insert boss clearance
-    bezel_base_t: float = 5.4       # structural front slab thickness
-    bezel_lip_h: float = 4.6        # rear overlap skirt aligning backplate
-    panel_seat_depth: float = 1.9   # recessed pocket for 0.91mm glass + 1mm foam tape
+    bezel_base_t: float = 5.8       # solid flat slab on build plate (houses 5.0mm M2.5 inserts)
+    panel_seat_depth: float = 1.9   # upward-facing glass pocket on backplate (0.91mm glass + 1mm foam)
     filigree_h: float = 2.0         # raised relief height (super crisp at 0.16mm layers)
 
-    # PhotoPainter Magnetic Backplate (open universal cavity for PhotoPainter PCB + LiPo)
+    # PhotoPainter Magnetic Backplate (flush 208.4 x 144.4mm outer edge, zero-support back-down print)
     back_wall_t: float = 4.4        # solid floor housing 3.2mm magnet pockets
-    back_cavity_h: float = 14.5     # generous depth for PhotoPainter PCB + 1500mAh LiPo + foam
-    back_clearance: float = 0.35    # slip fit inside bezel skirt
+    back_cavity_h: float = 12.5     # spacious depth for PhotoPainter PCB + 1500mAh LiPo + foam
 
     # Magnets: B0F4KQZ164 (12mm x 3mm N52 discs)
     mag_dia: float = 12.35          # +0.35mm press/glue fit
@@ -67,16 +65,16 @@ class FrameParams:
     grip_dia: float = 9.0           # +0.5mm easy centering pocket
     grip_depth: float = 1.3         # leaves ~1.2mm soft silicone proud for high-shear van grip
 
-    # Fasteners: B0D3VHXQH5 (M2.5 inserts) + B0B88RFGY9 (M2.5 x 8mm socket head screws)
+    # Fasteners: B0D3VHXQH5 (M2.5 inserts) + B0B88RFGY9 (M2.5 x 8-10mm socket head screws)
     insert_dia: float = 3.65        # ideal melt-in hole for M2.5 knurled brass inserts
-    insert_depth: float = 5.4
+    insert_depth: float = 5.0       # leaves 0.8mm solid ceiling + 2.0mm filigree above insert
     screw_thru_dia: float = 2.9     # M2.5 clearance
-    screw_head_dia: float = 5.2     # M2.5 socket head cap counterbore (head OD 4.5mm)
-    screw_head_depth: float = 2.8
+    screw_head_dia: float = 5.4     # M2.5 socket head cap + 2mm hex driver tunnel (head OD 4.5mm)
+    screw_head_depth: float = 2.8   # counterbore depth on tolerance test coupon
+    screw_flange_t: float = 5.0     # backplate flange thickness (pairs cleanly with M2.5 x 8-10mm screws)
 
-    # Side USB-C + button + TF access channel (wide slot for PhotoPainter edge I/O)
+    # Side USB-C + button + TF + LED access U-notch (open to top edge -> zero bridge!)
     io_slot_len: float = 46.0
-    io_slot_h: float = 8.5
 
     @property
     def outer_w(self) -> float:
@@ -279,43 +277,41 @@ def grip_positions() -> list[tuple[float, float]]:
     ]
 
 
+def locating_pin_positions() -> list[tuple[float, float]]:
+    """2 asymmetric locating pins so the bezel self-aligns and cannot be mounted upside-down."""
+    return [(-93.5, 0.0), (93.5, 34.0)]
+
+
 # ---------- Part 1: Ornate Filigree Front Bezel ----------
 
 
 def build_front_bezel(p: FrameParams) -> m3d.Manifold:
-    """Print FACE-UP (flat rear skirt on build plate, zero supports)."""
+    """Print FACE-UP: 100% flat rear face on build plate at Z=0 (ZERO overhangs, ZERO supports)."""
     outer_poly = rounded_rect(p.outer_w, p.outer_h, 9.5)
     window_poly = rounded_rect(p.active_w, p.active_h, 1.5, 0.0, p.active_offset_y)
 
-    # Rear perimeter skirt overlapping the backplate
-    skirt_inner = rounded_rect(p.outer_w - 11.0, p.outer_h - 11.0, 6.0)
-    bezel = extrude_geom(outer_poly.difference(skirt_inner), p.bezel_lip_h, z0=0.0)
+    # Solid flat structural bezel slab sitting completely flat on the build plate (Z = 0 .. bezel_base_t)
+    bezel = extrude_geom(outer_poly.difference(window_poly), p.bezel_base_t, z0=0.0)
 
-    # Front structural slab
-    z_slab = p.bezel_lip_h
-    bezel = bezel + extrude_geom(outer_poly.difference(window_poly), p.bezel_base_t, z0=z_slab)
-
-    # Stepped classical outer molding rim + inner mat fillet
-    z_front = z_slab + p.bezel_base_t
+    # Stepped classical outer molding rim + inner mat fillet on top face
+    z_front = p.bezel_base_t
     outer_rim = outer_poly.difference(rounded_rect(p.outer_w - 4.2, p.outer_h - 4.2, 7.8))
     inner_fillet = rounded_rect(p.active_w + 5.2, p.active_h + 5.2, 2.2, 0.0, p.active_offset_y).difference(window_poly)
     bezel = bezel + extrude_geom(outer_rim, 1.8, z0=z_front)
     bezel = bezel + extrude_geom(inner_fillet, 1.1, z0=z_front)
 
-    # Raised 3D Ornate Filigree Relief
+    # Raised 3D Ornate Filigree Relief (strictly supported by flat slab below)
     filigree_2d = sa.translate(build_filigree_pattern(p), yoff=p.active_offset_y * 0.5)
     filigree_2d = filigree_2d.difference(rounded_rect(p.active_w + 4.4, p.active_h + 4.4, 2.0, 0.0, p.active_offset_y))
     bezel = bezel + extrude_geom(filigree_2d, p.filigree_h, z0=z_front)
 
-    # Recessed rear display pocket for 170.2 x 111.2mm Spectra 6 panel
-    pocket_poly = rounded_rect(p.pocket_w, p.pocket_h, 1.2)
-    bezel = bezel - extrude_geom(pocket_poly, p.panel_seat_depth + 0.5, z0=z_slab - 0.5)
+    # 6 x M2.5 Heat-Set Insert Holes from bottom face (sized for B0D3VHXQH5 inserts)
+    boss_holes = [sg.Point(sx, sy).buffer(p.insert_dia / 2.0, resolution=18) for sx, sy in screw_positions(p)]
+    bezel = bezel - extrude_geom(so.unary_union(boss_holes), p.insert_depth + 0.2, z0=-0.2)
 
-    # 6 x M2.5 Heat-Set Insert Bosses (sized for B0D3VHXQH5 inserts)
-    boss_outer = [sg.Point(sx, sy).buffer(4.3, resolution=18) for sx, sy in screw_positions(p)]
-    boss_holes = [sg.Point(sx, sy).buffer(p.insert_dia / 2.0, resolution=16) for sx, sy in screw_positions(p)]
-    bezel = bezel + extrude_geom(so.unary_union(boss_outer), p.bezel_lip_h, z0=0.0)
-    bezel = bezel - extrude_geom(so.unary_union(boss_holes), p.insert_depth + 0.5, z0=-0.2)
+    # 2 x Asymmetric Locating Pin Sockets from bottom face (mates with backplate top pins)
+    pin_sockets = [sg.Point(px, py).buffer(2.1, resolution=18) for px, py in locating_pin_positions()]
+    bezel = bezel - extrude_geom(so.unary_union(pin_sockets), 3.0 + 0.2, z0=-0.2)
 
     return bezel
 
@@ -324,31 +320,35 @@ def build_front_bezel(p: FrameParams) -> m3d.Manifold:
 
 
 def build_photopainter_backplate(p: FrameParams) -> m3d.Manifold:
-    """Print BACK-DOWN (magnet pockets on build plate, zero supports).
+    """Print BACK-DOWN (magnet pockets on build plate, ZERO overhangs, ZERO supports).
 
-    Uses a clean, spacious internal cavity (182 x 118 x 14.5 mm) engineered to fit the
-    Waveshare ESP32-S3-PhotoPainter main PCB + included 1500mAh LiPo battery + foam pad
-    comfortably without pinching the 50-pin e-paper ribbon.
+    Flush 208.4 x 144.4 mm outer silhouette matching the front bezel:
+      - Z = 0.0 .. 4.4 mm:  solid rear floor with 6x magnet & 6x silicone bumper pockets
+      - Z = 4.4 .. 16.9 mm: spacious 165 x 106 x 12.5 mm electronics/battery bay
+      - Z = 16.9 .. 18.8 mm: upward-facing 171.1 x 112.1 x 1.9 mm recessed glass display pocket
     """
-    bw = p.outer_w - 11.0 - 2 * p.back_clearance
-    bh = p.outer_h - 11.0 - 2 * p.back_clearance
-    total_h = p.back_wall_t + p.back_cavity_h
+    z_pocket = p.back_wall_t + p.back_cavity_h
+    total_h = z_pocket + p.panel_seat_depth
 
-    outer_poly = rounded_rect(bw, bh, 5.6)
-    cavity_poly = rounded_rect(bw - 14.0, bh - 14.0, 4.0)
+    outer_poly = rounded_rect(p.outer_w, p.outer_h, 9.5)
+    cavity_poly = rounded_rect(165.0, 106.0, 4.0)
+    pocket_poly = rounded_rect(p.pocket_w, p.pocket_h, 1.2)
 
-    # Base floor + perimeter walls
+    # 1. Solid rear floor (Z = 0 .. 4.4)
     back = extrude_geom(outer_poly, p.back_wall_t, z0=0.0)
+    # 2. Main electronics cavity perimeter walls (Z = 4.4 .. 16.9) -> leaves 3.05mm glass support shelf
     back = back + extrude_geom(outer_poly.difference(cavity_poly), p.back_cavity_h, z0=p.back_wall_t)
+    # 3. Upward-facing recessed glass display pocket rim (Z = 16.9 .. 18.8) -> zero overhangs!
+    back = back + extrude_geom(outer_poly.difference(pocket_poly), p.panel_seat_depth, z0=z_pocket)
 
-    # Low internal stand-off ribs (2.0mm high) supporting the PhotoPainter PCB cleanly above
-    # the magnet pockets while leaving full open room for the LiPo pouch & FPC cable!
+    # 2 x Asymmetric Locating Pins on top rim (Z = 18.8 .. 21.2)
+    pins = [sg.Point(px, py).buffer(1.9, resolution=18) for px, py in locating_pin_positions()]
+    back = back + extrude_geom(so.unary_union(pins), 2.4 + 0.5, z0=total_h - 0.5)
+
+    # Low internal stand-off ribs (2.2mm high) supporting the PhotoPainter PCB above the magnet pockets
     ribs = so.unary_union([
         rounded_rect(12.0, 56.0, 2.0, cx=-45.0, cy=0.0),
         rounded_rect(12.0, 56.0, 2.0, cx=45.0, cy=0.0),
-        # Soft corner retaining tabs for 2mm EVA foam pad behind display
-        rounded_rect(6.0, 18.0, 1.5, cx=-(bw / 2.0 - 11.0), cy=0.0),
-        rounded_rect(6.0, 18.0, 1.5, cx=(bw / 2.0 - 11.0), cy=0.0),
     ])
     back = back + extrude_geom(ribs, 2.2, z0=p.back_wall_t)
 
@@ -360,15 +360,22 @@ def build_photopainter_backplate(p: FrameParams) -> m3d.Manifold:
     grip_holes = [sg.Point(gx, gy).buffer(p.grip_dia / 2.0, resolution=18) for gx, gy in grip_positions()]
     back = back - extrude_geom(so.unary_union(grip_holes), p.grip_depth + 0.15, z0=-0.15)
 
-    # 6 x Countersunk M2.5 Screw Holes (B0B88RFGY9 M2.5x8mm socket head screws)
-    screw_thru = [sg.Point(sx, sy).buffer(p.screw_thru_dia / 2.0, resolution=16) for sx, sy in screw_positions(p)]
-    screw_cbore = [sg.Point(sx, sy).buffer(p.screw_head_dia / 2.0, resolution=18) for sx, sy in screw_positions(p)]
-    back = back - extrude_geom(so.unary_union(screw_thru), total_h + 1.0, z0=-0.5)
-    back = back - extrude_geom(so.unary_union(screw_cbore), p.screw_head_depth + 0.2, z0=-0.2)
+    # 6 x Deep Counterbored M2.5 Screw Channels with 45-degree self-supporting transition cones
+    # (5.0mm upper flange pairs cleanly with M2.5 x 8-10mm socket head screws from B0B88RFGY9)
+    cbore_h = total_h - p.screw_flange_t
+    r_big = p.screw_head_dia / 2.0
+    r_small = p.screw_thru_dia / 2.0
+    cone_h = r_big - r_small  # exact 45-degree cone -> prints cleanly with zero supports!
+    for sx, sy in screw_positions(p):
+        thru = m3d.Manifold.cylinder(total_h + 1.0, r_small, r_small, 20).translate((sx, sy, -0.5))
+        cbore = m3d.Manifold.cylinder(cbore_h + 0.2, r_big, r_big, 24).translate((sx, sy, -0.2))
+        cone = m3d.Manifold.cylinder(cone_h, r_big, r_small, 24).translate((sx, sy, cbore_h))
+        back = back - thru - cbore - cone
 
-    # Generous Side I/O Access Cutout on right edge (USB-C charging + BOOT/KEY/PWR buttons + TF card)
-    io_cut = sg.box(bw / 2.0 - 14.0, -p.io_slot_len / 2.0, bw / 2.0 + 2.0, p.io_slot_len / 2.0)
-    back = back - extrude_geom(io_cut, p.io_slot_h, z0=p.back_wall_t + 2.5)
+    # Open-top Side I/O Access U-Notch on right edge (USB-C + BOOT/KEY/PWR + microSD + charge LEDs)
+    # Opens cleanly all the way to Z = total_h so there is ZERO horizontal bridge!
+    io_cut = sg.box(80.0, -p.io_slot_len / 2.0, p.outer_w / 2.0 + 2.0, p.io_slot_len / 2.0)
+    back = back - extrude_geom(io_cut, total_h - (p.back_wall_t + 2.5) + 1.0, z0=p.back_wall_t + 2.5)
 
     # Rear recessed service window (optional access to PWR/KEY buttons + LED status check)
     rear_slot = rounded_rect(26.0, 10.0, 3.0, cx=0.0, cy=0.0)
