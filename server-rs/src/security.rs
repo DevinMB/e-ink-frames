@@ -181,12 +181,39 @@ pub async fn security_middleware(
     }
 
     let mut resp = next.run(req).await;
-    state.metrics.record_request(
-        method.as_str(),
-        &path,
-        resp.status().as_u16(),
-        started.elapsed().as_millis() as u64,
-    );
+    let status_u16 = resp.status().as_u16();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    state
+        .metrics
+        .record_request(method.as_str(), &path, status_u16, elapsed_ms);
+
+    // If Admin Usage Diary is ON, record mutating browser actions & API errors (route + status + ms only, NEVER bodies/secrets!)
+    if state.diary_is_on()
+        && path.starts_with("/api/")
+        && !path.starts_with("/api/usage")
+        && !is_device_api
+        && (is_mutating || status_u16 >= 400)
+    {
+        let group = crate::metrics::MetricsCollector::normalize_route(&path);
+        let app_page: String = headers
+            .get("x-app-page")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| {
+                s.chars()
+                    .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                    .take(120)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let _ = state.db.diary_record(
+            "action",
+            &app_page,
+            &format!("{} {}", method.as_str(), group),
+            &status_u16.to_string(),
+            Some(elapsed_ms as i64),
+            "",
+        );
+    }
     let h = resp.headers_mut();
     h.insert(
         header::HeaderName::from_static("content-security-policy"),

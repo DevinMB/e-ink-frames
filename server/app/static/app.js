@@ -125,7 +125,13 @@ function fmtRelative(iso) {
 }
 
 async function api(url, opts = {}) {
-  const res = await fetch(url, opts);
+  const fetchOpts = { ...opts };
+  if (diary.on && url.startsWith("/api/") && !url.startsWith("/api/usage")) {
+    const hdrs = new Headers(fetchOpts.headers || {});
+    hdrs.set("X-App-Page", diaryCurrentPage());
+    fetchOpts.headers = hdrs;
+  }
+  const res = await fetch(url, fetchOpts);
   if (res.status === 401 && !url.startsWith("/api/auth/")) {
     $("#loginModal").classList.remove("hidden");
     throw new Error("Please sign in to continue");
@@ -136,6 +142,9 @@ async function api(url, opts = {}) {
       const data = await res.json();
       if (data.detail) msg = data.detail;
     } catch (_) {}
+    if (diary.on && !url.startsWith("/api/usage")) {
+      diaryRecord("error", { name: `${fetchOpts.method || "GET"} ${url.split("?")[0]}`, outcome: String(res.status), detail: msg });
+    }
     throw new Error(msg);
   }
   return res.json();
@@ -255,6 +264,7 @@ async function initAuthAndLoad() {
     await loadDisplays();
     await loadFrames(false);
     if (isSocialEnabled()) refreshFriendsBadge();
+    if (isAdminUser()) initAdminUsageDiary();
     await consumeSharedPwaPhoto();
   } catch (err) {
     toast(err.message);
@@ -542,6 +552,7 @@ function updateLightboxView() {
 // ---------- Upload & Interactive Crop Studio ----------
 
 function openUploadModal(preloadedFiles = null) {
+  closeMobileSidebar();
   resetCropStudio();
   populateFrameCheckboxes();
   const cur = activeFrame();
@@ -1527,6 +1538,7 @@ async function refreshFriendsBadge() {
 
 async function openFriendsModal() {
   if (!isSocialEnabled()) return;
+  closeMobileSidebar();
   $("#friendsModal").classList.remove("hidden");
   await refreshFriendsModal();
 }
@@ -1680,18 +1692,23 @@ function setAdminTab(tab) {
   $$("[data-admin-tab]").forEach((b) => b.classList.toggle("active", b.dataset.adminTab === tab));
   $("#adminTabFleet").classList.toggle("hidden", tab !== "fleet");
   $("#adminTabMetrics").classList.toggle("hidden", tab !== "metrics");
+  $("#adminTabDiary").classList.toggle("hidden", tab !== "diary");
   $("#adminTabUsers").classList.toggle("hidden", tab !== "users");
   $("#adminTabInvites").classList.toggle("hidden", tab !== "invites");
   $("#adminTabCircles").classList.toggle("hidden", tab !== "circles");
   $("#adminTabWifi").classList.toggle("hidden", tab !== "wifi");
   if (tab === "metrics") {
     refreshObservabilityMetrics(false);
+  } else if (tab === "diary") {
+    refreshUsageDiary();
   }
+  diaryTrackScreenChange();
   syncMetricsAutoRefresh();
 }
 
 async function openAdminConsole(initialTab = "fleet") {
   if (!isAdminUser()) return;
+  closeMobileSidebar();
   $("#adminModal").classList.remove("hidden");
   setAdminTab(initialTab);
   await refreshAdminConsole();
@@ -2082,6 +2099,274 @@ function renderObservabilityDashboard(data) {
       feed.appendChild(row);
     }
   }
+}
+
+// ---------- Argus-Style Usage Diary (Admin-only client collector + floating Note button) ----------
+
+const diary = {
+  on: false,
+  status: null,
+  events: [],
+  filter: "",
+  queue: [],
+  flushTimer: null,
+  currentPage: "",
+  pageSince: null,
+  seenErrors: new Set(),
+  watchersBound: false,
+};
+
+function diaryViewport() {
+  return `${window.innerWidth}x${window.innerHeight}`;
+}
+
+function diaryCurrentPage() {
+  if (!$("#adminModal")?.classList.contains("hidden")) {
+    const activeTab = $(".admin-tabs .seg-btn.active")?.dataset?.adminTab || "fleet";
+    return `admin:${activeTab}`;
+  }
+  if (!$("#uploadModal")?.classList.contains("hidden")) {
+    return crop.editingPhoto ? "modal:edit-photo" : state.batchFiles.length > 1 ? "modal:batch-upload" : "modal:upload";
+  }
+  if (!$("#lightboxModal")?.classList.contains("hidden")) return "modal:lightbox";
+  if (!$("#settingsDrawer")?.classList.contains("hidden")) return "drawer:settings";
+  if (!$("#notesDrawer")?.classList.contains("hidden")) return "drawer:notes";
+  if (!$("#friendsModal")?.classList.contains("hidden")) return "modal:friends";
+  if (!$("#flashModal")?.classList.contains("hidden")) return "modal:flash-usb";
+  if (!$("#adoptModal")?.classList.contains("hidden")) return "modal:adopt";
+  if (!$("#newFrameModal")?.classList.contains("hidden")) return "modal:new-frame";
+  const f = activeFrame();
+  return f ? `gallery:${f.slug}` : "gallery:empty";
+}
+
+function diaryRecord(kind, fields = {}) {
+  if (!diary.on || !isAdminUser()) return;
+  diary.queue.push({
+    kind,
+    page: fields.page || diaryCurrentPage(),
+    name: fields.name || diaryViewport(),
+    outcome: fields.outcome || "",
+    ms: fields.ms != null ? Math.max(0, Math.round(fields.ms)) : null,
+    detail: String(fields.detail || "").slice(0, 2000),
+  });
+  if (diary.queue.length >= 25 || kind === "note") {
+    diaryFlush(false);
+  } else if (!diary.flushTimer) {
+    diary.flushTimer = setTimeout(() => diaryFlush(false), 5000);
+  }
+}
+
+function diaryFlush(leaving = false) {
+  clearTimeout(diary.flushTimer);
+  diary.flushTimer = null;
+  if (!diary.on || !isAdminUser() || !diary.queue.length) return Promise.resolve();
+  const batch = diary.queue.splice(0, 50);
+  return fetch("/api/usage/events", {
+    method: "POST",
+    keepalive: leaving,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ events: batch }),
+  }).catch(() => {});
+}
+
+function diaryTrackScreenChange() {
+  if (!diary.on) return;
+  const next = diaryCurrentPage();
+  if (diary.currentPage && diary.currentPage !== next && diary.pageSince != null) {
+    const dwell = Date.now() - diary.pageSince;
+    if (dwell >= 300) {
+      diaryRecord("page", { page: diary.currentPage, name: diaryViewport(), ms: dwell });
+    }
+  }
+  diary.currentPage = next;
+  diary.pageSince = document.visibilityState === "visible" ? Date.now() : null;
+  if (!$("#diaryNoteForm")?.classList.contains("hidden")) {
+    $("#diaryNoteCtx").textContent = `${next} · ${diaryViewport()}`;
+  }
+}
+
+function setDiaryEnabled(on) {
+  diary.on = Boolean(on) && isAdminUser();
+  $("#diaryNoteWrap")?.classList.toggle("hidden", !diary.on);
+  if (!diary.on) {
+    diary.queue = [];
+    diary.pageSince = null;
+    $("#diaryNoteForm")?.classList.add("hidden");
+    return;
+  }
+  diary.currentPage = diaryCurrentPage();
+  diary.pageSince = document.visibilityState === "visible" ? Date.now() : null;
+  bindDiaryWatchersOnce();
+}
+
+function bindDiaryWatchersOnce() {
+  if (diary.watchersBound) return;
+  diary.watchersBound = true;
+
+  // Dwell time tracking: pause when hidden, flush with keepalive on tab close
+  const onVis = () => {
+    if (!diary.on) return;
+    if (document.visibilityState === "visible") {
+      diary.currentPage = diaryCurrentPage();
+      diary.pageSince = Date.now();
+    } else {
+      if (diary.pageSince != null && diary.currentPage) {
+        diaryRecord("page", { page: diary.currentPage, name: diaryViewport(), ms: Date.now() - diary.pageSince });
+      }
+      diary.pageSince = null;
+      diaryFlush(true);
+    }
+  };
+  document.addEventListener("visibilitychange", onVis);
+  window.addEventListener("pagehide", onVis);
+
+  // Detect modal/screen transitions + visible error banners ([role="alert"], .alert-banner)
+  let obsPending = null;
+  const obs = new MutationObserver(() => {
+    if (!diary.on || obsPending) return;
+    obsPending = setTimeout(() => {
+      obsPending = null;
+      diaryTrackScreenChange();
+      for (const el of document.querySelectorAll('[role="alert"], .alert-banner:not(.hidden)')) {
+        const text = (el.textContent || "").trim();
+        if (!text) continue;
+        const key = `${diaryCurrentPage()}|${text}`;
+        if (!diary.seenErrors.has(key)) {
+          diary.seenErrors.add(key);
+          diaryRecord("error", { detail: text });
+        }
+      }
+    }, 300);
+  });
+  obs.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
+
+  // Uncaught JS errors & unhandled promise rejections
+  window.addEventListener("error", (e) => {
+    if (!diary.on) return;
+    diaryRecord("error", { name: "js_error", detail: `${e.message || "Script error"} (${e.filename || ""}:${e.lineno || 0})` });
+  });
+  window.addEventListener("unhandledrejection", (e) => {
+    if (!diary.on) return;
+    const msg = e.reason?.message || String(e.reason || "Unhandled rejection");
+    diaryRecord("error", { name: "promise_rejection", detail: msg });
+  });
+}
+
+async function initAdminUsageDiary() {
+  if (!isAdminUser()) return;
+  try {
+    const st = await api("/api/usage");
+    diary.status = st;
+    setDiaryEnabled(Boolean(st.on));
+  } catch (_) {}
+}
+
+function fmtDiaryDate(unixSec) {
+  if (!unixSec) return "—";
+  return new Date(unixSec * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+async function refreshUsageDiary() {
+  if (!isAdminUser()) return;
+  try {
+    await diaryFlush(false);
+    const kindQ = diary.filter ? `&kind=${encodeURIComponent(diary.filter)}` : "";
+    const data = await api(`/api/usage/events?limit=250${kindQ}`);
+    diary.status = data.status;
+    diary.events = data.events || [];
+    setDiaryEnabled(Boolean(data.status?.on));
+    renderUsageDiary();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function renderUsageDiary() {
+  const v = diary.status;
+  if (!v) return;
+  const badge = $("#diaryStateBadge");
+  badge.className = `obs-status-badge ${v.on ? "online" : "unpaired"}`;
+  badge.textContent = v.on ? "Recording" : "Off";
+
+  const left = v.on && v.until ? Math.max(1, Math.ceil((v.until - Date.now() / 1000) / 86400)) : 0;
+  const summary = $("#diarySummaryLine");
+  if (v.on) {
+    summary.textContent = `On since ${fmtDiaryDate(v.started)} · ${left} day${left === 1 ? "" : "s"} left (until ${fmtDiaryDate(v.until)}) · ${v.entries} entries, ${v.notes} notes, ${v.errors} errors.`;
+  } else if (v.until) {
+    summary.textContent = `Off since ${fmtDiaryDate(v.until)} · ${v.entries} entries kept until ${fmtDiaryDate(v.forget_at)}.`;
+  } else {
+    summary.textContent = `Off by default — turn it on for ${v.days || 21} days to log screens, actions, errors & quick notes.`;
+  }
+
+  $("#diaryToggleBtn").textContent = v.on ? "Turn off" : `Keep a diary for ${v.days || 21} days`;
+  $("#diaryDownloadBtn").classList.toggle("hidden", !(v.entries > 0));
+  $("#diaryCopyMdBtn").classList.toggle("hidden", !(v.entries > 0));
+  $("#diaryDeleteBtn").classList.toggle("hidden", !(v.entries > 0));
+  $("#diaryTokenBtn").textContent = v.token ? "Make a new read token" : "Make a read token";
+
+  const list = $("#diaryEntriesList");
+  list.textContent = "";
+  if (!diary.events.length) {
+    const p = document.createElement("p");
+    p.className = "field-hint";
+    p.style.margin = "8px 0";
+    p.textContent = v.on
+      ? "Diary is active — browse around or tap the bottom-right Note button to log your first finding."
+      : "No entries recorded yet.";
+    list.appendChild(p);
+    return;
+  }
+
+  for (const ev of diary.events) {
+    const row = document.createElement("div");
+    row.className = "obs-event-row";
+
+    const ts = document.createElement("span");
+    ts.className = "obs-ev-time";
+    ts.textContent = new Date(ev.at * 1000).toLocaleTimeString([], { hour12: false });
+
+    const tag = document.createElement("span");
+    tag.className = `obs-ev-tag ${ev.kind}`;
+    tag.textContent = ev.kind;
+
+    const det = document.createElement("span");
+    det.className = "obs-ev-detail";
+    const parts = [];
+    if (ev.page) parts.push(`[${ev.page}]`);
+    if (ev.name && ev.kind !== "note") parts.push(ev.name);
+    if (ev.detail) parts.push(ev.detail);
+    else if (ev.kind === "page" && ev.ms != null) parts.push(`viewed ${(ev.ms / 1000).toFixed(1)}s`);
+    det.textContent = parts.join(" · ") || ev.kind;
+
+    const right = document.createElement("span");
+    right.className = "obs-ev-status";
+    right.textContent = ev.outcome || (ev.ms != null ? `${ev.ms}ms` : "");
+
+    row.append(ts, tag, det, right);
+    list.appendChild(row);
+  }
+}
+
+function buildDiaryMarkdownSummary(events) {
+  const notes = events.filter((e) => e.kind === "note");
+  const errors = events.filter((e) => e.kind === "error" || (e.kind === "action" && Number(e.outcome) >= 400));
+  const lines = [`# FrameHub Usage Diary (${new Date().toISOString().slice(0, 10)})`, ""];
+  lines.push(`- **Total entries:** ${events.length} (${notes.length} notes, ${errors.length} errors)`);
+  if (notes.length) {
+    lines.push("", "## Notes");
+    for (const n of notes) {
+      const t = new Date(n.at * 1000).toISOString().slice(11, 19);
+      lines.push(`- \`${t}\` **[${n.page || "app"}]** (${n.name || ""}): ${n.detail}`);
+    }
+  }
+  if (errors.length) {
+    lines.push("", "## Errors & Failed Actions");
+    for (const e of errors.slice(0, 40)) {
+      const t = new Date(e.at * 1000).toISOString().slice(11, 19);
+      lines.push(`- \`${t}\` **[${e.page || "app"}]** ${e.name} ${e.outcome} — ${e.detail || "(no detail)"}`);
+    }
+  }
+  return lines.join("\n");
 }
 
 async function refreshAdminConsole() {
@@ -2483,6 +2768,114 @@ function bindEvents() {
       toast("Prometheus /metrics URL copied (set METRICS_TOKEN in env for Bearer scraping)");
     } catch (_) {
       toast(url);
+    }
+  });
+
+  // Usage Diary controls & floating Note button (Admin-only)
+  $("#diaryToggleBtn")?.addEventListener("click", async () => {
+    try {
+      const nextOn = !diary.status?.on;
+      const st = await api("/api/usage", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ on: nextOn, days: diary.status?.days || 21 }),
+      });
+      diary.status = st;
+      setDiaryEnabled(Boolean(st.on));
+      toast(st.on ? `Usage diary enabled for ${st.days} days — Note button active!` : "Usage diary turned off");
+      await refreshUsageDiary();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  $("#diaryDownloadBtn")?.addEventListener("click", async () => {
+    try {
+      await diaryFlush(false);
+      const data = await api("/api/usage/events?limit=20000");
+      const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `framehub-diary-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast("Diary JSON downloaded");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  $("#diaryCopyMdBtn")?.addEventListener("click", async () => {
+    try {
+      await diaryFlush(false);
+      const data = await api("/api/usage/events?limit=20000");
+      const md = buildDiaryMarkdownSummary(data.events || []);
+      await navigator.clipboard.writeText(md);
+      toast("Markdown polish summary copied to clipboard!");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  $("#diaryTokenBtn")?.addEventListener("click", async () => {
+    try {
+      const res = await api("/api/usage/token", { method: "POST" });
+      $("#diaryTokenVal").textContent = res.token;
+      $("#diaryTokenBox").classList.remove("hidden");
+      toast("Read-only diary token created (shown once)");
+      await refreshUsageDiary();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  $("#diaryTokenCopyBtn")?.addEventListener("click", async () => {
+    const tok = $("#diaryTokenVal").textContent.trim();
+    if (!tok) return;
+    try {
+      await navigator.clipboard.writeText(tok);
+      toast("Read token copied!");
+    } catch (_) {}
+  });
+  $("#diaryDeleteBtn")?.addEventListener("click", async () => {
+    if (!window.confirm("Delete every diary entry and revoke the read token?")) return;
+    try {
+      await api("/api/usage", { method: "DELETE" });
+      $("#diaryTokenBox").classList.add("hidden");
+      toast("Diary entries deleted & read token revoked");
+      await refreshUsageDiary();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  $$("[data-diary-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      diary.filter = btn.dataset.diaryFilter || "";
+      $$("[data-diary-filter]").forEach((b) => b.classList.toggle("active", b === btn));
+      refreshUsageDiary();
+    });
+  });
+  $("#diaryNoteBtn")?.addEventListener("click", () => {
+    const form = $("#diaryNoteForm");
+    const opening = form.classList.contains("hidden");
+    form.classList.toggle("hidden", !opening);
+    if (opening) {
+      $("#diaryNoteCtx").textContent = `${diaryCurrentPage()} · ${diaryViewport()}`;
+      setTimeout(() => $("#diaryNoteText")?.focus(), 40);
+    }
+  });
+  $("#diaryNoteCancelBtn")?.addEventListener("click", () => {
+    $("#diaryNoteForm").classList.add("hidden");
+  });
+  $("#diaryNoteForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const txt = $("#diaryNoteText").value.trim();
+    if (!txt) return;
+    diaryRecord("note", { page: diaryCurrentPage(), name: diaryViewport(), detail: txt });
+    await diaryFlush(false);
+    $("#diaryNoteText").value = "";
+    $("#diaryNoteForm").classList.add("hidden");
+    const lbl = $("#diaryNoteBtnLabel");
+    lbl.textContent = "Noted";
+    setTimeout(() => { lbl.textContent = "Note"; }, 2200);
+    if (!$("#adminTabDiary").classList.contains("hidden")) {
+      refreshUsageDiary();
     }
   });
   $("#openFriendsBtn").addEventListener("click", openFriendsModal);
