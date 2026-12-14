@@ -19,20 +19,27 @@
 #include <LittleFS.h>
 #include <Preferences.h>
 #include <SD_MMC.h>
+#include <Update.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <Wire.h>
 #include <XPowersLib.h>
+#include <algorithm>
 #include <driver/rtc_io.h>
+#include <esp_ota_ops.h>
 #include <esp_sleep.h>
+#include <mbedtls/sha256.h>
+#include <time.h>
 #include <vector>
 
+#include "root_cas.h"
 #include "spectra6_epd.h"
 
-static constexpr const char *FW_VERSION = "2.2.0";
+static constexpr const char *FW_VERSION = "2.3.0";
 static constexpr const char *BOARD_ID   = "waveshare-photopainter-73";
 static constexpr int MAX_WIFI_NETS = 5;
 static constexpr int LOW_BATTERY_PCT = 20;
+static constexpr int OTA_MIN_BATTERY_PCT = 40;
 static constexpr size_t MAX_PHOTOS_LITTLEFS = 56;
 static constexpr size_t MAX_PHOTOS_SDCARD   = 500;
 
@@ -52,6 +59,7 @@ struct FrameConfig {
   bool allowOpenWifi = false;
   bool rotate180 = false;  // Set true if keeping Waveshare's inverted stock wood frame mount
   bool portrait = false;
+  int wifiVersion = 0;
   int refreshHours = 24;
   bool shuffle = true;
   String pinnedPhotoId;
@@ -223,6 +231,7 @@ void loadConfig() {
   cfg.allowOpenWifi = prefs.getBool("open_wifi", false);
   cfg.rotate180 = prefs.getBool("rot180", false);
   cfg.portrait = prefs.getBool("portrait", false);
+  cfg.wifiVersion = prefs.getInt("wifi_ver", 0);
   cfg.refreshHours = prefs.getInt("refresh_h", 24);
   cfg.shuffle = prefs.getBool("shuffle", true);
   cfg.pinnedPhotoId = prefs.getString("pinned_id", "");
@@ -245,6 +254,7 @@ void saveConfig() {
   prefs.putBool("open_wifi", cfg.allowOpenWifi);
   prefs.putBool("rot180", cfg.rotate180);
   prefs.putBool("portrait", cfg.portrait);
+  prefs.putInt("wifi_ver", cfg.wifiVersion);
   prefs.putInt("refresh_h", cfg.refreshHours);
   prefs.putBool("shuffle", cfg.shuffle);
   prefs.putString("pinned_id", cfg.pinnedPhotoId);
@@ -324,7 +334,49 @@ String photoPath(const String &id) {
   return "/photos/" + id + ".bin";
 }
 
-// ---------- Multi-SSID + Van-Life Open Wi-Fi Connect ----------
+// ---------- TLS Clock Sync, Multi-SSID & Captive-Portal-Safe Open Wi-Fi ----------
+
+void ensureSystemClockForTls() {
+  if (!cfg.serverUrl.startsWith("https://")) return;
+  time_t now = time(nullptr);
+  if (now >= 1700000000) return;  // RTC already holds valid epoch time across deep sleep
+  configTime(0, 0, "time.cloudflare.com", "pool.ntp.org");
+  uint32_t start = millis();
+  while (time(nullptr) < 1700000000 && (millis() - start) < 4000) {
+    delay(150);
+  }
+  Serial.printf("[tls] Clock synced epoch=%ld\n", static_cast<long>(time(nullptr)));
+}
+
+void beginHttp(HTTPClient &http, WiFiClient &plainClient, WiFiClientSecure &tlsClient, const String &url) {
+  if (url.startsWith("https://")) {
+    ensureSystemClockForTls();
+    tlsClient.setCACert(FRAMEHUB_ROOT_CAS);
+    http.begin(tlsClient, url);
+  } else {
+    http.begin(plainClient, url);
+  }
+  http.setTimeout(15000);
+  http.addHeader("Authorization", "Bearer " + cfg.token);
+}
+
+bool probeServerHealth() {
+  String url = cfg.serverUrl;
+  while (url.endsWith("/")) url.remove(url.length() - 1);
+  url += "/health";
+
+  WiFiClient plainClient;
+  WiFiClientSecure tlsClient;
+  HTTPClient http;
+  beginHttp(http, plainClient, tlsClient, url);
+  http.setTimeout(6000);
+  int code = http.GET();
+  String body = (code == 200) ? http.getString() : "";
+  http.end();
+  bool ok = (code == 200 && body.indexOf("\"ok\"") >= 0);
+  Serial.printf("[wifi] Health probe HTTP %d -> %s\n", code, ok ? "verified" : "captive/blocked");
+  return ok;
+}
 
 bool connectToNetwork(const String &ssid, const String &pass, uint32_t timeoutMs = 10000) {
   Serial.printf("[wifi] Trying '%s'...\n", ssid.c_str());
@@ -357,7 +409,7 @@ bool connectWifi(bool usbCharging) {
     return false;
   }
 
-  // 1. Priority pass: known saved networks (Home, Phone Hotspot, Family)
+  // 1. Priority pass: saved known networks in configured priority order
   for (const auto &cred : cfg.wifiNets) {
     for (int i = 0; i < found; i++) {
       if (WiFi.SSID(i) == cred.ssid) {
@@ -370,17 +422,32 @@ bool connectWifi(bool usbCharging) {
     }
   }
 
-  // 2. Van-life opportunism: try open Wi-Fi if enabled (especially great while USB charging!)
-  if (cfg.allowOpenWifi || (cfg.allowOpenWifi && usbCharging)) {
+  // 2. Van-life opportunism: try strongest open Wi-Fi networks & skip captive portals via verified HTTPS probe
+  if (cfg.allowOpenWifi) {
     Serial.printf("[wifi] Trying open Wi-Fi (usbCharging=%s)...\n", usbCharging ? "yes" : "no");
-    int tried = 0;
-    for (int i = 0; i < found && tried < 3; i++) {
+    std::vector<int> openIdx;
+    for (int i = 0; i < found; i++) {
       if (WiFi.encryptionType(i) == WIFI_AUTH_OPEN && WiFi.RSSI(i) > -82) {
-        tried++;
-        if (connectToNetwork(WiFi.SSID(i), "", 8000)) {
+        openIdx.push_back(i);
+      }
+    }
+    std::sort(openIdx.begin(), openIdx.end(), [](int a, int b) {
+      return WiFi.RSSI(a) > WiFi.RSSI(b);
+    });
+
+    int tried = 0;
+    for (int idx : openIdx) {
+      if (tried >= 4) break;
+      String ssid = WiFi.SSID(idx);
+      if (ssid.isEmpty()) continue;
+      tried++;
+      if (connectToNetwork(ssid, "", 8000)) {
+        if (probeServerHealth()) {
           WiFi.scanDelete();
           return true;
         }
+        Serial.printf("[wifi] Skipping '%s' (captive portal or TLS verification failed).\n", ssid.c_str());
+        WiFi.disconnect(true);
       }
     }
   }
@@ -389,17 +456,121 @@ bool connectWifi(bool usbCharging) {
   return false;
 }
 
-// ---------- FrameHub HTTP/HTTPS Sync ----------
+// ---------- FrameHub HTTP/HTTPS Sync & Brick-Proof A/B OTA ----------
 
-void beginHttp(HTTPClient &http, WiFiClient &plainClient, WiFiClientSecure &tlsClient, const String &url) {
-  if (url.startsWith("https://")) {
-    tlsClient.setInsecure();
-    http.begin(tlsClient, url);
-  } else {
-    http.begin(plainClient, url);
+void confirmRunningOtaIfPending() {
+  const esp_partition_t *running = esp_ota_get_running_partition();
+  esp_ota_img_states_t otaState;
+  if (running && esp_ota_get_state_partition(running, &otaState) == ESP_OK) {
+    if (otaState == ESP_OTA_IMG_PENDING_VERIFY) {
+      if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+        Serial.printf("[ota] Confirmed v%s on partition '%s' (rollback cancelled).\n",
+                      FW_VERSION, running->label);
+      }
+    }
   }
-  http.setTimeout(15000);
-  http.addHeader("Authorization", "Bearer " + cfg.token);
+}
+
+bool performOtaUpdate(const String &url, const String &expectedSha256, size_t expectedSize,
+                      const String &targetVer) {
+  if (url.isEmpty() || expectedSha256.length() != 64 || expectedSize < 65536) {
+    Serial.println("[ota] Invalid OTA metadata; skipping.");
+    return false;
+  }
+  if (cfg.serverUrl.startsWith("https://") && !url.startsWith("https://")) {
+    Serial.println("[ota] Refusing non-HTTPS OTA URL for HTTPS server.");
+    return false;
+  }
+
+  Serial.printf("[ota] Downloading v%s (%u bytes)...\n", targetVer.c_str(), static_cast<unsigned>(expectedSize));
+  WiFiClient plainClient;
+  WiFiClientSecure tlsClient;
+  HTTPClient http;
+  beginHttp(http, plainClient, tlsClient, url);
+  http.setTimeout(30000);
+
+  int code = http.GET();
+  if (code != 200) {
+    Serial.printf("[ota] HTTP %d fetching firmware.\n", code);
+    http.end();
+    return false;
+  }
+
+  int contentLen = http.getSize();
+  if (contentLen > 0 && static_cast<size_t>(contentLen) != expectedSize) {
+    Serial.printf("[ota] Size mismatch: got %d expected %u.\n", contentLen, static_cast<unsigned>(expectedSize));
+    http.end();
+    return false;
+  }
+
+  if (!Update.begin(expectedSize, U_FLASH)) {
+    Serial.printf("[ota] Update.begin failed: %s\n", Update.errorString());
+    http.end();
+    return false;
+  }
+
+  mbedtls_sha256_context shaCtx;
+  mbedtls_sha256_init(&shaCtx);
+  mbedtls_sha256_starts(&shaCtx, 0);
+
+  WiFiClient *stream = http.getStreamPtr();
+  uint8_t buf[2048];
+  size_t total = 0;
+  uint32_t lastData = millis();
+
+  while (total < expectedSize && (millis() - lastData) < 20000) {
+    size_t avail = stream->available();
+    if (avail > 0) {
+      size_t toRead = min(avail, min(sizeof(buf), expectedSize - total));
+      size_t got = stream->readBytes(buf, toRead);
+      if (got > 0) {
+        mbedtls_sha256_update(&shaCtx, buf, got);
+        if (Update.write(buf, got) != got) {
+          Serial.printf("[ota] Flash write failed: %s\n", Update.errorString());
+          Update.abort();
+          mbedtls_sha256_free(&shaCtx);
+          http.end();
+          return false;
+        }
+        total += got;
+        lastData = millis();
+      }
+    } else if (!http.connected()) {
+      break;
+    } else {
+      delay(5);
+    }
+  }
+  http.end();
+
+  uint8_t digest[32];
+  mbedtls_sha256_finish(&shaCtx, digest);
+  mbedtls_sha256_free(&shaCtx);
+
+  char hexBuf[65];
+  for (int i = 0; i < 32; i++) {
+    snprintf(hexBuf + i * 2, 3, "%02x", digest[i]);
+  }
+  hexBuf[64] = '\0';
+  String actualSha(hexBuf);
+
+  if (total != expectedSize || !actualSha.equalsIgnoreCase(expectedSha256)) {
+    Serial.printf("[ota] Integrity check FAILED (bytes %u/%u, sha=%s)\n",
+                  static_cast<unsigned>(total), static_cast<unsigned>(expectedSize), actualSha.c_str());
+    Update.abort();
+    return false;
+  }
+
+  if (!Update.end(true)) {
+    Serial.printf("[ota] Update.end failed: %s\n", Update.errorString());
+    return false;
+  }
+
+  Serial.printf("[ota] SHA-256 verified! Rebooting into v%s...\n", targetVer.c_str());
+  Serial.flush();
+  delay(200);
+  ESP.restart();
+  return true;
 }
 
 bool downloadPhotoBin(const String &photoId) {
@@ -473,6 +644,8 @@ void postTelemetry(const BatteryReading &bat, size_t cachedCount, const String &
   doc["battery_mv"] = bat.mv;
   doc["rssi"] = WiFi.RSSI();
   doc["cached_count"] = static_cast<int>(cachedCount);
+  doc["firmware_version"] = FW_VERSION;
+  doc["board_id"] = BOARD_ID;
   if (currentPhotoId.length() > 0) {
     doc["current_photo_id"] = currentPhotoId;
   }
@@ -532,7 +705,47 @@ bool syncWithServer(const BatteryReading &bat) {
     cfg.pinnedPhotoId = frameObj["pinned_photo_id"].isNull()
                             ? ""
                             : String(frameObj["pinned_photo_id"].as<const char *>());
+
+    // OTA sync of server-managed Wi-Fi credentials + Van-Mode toggle
+    int remoteWifiVer = frameObj["wifi_version"] | 0;
+    if (remoteWifiVer > 0 && remoteWifiVer != cfg.wifiVersion) {
+      cfg.allowOpenWifi = frameObj["allow_open_wifi"] | cfg.allowOpenWifi;
+      JsonArray remoteWifi = doc["wifi"].as<JsonArray>();
+      if (!remoteWifi.isNull() && remoteWifi.size() > 0) {
+        cfg.wifiNets.clear();
+        for (JsonObject w : remoteWifi) {
+          if (cfg.wifiNets.size() >= MAX_WIFI_NETS) break;
+          String s = String(w["ssid"] | "");
+          String p = String(w["pass"] | "");
+          if (s.length() > 0) cfg.wifiNets.push_back({s, p});
+        }
+      }
+      cfg.wifiVersion = remoteWifiVer;
+      Serial.printf("[wifi] Synced OTA Wi-Fi config v%d (%u networks, openWifi=%d)\n",
+                    cfg.wifiVersion, static_cast<unsigned>(cfg.wifiNets.size()),
+                    cfg.allowOpenWifi ? 1 : 0);
+    }
     saveConfig();
+  }
+
+  // Check for OTA firmware update (safe: USB-powered or battery >= 40%, SHA-256 verified, A/B rollback)
+  JsonObject fwObj = doc["firmware"];
+  if (!fwObj.isNull()) {
+    String remoteVer = String(fwObj["version"] | "");
+    String remoteBoard = String(fwObj["board"] | "");
+    String remoteSha = String(fwObj["sha256"] | "");
+    String remoteUrl = String(fwObj["url"] | "");
+    size_t remoteSize = static_cast<size_t>(fwObj["size"] | 0);
+    bool powerOk = bat.usbCharging || bat.pct >= OTA_MIN_BATTERY_PCT;
+
+    if (remoteVer.length() > 0 && remoteVer != FW_VERSION && remoteBoard == BOARD_ID) {
+      if (powerOk) {
+        performOtaUpdate(remoteUrl, remoteSha, remoteSize, remoteVer);
+      } else {
+        Serial.printf("[ota] Update v%s deferred (battery %d%% < %d%% and unplugged).\n",
+                      remoteVer.c_str(), bat.pct, OTA_MIN_BATTERY_PCT);
+      }
+    }
   }
 
   std::vector<String> remoteIds;
@@ -862,6 +1075,7 @@ void setup() {
     pmu.clearIrqStatus();
   }
   initPhotoStorage();
+  confirmRunningOtaIfPending();
 
   loadConfig();
   auto bat = readBattery();

@@ -27,7 +27,8 @@ log = logging.getLogger("framehub")
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
 FIRMWARE_DIR = pathlib.Path(__file__).resolve().parent / "firmware_dist"
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
-FIRMWARE_VERSION = "2.2.0"
+FIRMWARE_VERSION = "2.3.0"
+FIRMWARE_BOARD_ID = "waveshare-photopainter-73"
 FIRMWARE_PARTS = [
     ("bootloader.bin", 0x0000),
     ("partitions.bin", 0x8000),
@@ -156,7 +157,27 @@ class FrameUpdate(BaseModel):
     orientation: str | None = None
     refresh_hours: int | None = Field(None, ge=1, le=168)
     shuffle: bool | None = None
+    allow_open_wifi: bool | None = None
+    firmware_channel: str | None = None
     rotate_token: bool = False
+
+
+class WifiNetworkIn(BaseModel):
+    id: str | None = None
+    preset_id: str | None = None
+    ssid: str = Field(..., min_length=1, max_length=64)
+    password: str | None = Field(None, max_length=128)
+
+
+class FrameWifiUpdate(BaseModel):
+    networks: list[WifiNetworkIn] = Field(default_factory=list, max_length=5)
+    allow_open_wifi: bool | None = None
+
+
+class WifiPresetCreate(BaseModel):
+    label: str = Field(..., min_length=1, max_length=60)
+    ssid: str = Field(..., min_length=1, max_length=64)
+    password: str = Field("", max_length=128)
 
 
 class TelemetryIn(BaseModel):
@@ -165,6 +186,8 @@ class TelemetryIn(BaseModel):
     rssi: int | None = Field(None, ge=-120, le=0)
     cached_count: int | None = Field(None, ge=0, le=10000)
     current_photo_id: str | None = None
+    firmware_version: str | None = Field(None, max_length=32)
+    board_id: str | None = Field(None, max_length=64)
 
 
 # ---------- Helpers ----------
@@ -174,9 +197,49 @@ def _media_url(rel_path: str | None) -> str | None:
     return f"/media/{rel_path}" if rel_path else None
 
 
+def _ota_firmware_info(channel: str = "stable") -> dict[str, Any] | None:
+    """Resolve the active OTA firmware binary + SHA-256 for a release channel."""
+    chan = "canary" if channel == "canary" else "stable"
+    ota_dir = db.DATA_DIR / "ota"
+    staged_bin = ota_dir / f"{chan}.bin"
+    staged_meta = ota_dir / f"{chan}.json"
+
+    if staged_bin.is_file() and staged_meta.is_file():
+        try:
+            meta = json.loads(staged_meta.read_text(encoding="utf-8"))
+            raw = staged_bin.read_bytes()
+            return {
+                "path": staged_bin,
+                "version": str(meta.get("version") or FIRMWARE_VERSION),
+                "board": str(meta.get("board") or FIRMWARE_BOARD_ID),
+                "channel": chan,
+                "size": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+        except Exception:
+            pass
+
+    fw_path = FIRMWARE_DIR / "firmware.bin"
+    if not fw_path.is_file():
+        return None
+    raw = fw_path.read_bytes()
+    return {
+        "path": fw_path,
+        "version": FIRMWARE_VERSION,
+        "board": FIRMWARE_BOARD_ID,
+        "channel": chan,
+        "size": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
 def _serialize_frame(frame: dict[str, Any]) -> dict[str, Any]:
     out = dict(frame)
     out["shuffle"] = bool(out.get("shuffle", 1))
+    out["allow_open_wifi"] = bool(out.get("allow_open_wifi", 0))
+    out["wifi_version"] = int(out.get("wifi_version") or 0)
+    out["firmware_channel"] = out.get("firmware_channel") or "stable"
+    out["latest_firmware_version"] = FIRMWARE_VERSION
     out["cover_preview_url"] = _media_url(out.pop("cover_preview_rel", None))
     out["flash_budget_bytes"] = 11_500_000
     return out
@@ -334,6 +397,55 @@ def api_delete_frame(frame_id: str) -> dict[str, str]:
     for p in photos:
         for key in ("original_rel", "preview_rel", "bin_rel", "gz_rel"):
             _safe_unlink(p[key])
+    return {"status": "deleted"}
+
+
+@app.get("/api/frames/{frame_id}/wifi", dependencies=[Depends(require_admin)])
+def api_get_frame_wifi(frame_id: str) -> dict[str, Any]:
+    frame = db.get_frame(frame_id)
+    if not frame:
+        raise HTTPException(status_code=404, detail="Frame not found")
+    return {
+        "networks": db.list_frame_wifi(frame_id, include_secrets=False),
+        "allow_open_wifi": bool(frame.get("allow_open_wifi", 0)),
+        "wifi_version": int(frame.get("wifi_version") or 0),
+        "max_networks": db.MAX_WIFI_NETWORKS,
+    }
+
+
+@app.put("/api/frames/{frame_id}/wifi", dependencies=[Depends(require_admin)])
+def api_put_frame_wifi(frame_id: str, body: FrameWifiUpdate) -> dict[str, Any]:
+    frame = db.get_frame(frame_id)
+    if not frame:
+        raise HTTPException(status_code=404, detail="Frame not found")
+    res = db.set_frame_wifi(
+        frame_id,
+        [n.model_dump() for n in body.networks],
+        allow_open_wifi=body.allow_open_wifi,
+    )
+    return {
+        "frame": _serialize_frame(res["frame"]),
+        "networks": res["networks"],
+        "allow_open_wifi": res["allow_open_wifi"],
+        "wifi_version": res["wifi_version"],
+    }
+
+
+@app.get("/api/wifi/presets", dependencies=[Depends(require_admin)])
+def api_list_wifi_presets() -> dict[str, Any]:
+    return {"presets": db.list_wifi_presets()}
+
+
+@app.post("/api/wifi/presets", status_code=201, dependencies=[Depends(require_admin)])
+def api_create_wifi_preset(body: WifiPresetCreate) -> dict[str, Any]:
+    preset = db.create_wifi_preset(label=body.label, ssid=body.ssid, password=body.password)
+    return {"preset": preset}
+
+
+@app.delete("/api/wifi/presets/{preset_id}", dependencies=[Depends(require_admin)])
+def api_delete_wifi_preset(preset_id: str) -> dict[str, str]:
+    if not db.delete_wifi_preset(preset_id):
+        raise HTTPException(status_code=404, detail="Wi-Fi preset not found")
     return {"status": "deleted"}
 
 
@@ -508,6 +620,9 @@ def device_manifest(
     db.record_telemetry(frame["id"])
     photos = db.list_photos(frame["id"])
     base = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
+    wifi_list = db.list_frame_wifi(frame["id"], include_secrets=True)
+    fw_channel = frame.get("firmware_channel") or "stable"
+    fw_info = _ota_firmware_info(fw_channel)
 
     return {
         "frame": {
@@ -517,8 +632,24 @@ def device_manifest(
             "orientation": frame["orientation"],
             "refresh_hours": frame["refresh_hours"],
             "shuffle": bool(frame["shuffle"]),
+            "allow_open_wifi": bool(frame.get("allow_open_wifi", 0)),
+            "wifi_version": int(frame.get("wifi_version") or 0),
+            "firmware_channel": fw_channel,
             "pinned_photo_id": frame.get("pinned_photo_id"),
         },
+        "wifi": [{"ssid": w["ssid"], "pass": w["pass"]} for w in wifi_list],
+        "firmware": (
+            {
+                "version": fw_info["version"],
+                "board": fw_info["board"],
+                "channel": fw_info["channel"],
+                "sha256": fw_info["sha256"],
+                "size": fw_info["size"],
+                "url": f"{base}/api/device/{slug}/firmware.bin",
+            }
+            if fw_info
+            else None
+        ),
         "photos": [
             {
                 "id": p["id"],
@@ -573,6 +704,27 @@ def device_photo_gz(
     )
 
 
+@app.get("/api/device/{slug}/firmware.bin")
+def device_firmware_ota(
+    slug: str,
+    authorization: str | None = Header(default=None),
+    token: str | None = Query(default=None),
+) -> FileResponse:
+    frame = _auth_device(slug, authorization, token)
+    fw_info = _ota_firmware_info(frame.get("firmware_channel") or "stable")
+    if not fw_info:
+        raise HTTPException(status_code=404, detail="OTA firmware binary unavailable")
+    return FileResponse(
+        fw_info["path"],
+        media_type="application/octet-stream",
+        headers={
+            "X-Firmware-Version": fw_info["version"],
+            "X-Firmware-Sha256": fw_info["sha256"],
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @app.post("/api/device/{slug}/telemetry")
 def device_telemetry(
     slug: str,
@@ -588,6 +740,8 @@ def device_telemetry(
         rssi=body.rssi,
         cached_count=body.cached_count,
         current_photo_id=body.current_photo_id,
+        firmware_version=body.firmware_version,
+        board_id=body.board_id,
     )
     if updated:
         _maybe_send_low_battery_alert(updated, body.battery_pct)

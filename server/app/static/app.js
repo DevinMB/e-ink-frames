@@ -868,7 +868,52 @@ async function triggerUsbSync() {
 
 // ---------- Settings Drawer & New Frame ----------
 
-function openSettingsDrawer() {
+function createWifiRow(net = {}) {
+  const row = document.createElement("div");
+  row.className = "wifi-row";
+  if (net.id) row.dataset.id = net.id;
+  row.dataset.hasPassword = net.has_password ? "1" : "0";
+
+  const idxSpan = document.createElement("span");
+  idxSpan.className = "wifi-priority";
+
+  const ssidInput = document.createElement("input");
+  ssidInput.type = "text";
+  ssidInput.className = "wifi-ssid-input";
+  ssidInput.maxLength = 64;
+  ssidInput.placeholder = "Wi-Fi SSID";
+  ssidInput.value = net.ssid || "";
+
+  const passInput = document.createElement("input");
+  passInput.type = "password";
+  passInput.className = "wifi-pass-input";
+  passInput.maxLength = 128;
+  passInput.autocomplete = "new-password";
+  passInput.placeholder = net.has_password ? "•••••••• (saved)" : "Password (optional)";
+
+  const removeBtn = document.createElement("button");
+  removeBtn.type = "button";
+  removeBtn.className = "wifi-remove-btn";
+  removeBtn.title = "Remove network";
+  removeBtn.textContent = "×";
+  removeBtn.addEventListener("click", () => {
+    row.remove();
+    renumberWifiRows();
+  });
+
+  row.append(idxSpan, ssidInput, passInput, removeBtn);
+  return row;
+}
+
+function renumberWifiRows() {
+  const rows = $$("#wifiNetworksList .wifi-row");
+  rows.forEach((r, i) => {
+    r.querySelector(".wifi-priority").textContent = `#${i + 1}`;
+  });
+  $("#addWifiRowBtn").disabled = rows.length >= 5;
+}
+
+async function openSettingsDrawer() {
   const f = activeFrame();
   if (!f) return;
   $("#setFrameName").value = f.name;
@@ -876,8 +921,27 @@ function openSettingsDrawer() {
   $("#setOrientation").value = f.orientation || "landscape";
   $("#setRefreshHours").value = String(f.refresh_hours || 24);
   $("#setShuffle").checked = Boolean(f.shuffle);
+  $("#setAllowOpenWifi").checked = Boolean(f.allow_open_wifi);
+  $("#setFirmwareChannel").value = f.firmware_channel || "stable";
+  const installed = f.firmware_version ? `v${f.firmware_version}` : "Unknown";
+  const latest = f.latest_firmware_version ? `v${f.latest_firmware_version}` : "";
+  $("#setFirmwareStatus").value = latest ? `${installed} (latest ${latest})` : installed;
   $("#pairManifestUrl").value = `${window.location.origin}/api/device/${f.slug}/manifest`;
   $("#pairToken").value = f.token;
+
+  const list = $("#wifiNetworksList");
+  list.innerHTML = "";
+  try {
+    const wifiData = await api(`/api/frames/${f.id}/wifi`);
+    $("#setAllowOpenWifi").checked = Boolean(wifiData.allow_open_wifi);
+    (wifiData.networks || []).forEach((n) => list.appendChild(createWifiRow(n)));
+  } catch (err) {
+    toast(err.message);
+  }
+  if (!list.children.length) {
+    list.appendChild(createWifiRow());
+  }
+  renumberWifiRows();
   $("#settingsDrawer").classList.remove("hidden");
 }
 
@@ -1083,6 +1147,13 @@ function bindEvents() {
     if (state.lightboxPhoto) deletePhoto(state.lightboxPhoto);
   });
 
+  $("#addWifiRowBtn").addEventListener("click", () => {
+    const list = $("#wifiNetworksList");
+    if (list.children.length >= 5) return;
+    list.appendChild(createWifiRow());
+    renumberWifiRows();
+  });
+
   // Settings drawer form
   $("#settingsForm").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -1098,9 +1169,36 @@ function bindEvents() {
           orientation: $("#setOrientation").value,
           refresh_hours: parseInt($("#setRefreshHours").value, 10),
           shuffle: $("#setShuffle").checked,
+          firmware_channel: $("#setFirmwareChannel").value,
         }),
       });
-      toast("Frame settings saved");
+
+      const networks = [];
+      $$("#wifiNetworksList .wifi-row").forEach((row) => {
+        const ssid = row.querySelector(".wifi-ssid-input").value.trim();
+        const passVal = row.querySelector(".wifi-pass-input").value;
+        if (!ssid) return;
+        const entry = { ssid };
+        if (row.dataset.id) entry.id = row.dataset.id;
+        // Only send password when user explicitly entered a new one; omitting preserves encrypted password
+        if (passVal.length > 0) {
+          entry.password = passVal;
+        } else if (!row.dataset.id) {
+          entry.password = "";
+        }
+        networks.push(entry);
+      });
+
+      await api(`/api/frames/${f.id}/wifi`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          networks,
+          allow_open_wifi: $("#setAllowOpenWifi").checked,
+        }),
+      });
+
+      toast("Frame settings & encrypted Wi-Fi saved");
       closeModal("settingsDrawer");
       await loadFrames(true);
     } catch (err) {

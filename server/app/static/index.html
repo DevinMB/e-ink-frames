@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <link rel="stylesheet" href="/static/styles.css?v=4" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -309,7 +309,7 @@
       <div class="modal-header">
         <div>
           <h2>Frame setup &amp; pairing</h2>
-          <p class="modal-sub">Configure schedule and connect your XIAO EE04 firmware.</p>
+          <p class="modal-sub">Configure schedule, encrypted Wi-Fi networks, and OTA firmware channel.</p>
         </div>
         <button class="icon-close" data-close="settingsDrawer" type="button" aria-label="Close">✕</button>
       </div>
@@ -347,6 +347,38 @@
           <input type="checkbox" id="setShuffle" />
           <span>Shuffle cached photos offline</span>
         </label>
+
+        <hr class="divider" />
+
+        <div class="pairing-box">
+          <div class="pairing-title">Wi-Fi Networks &amp; Van Mode (Encrypted OTA Sync)</div>
+          <p class="field-hint">Up to 5 priority SSIDs stored with AES-256-GCM encryption and synced to the frame over verified HTTPS. Leave password blank to keep an existing saved password.</p>
+          <div id="wifiNetworksList" class="wifi-list"></div>
+          <button class="btn-secondary btn-sm" id="addWifiRowBtn" type="button">+ Add Wi-Fi network</button>
+
+          <label class="checkbox-inline" style="margin-top:12px;">
+            <input type="checkbox" id="setAllowOpenWifi" />
+            <span>Allow open/free Wi-Fi (Van Mode — verifies HTTPS TLS &amp; skips captive portals)</span>
+          </label>
+        </div>
+
+        <div class="pairing-box" style="margin-top:14px;">
+          <div class="pairing-title">OTA Firmware Updates</div>
+          <div class="form-row-2">
+            <div class="form-group">
+              <label for="setFirmwareChannel">Release channel</label>
+              <select id="setFirmwareChannel">
+                <option value="stable">Stable (recommended)</option>
+                <option value="canary">Canary (test frame)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Installed / Latest</label>
+              <input type="text" id="setFirmwareStatus" readonly />
+            </div>
+          </div>
+          <p class="field-hint">Frames auto-update safely over HTTPS with SHA-256 verification and A/B rollback when plugged in or battery ≥ 40%.</p>
+        </div>
 
         <hr class="divider" />
 
@@ -530,6 +562,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=3"></script>
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>

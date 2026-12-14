@@ -177,3 +177,125 @@ def test_low_battery_webhook_triggers_once(client: TestClient, monkeypatch: pyte
         )
         assert r2.status_code == 200
         assert len(called) == 1
+
+
+def test_encrypted_multi_ssid_wifi_and_presets(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("WIFI_ENCRYPTION_KEY", "test-master-wifi-key-32-bytes!!")
+    frames = client.get("/api/frames").json()["frames"]
+    f0 = frames[0]
+
+    # Create a reusable fleet Wi-Fi preset
+    preset = client.post(
+        "/api/wifi/presets",
+        json={"label": "Home Wi-Fi", "ssid": "FamilyNet", "password": "SuperSecretWifiPassword!"},
+    )
+    assert preset.status_code == 201
+    preset_id = preset.json()["preset"]["id"]
+    assert "password" not in preset.json()["preset"]
+    assert preset.json()["preset"]["has_password"] is True
+
+    # Configure multiple SSIDs (1 from preset, 1 direct password, 1 open) + enable Van Mode
+    put_res = client.put(
+        f"/api/frames/{f0['id']}/wifi",
+        json={
+            "allow_open_wifi": True,
+            "networks": [
+                {"ssid": "FamilyNet", "preset_id": preset_id},
+                {"ssid": "PhoneHotspot", "password": "RoadTripPass42"},
+                {"ssid": "CampgroundFree", "password": ""},
+            ],
+        },
+    )
+    assert put_res.status_code == 200
+    body = put_res.json()
+    assert body["allow_open_wifi"] is True
+    assert body["wifi_version"] >= 1
+    assert len(body["networks"]) == 3
+    # Browser management API MUST NEVER return plaintext passwords
+    for n in body["networks"]:
+        assert "password" not in n
+        assert "pass" not in n
+
+    # Verify SQLite stores AES-256-GCM ciphertext, NOT plaintext
+    import app.db as frame_db
+
+    with frame_db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT ssid, password_enc FROM frame_wifi_networks WHERE frame_id = ? ORDER BY priority ASC",
+            (f0["id"],),
+        ).fetchall()
+    assert rows[0]["password_enc"].startswith("v1:")
+    assert "SuperSecretWifiPassword!" not in rows[0]["password_enc"]
+    assert rows[1]["password_enc"].startswith("v1:")
+    assert "RoadTripPass42" not in rows[1]["password_enc"]
+    assert rows[2]["password_enc"] == ""
+
+    # Updating SSID list while omitting password preserves the existing encrypted password
+    keep_id = body["networks"][1]["id"]
+    put_res2 = client.put(
+        f"/api/frames/{f0['id']}/wifi",
+        json={
+            "allow_open_wifi": True,
+            "networks": [
+                {"id": keep_id, "ssid": "PhoneHotspot"},
+            ],
+        },
+    )
+    assert put_res2.status_code == 200
+    assert put_res2.json()["networks"][0]["has_password"] is True
+
+    # Authenticated device manifest receives decrypted credentials over HTTPS
+    man = client.get(
+        f"/api/device/{f0['slug']}/manifest",
+        headers={"Authorization": f"Bearer {f0['token']}"},
+    )
+    assert man.status_code == 200
+    m = man.json()
+    assert m["frame"]["allow_open_wifi"] is True
+    assert m["frame"]["wifi_version"] >= 2
+    assert m["wifi"] == [{"ssid": "PhoneHotspot", "pass": "RoadTripPass42"}]
+
+
+def test_ota_manifest_download_and_firmware_telemetry(client: TestClient):
+    import hashlib
+
+    frames = client.get("/api/frames").json()["frames"]
+    f0 = frames[0]
+
+    # Switch frame to canary channel and verify manifest advertises OTA metadata
+    patched = client.patch(f"/api/frames/{f0['id']}", json={"firmware_channel": "canary"})
+    assert patched.status_code == 200
+    assert patched.json()["frame"]["firmware_channel"] == "canary"
+
+    man = client.get(
+        f"/api/device/{f0['slug']}/manifest",
+        headers={"Authorization": f"Bearer {f0['token']}"},
+    )
+    assert man.status_code == 200
+    fw = man.json()["firmware"]
+    assert fw is not None
+    assert fw["version"] == "2.3.0"
+    assert fw["channel"] == "canary"
+    assert len(fw["sha256"]) == 64
+    assert fw["size"] > 0
+
+    # Unauthorized OTA download rejected; Bearer-authenticated download matches SHA-256
+    assert client.get(f"/api/device/{f0['slug']}/firmware.bin").status_code == 401
+    ota_resp = client.get(
+        f"/api/device/{f0['slug']}/firmware.bin",
+        headers={"Authorization": f"Bearer {f0['token']}"},
+    )
+    assert ota_resp.status_code == 200
+    assert ota_resp.headers["x-firmware-version"] == "2.3.0"
+    assert hashlib.sha256(ota_resp.content).hexdigest() == fw["sha256"]
+
+    # Telemetry records installed firmware_version and board_id
+    tel = client.post(
+        f"/api/device/{f0['slug']}/telemetry",
+        headers={"Authorization": f"Bearer {f0['token']}"},
+        json={"battery_pct": 85, "firmware_version": "2.3.0", "board_id": "waveshare-photopainter-73"},
+    )
+    assert tel.status_code == 200
+    refreshed = [f for f in client.get("/api/frames").json()["frames"] if f["id"] == f0["id"]][0]
+    assert refreshed["firmware_version"] == "2.3.0"
+    assert refreshed["board_id"] == "waveshare-photopainter-73"
