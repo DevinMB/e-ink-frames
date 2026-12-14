@@ -1393,8 +1393,171 @@ pub async fn run_self_tests() -> Result<(), String> {
     let auto_j: Value = serde_json::from_slice(&auto_b).unwrap();
     assert_eq!(auto_j["drop"]["approval_status"], "approved");
 
+    // 21. Welcome Friend Request on Pre-Invite & Invite Link + Clean Ownership Handoff on Adoption
+    {
+        let fr_circle = state
+            .db
+            .list_circles()?
+            .into_iter()
+            .find(|c| c.name == "Friends")
+            .unwrap()
+            .id;
+
+        // A) Pre-inviting a user via POST /api/admin/users with a Circle seeds an incoming friend request from sso_admin
+        let (st, _, pre_b) = send(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/users")
+                .header(header::COOKIE, &sso_admin_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "email": "newfriend@example.com",
+                        "name": "New Friend",
+                        "role": "user",
+                        "circle_ids": [fr_circle]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let nf_id = serde_json::from_slice::<Value>(&pre_b).unwrap()["user"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let nf_cookie = format!(
+            "{}={}",
+            auth::SESSION_COOKIE,
+            auth::create_session_cookie(&cfg, &nf_id)
+        );
+        let (st, _, fr_b) = send(
+            &app,
+            Request::builder()
+                .uri("/api/friends")
+                .header(header::COOKIE, &nf_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let fr_j: Value = serde_json::from_slice(&fr_b).unwrap();
+        let inc = fr_j["incoming"].as_array().unwrap();
+        assert_eq!(inc.len(), 1, "Pre-invited user should immediately see a friend request from inviter");
+        assert_eq!(inc[0]["email"], "ops-admin@example.com");
+
+        // B) Invite Link with social_enabled=true created by sso_admin also seeds a welcome friend request
+        let (st, _, il_b) = send(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/invites")
+                .header(header::COOKIE, &sso_admin_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "label": "Friend Link",
+                        "circle_id": fr_circle,
+                        "social_enabled": true,
+                        "max_uses": 2
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let link_id = serde_json::from_slice::<Value>(&il_b).unwrap()["invite"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let link_user = state
+            .db
+            .upsert_google_user("linkfriend@example.com", "Link Friend", "", "sub-linkfr", false)?;
+        assert!(state.db.consume_invite_for_user(&link_id, &link_user.id)?);
+        let link_inc = state.db.list_friendships_for_user(&link_user.id)?.incoming;
+        assert_eq!(link_inc.len(), 1, "Invite-link user should get a welcome friend request from inviter");
+        assert_eq!(link_inc[0].email, "ops-admin@example.com");
+
+        // C) Clean Ownership Handoff: sso_admin creates a personal frame, later clicks Make Adoptable,
+        // and New Friend claims it -> sso_admin immediately loses access (403) & frame vanishes from Home!
+        let (st, _, hf_b) = send(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/frames")
+                .header(header::COOKIE, &sso_admin_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"name": "Gift Frame", "adoptable": false}).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let gift_id = serde_json::from_slice::<Value>(&hf_b).unwrap()["frame"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Confirm sso_admin initially owns Gift Frame
+        let (st, _, _) = send(
+            &app,
+            Request::builder()
+                .uri(format!("/api/frames/{gift_id}/photos"))
+                .header(header::COOKIE, &sso_admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Toggle Make Adoptable -> get claim code -> New Friend adopts it
+        let (st, _, ad_b) = send(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/frames/{gift_id}/adoptable"))
+                .header(header::COOKIE, &sso_admin_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"adoptable":true,"regenerate":true}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let gift_code = serde_json::from_slice::<Value>(&ad_b).unwrap()["frame"]["adoption_code"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (st, _, _) = send(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/frames/adopt")
+                .header(header::COOKIE, &nf_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"code": gift_code}).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // sso_admin must now get 403 on Gift Frame's photos!
+        let (st, _, _) = send(
+            &app,
+            Request::builder()
+                .uri(format!("/api/frames/{gift_id}/photos"))
+                .header(header::COOKIE, &sso_admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "Previous owner must lose access immediately on adoption handoff");
+    }
+
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 20 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 21 SUITES PASSED");
     Ok(())
 }
 

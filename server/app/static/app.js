@@ -304,7 +304,7 @@ function shouldOfferHome() {
 }
 
 function hasAnyEditableFrame() {
-  return state.frames.some((f) => isAdminUser() || f.user_role === "editor");
+  return state.frames.some((f) => f.user_role === "owner" || f.user_role === "editor" || f.user_role === "admin" || !state.user);
 }
 
 let homeRefreshSeq = 0;
@@ -3286,8 +3286,9 @@ function renderAdminUsers(users, frames, circles = []) {
 }
 
 function renderAdminInvites(invites, circles, frames) {
-  const cSel = $("#invLinkCircle");
-  if (cSel) {
+  for (const selId of ["#invLinkCircle", "#inviteCircle"]) {
+    const cSel = $(selId);
+    if (!cSel) continue;
     const prev = cSel.value;
     cSel.innerHTML = `<option value="">No Circle (isolated)</option>`;
     for (const c of circles) {
@@ -3725,6 +3726,7 @@ function bindEvents() {
   $("#adminInviteForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
+      const circleVal = $("#inviteCircle")?.value || "";
       await api("/api/admin/users", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -3732,10 +3734,11 @@ function bindEvents() {
           email: $("#inviteEmail").value.trim(),
           name: $("#inviteName").value.trim(),
           role: $("#inviteRole").value,
+          circle_ids: circleVal ? [circleVal] : [],
         }),
       });
       $("#adminInviteForm").reset();
-      toast("User added");
+      toast("User pre-invited — a friend request will greet them on sign-in");
       await refreshAdminConsole();
     } catch (err) {
       toast(err.message);
