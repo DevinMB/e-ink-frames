@@ -8,8 +8,21 @@ const state = {
   lightboxPhoto: null,
   lightboxMode: "eink",
   authRequired: false,
+  user: null,
+  frameFilter: "",
+  adminData: null,
   batchFiles: [],
 };
+
+function isAdminUser() {
+  return !state.user || state.user.role === "admin";
+}
+
+function canEditActiveFrame() {
+  const f = activeFrame();
+  if (!f) return isAdminUser();
+  return isAdminUser() || f.user_role === "editor";
+}
 
 // Spectra 6 calibrated quantization + realistic pigment preview palettes
 const QUANT_PALETTE = [
@@ -92,14 +105,49 @@ async function api(url, opts = {}) {
   return res.json();
 }
 
+function applyRoleVisibility() {
+  const admin = isAdminUser();
+  $$(".admin-only").forEach((el) => el.classList.toggle("hidden", !admin));
+  $("#openFlashBtn")?.classList.toggle("hidden", !admin);
+
+  if (state.user) {
+    $("#userChip").classList.remove("hidden");
+    $("#userName").textContent = state.user.name || state.user.email;
+    $("#userEmail").textContent = state.user.email || "";
+    $("#userRoleBadge").textContent = admin ? "Admin" : "Member";
+    const av = $("#userAvatar");
+    if (state.user.avatar_url) {
+      av.innerHTML = `<img src="${state.user.avatar_url}" alt="" referrerpolicy="no-referrer" />`;
+    } else {
+      av.textContent = (state.user.name || state.user.email || "U")[0].toUpperCase();
+    }
+  } else {
+    $("#userChip").classList.add("hidden");
+  }
+}
+
 async function initAuthAndLoad() {
   try {
     const status = await api("/api/auth/status");
     state.authRequired = Boolean(status.auth_required);
+    state.user = status.user || null;
+
+    $("#googleSignInBtn").classList.toggle("hidden", !status.google_enabled);
+    $("#loginForm").classList.toggle("hidden", !status.password_enabled && status.google_enabled);
+    $("#authDivider").classList.toggle("hidden", !(status.google_enabled && status.password_enabled));
     $("#logoutBtn").classList.toggle("hidden", !state.authRequired || !status.authenticated);
+
+    applyRoleVisibility();
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("auth_error")) {
+      toast(`Sign-in error: ${params.get("auth_error")}`);
+      window.history.replaceState({}, "", "/");
+    }
+
     if (status.auth_required && !status.authenticated) {
       $("#loginModal").classList.remove("hidden");
-      setTimeout(() => $("#loginPassword")?.focus(), 80);
+      if (status.password_enabled) setTimeout(() => $("#loginPassword")?.focus(), 80);
       return;
     }
     await loadFrames(false);
@@ -141,12 +189,18 @@ function activeFrame() {
 function renderSidebar() {
   const nav = $("#frameNav");
   nav.innerHTML = "";
+  $("#frameSearchInput").classList.toggle("hidden", state.frames.length < 5);
 
-  for (const frame of state.frames) {
+  const q = state.frameFilter.trim().toLowerCase();
+  const visibleFrames = q
+    ? state.frames.filter((f) => f.name.toLowerCase().includes(q) || (f.subtitle || "").toLowerCase().includes(q))
+    : state.frames;
+
+  for (const frame of visibleFrames) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = `frame-nav-item ${frame.id === state.activeFrameId ? "active" : ""}`;
-    const battText = frame.battery_pct != null ? `${frame.battery_pct}% bat` : "Unpaired";
+    const battText = frame.battery_pct != null ? `${frame.battery_pct}% bat` : frame.adoptable ? "Adoptable" : "Unpaired";
 
     btn.innerHTML = `
       <div class="frame-thumb">
@@ -181,8 +235,12 @@ function renderSidebar() {
 function renderEmptyApp() {
   cancelInlineRename();
   $("#renameFrameBtn").classList.add("hidden");
-  $("#frameTitle").textContent = "No frames yet";
-  $("#frameSubtitle").textContent = "Create your first frame in the sidebar";
+  $("#openSettingsBtn").classList.add("hidden");
+  $("#openUploadBtn").classList.toggle("hidden", true);
+  $("#frameTitle").textContent = isAdminUser() ? "No frames yet" : "Adopt your frame";
+  $("#frameSubtitle").textContent = isAdminUser()
+    ? "Create your first frame or adopt one in the sidebar"
+    : "Click Adopt in the sidebar and enter your 6-character claim code";
   $("#telemetryRow").innerHTML = "";
   $("#photoGrid").innerHTML = "";
   $("#emptyState").classList.remove("hidden");
@@ -235,8 +293,12 @@ function renderStage() {
   const frame = activeFrame();
   if (!frame) return renderEmptyApp();
 
+  const canEdit = canEditActiveFrame();
   cancelInlineRename();
-  $("#renameFrameBtn").classList.remove("hidden");
+  $("#renameFrameBtn").classList.toggle("hidden", !canEdit);
+  $("#openSettingsBtn").classList.toggle("hidden", !canEdit);
+  $("#openUploadBtn").classList.toggle("hidden", !canEdit);
+  $("#mobileUploadBtn").classList.toggle("hidden", !canEdit);
   $("#frameTitle").textContent = frame.name;
   $("#mobileFrameTitle").textContent = frame.name;
   $("#frameSubtitle").textContent = frame.subtitle || `${frame.slug} · 7.3" Spectra 6`;
@@ -954,6 +1016,208 @@ function closeMobileSidebar() {
   $("#sidebarBackdrop").classList.remove("open");
 }
 
+// ---------- Admin Console (Fleet Overview, Users & RBAC, Wi-Fi Presets) ----------
+
+async function openAdminConsole() {
+  if (!isAdminUser()) return;
+  $("#adminModal").classList.remove("hidden");
+  await refreshAdminConsole();
+}
+
+async function refreshAdminConsole() {
+  try {
+    const data = await api("/api/admin/overview");
+    state.adminData = data;
+    renderAdminKpis(data.stats);
+    renderAdminFleet(data.frames);
+    renderAdminUsers(data.users, data.frames);
+    renderAdminPresets(data.wifi_presets);
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function renderAdminKpis(s) {
+  $("#adminKpis").innerHTML = `
+    <div class="kpi-card"><div class="kpi-val">${s.total_frames}</div><div class="kpi-lbl">Total Frames</div></div>
+    <div class="kpi-card"><div class="kpi-val">${s.online_frames}</div><div class="kpi-lbl">Online</div></div>
+    <div class="kpi-card"><div class="kpi-val">${s.low_battery_frames}</div><div class="kpi-lbl">Low Battery</div></div>
+    <div class="kpi-card"><div class="kpi-val">${s.adoptable_frames}</div><div class="kpi-lbl">Adoptable</div></div>
+    <div class="kpi-card"><div class="kpi-val">${s.total_users}</div><div class="kpi-lbl">Users</div></div>
+    <div class="kpi-card"><div class="kpi-val">v${s.latest_firmware}</div><div class="kpi-lbl">Latest Firmware</div></div>
+  `;
+}
+
+function renderAdminFleet(frames) {
+  const tbody = $("#adminFleetBody");
+  tbody.innerHTML = "";
+  for (const f of frames) {
+    const tr = document.createElement("tr");
+    const batt = f.battery_pct != null ? `${f.battery_pct}%` : "—";
+    const fw = f.firmware_version ? `v${f.firmware_version}` : "Unreported";
+    tr.innerHTML = `
+      <td><strong></strong><div class="field-hint" style="margin:2px 0 0">${f.slug}</div></td>
+      <td>${batt}</td>
+      <td>${fmtRelative(f.last_seen_at)}<div class="field-hint" style="margin:2px 0 0">${fw} · ${f.firmware_channel || "stable"}</div></td>
+      <td>${f.member_count || 0}</td>
+      <td class="adopt-cell"></td>
+    `;
+    tr.querySelector("strong").textContent = f.name;
+    const cell = tr.querySelector(".adopt-cell");
+    if (f.adoptable && f.adoption_code) {
+      const pill = document.createElement("span");
+      pill.className = "claim-code-pill";
+      pill.textContent = f.adoption_code;
+      pill.title = "Click to copy claim code";
+      pill.addEventListener("click", () => {
+        navigator.clipboard.writeText(f.adoption_code);
+        toast(`Copied claim code ${f.adoption_code}`);
+      });
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "link-btn";
+      cancelBtn.style.marginLeft = "8px";
+      cancelBtn.textContent = "Disable";
+      cancelBtn.addEventListener("click", async () => {
+        await api(`/api/admin/frames/${f.id}/adoptable`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ adoptable: false }),
+        });
+        await refreshAdminConsole();
+        await loadFrames(true);
+      });
+      cell.append(pill, cancelBtn);
+    } else {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-secondary btn-sm";
+      btn.textContent = "Make Adoptable";
+      btn.addEventListener("click", async () => {
+        const res = await api(`/api/admin/frames/${f.id}/adoptable`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ adoptable: true, regenerate: true }),
+        });
+        toast(`Adoption code: ${res.frame.adoption_code}`);
+        await refreshAdminConsole();
+        await loadFrames(true);
+      });
+      cell.appendChild(btn);
+    }
+    tbody.appendChild(tr);
+  }
+}
+
+function renderAdminUsers(users, frames) {
+  const wrap = $("#adminUsersList");
+  wrap.innerHTML = "";
+  if (!users.length) {
+    wrap.innerHTML = `<p class="field-hint">No Google SSO users yet. Pre-invite a Gmail above or have family sign in with Google and adopt a frame.</p>`;
+    return;
+  }
+  for (const u of users) {
+    const card = document.createElement("div");
+    card.className = "admin-user-card";
+    const assigned = new Map((u.frames || []).map((m) => [m.frame_id, m.role]));
+    card.innerHTML = `
+      <div class="admin-user-top">
+        <div>
+          <strong class="u-name"></strong> <span class="field-hint u-email" style="margin:0"></span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <select class="u-role-sel">
+            <option value="user" ${u.role === "user" ? "selected" : ""}>Member</option>
+            <option value="admin" ${u.role === "admin" ? "selected" : ""}>Admin</option>
+          </select>
+          <button type="button" class="btn-secondary btn-sm u-toggle-active">${u.is_active ? "Disable" : "Re-enable"}</button>
+        </div>
+      </div>
+      <div class="admin-frame-matrix"></div>
+    `;
+    card.querySelector(".u-name").textContent = u.name || u.email;
+    card.querySelector(".u-email").textContent = `${u.email}${u.is_active ? "" : " (disabled)"}`;
+    card.querySelector(".u-role-sel").addEventListener("change", async (e) => {
+      await api(`/api/admin/users/${u.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ role: e.target.value }),
+      });
+      toast(`Updated role for ${u.email}`);
+      await refreshAdminConsole();
+    });
+    card.querySelector(".u-toggle-active").addEventListener("click", async () => {
+      await api(`/api/admin/users/${u.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ is_active: !u.is_active }),
+      });
+      await refreshAdminConsole();
+    });
+
+    const matrix = card.querySelector(".admin-frame-matrix");
+    if (u.role === "admin") {
+      matrix.innerHTML = `<span class="field-hint" style="margin:0">Admins automatically have access to all frames.</span>`;
+    } else {
+      for (const f of frames) {
+        const curRole = assigned.get(f.id) || "none";
+        const pill = document.createElement("label");
+        pill.className = "matrix-pill";
+        const span = document.createElement("span");
+        span.textContent = f.name;
+        const sel = document.createElement("select");
+        sel.innerHTML = `
+          <option value="none" ${curRole === "none" ? "selected" : ""}>No access</option>
+          <option value="editor" ${curRole === "editor" ? "selected" : ""}>Editor</option>
+          <option value="viewer" ${curRole === "viewer" ? "selected" : ""}>Viewer</option>
+        `;
+        sel.addEventListener("change", async () => {
+          if (sel.value === "none") assigned.delete(f.id);
+          else assigned.set(f.id, sel.value);
+          const memberships = Array.from(assigned.entries()).map(([frame_id, role]) => ({ frame_id, role }));
+          await api(`/api/admin/users/${u.id}/frames`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ memberships }),
+          });
+          toast(`Saved frame access for ${u.email}`);
+          await refreshAdminConsole();
+        });
+        pill.append(span, sel);
+        matrix.appendChild(pill);
+      }
+    }
+    wrap.appendChild(card);
+  }
+}
+
+function renderAdminPresets(presets) {
+  const wrap = $("#adminPresetsList");
+  wrap.innerHTML = "";
+  if (!presets.length) {
+    wrap.innerHTML = `<p class="field-hint">No shared Wi-Fi presets yet. Add your home or family Wi-Fi above to reuse across frames.</p>`;
+    return;
+  }
+  for (const p of presets) {
+    const card = document.createElement("div");
+    card.className = "admin-user-card";
+    card.innerHTML = `
+      <div class="admin-user-top">
+        <div><strong class="p-lbl"></strong> · <span class="p-ssid"></span> <span class="field-hint" style="margin:0">${p.has_password ? "(AES-256-GCM encrypted)" : "(open)"}</span></div>
+        <button type="button" class="btn-danger-ghost btn-sm p-del">Delete</button>
+      </div>
+    `;
+    card.querySelector(".p-lbl").textContent = p.label;
+    card.querySelector(".p-ssid").textContent = p.ssid;
+    card.querySelector(".p-del").addEventListener("click", async () => {
+      await api(`/api/wifi/presets/${p.id}`, { method: "DELETE" });
+      toast(`Deleted Wi-Fi preset "${p.label}"`);
+      await refreshAdminConsole();
+    });
+    wrap.appendChild(card);
+  }
+}
+
 // ---------- Event Wiring ----------
 
 function bindEvents() {
@@ -975,6 +1239,79 @@ function bindEvents() {
   $("#openNewFrameBtn").addEventListener("click", () => {
     $("#newFrameForm").reset();
     $("#newFrameModal").classList.remove("hidden");
+  });
+  $("#openAdoptBtn").addEventListener("click", () => {
+    $("#adoptForm").reset();
+    $("#adoptModal").classList.remove("hidden");
+    setTimeout(() => $("#adoptCodeInput")?.focus(), 50);
+  });
+  $("#openAdminBtn").addEventListener("click", openAdminConsole);
+  $("#frameSearchInput").addEventListener("input", (e) => {
+    state.frameFilter = e.target.value;
+    renderSidebar();
+  });
+  $$("[data-admin-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tab = btn.dataset.adminTab;
+      $$("[data-admin-tab]").forEach((b) => b.classList.toggle("active", b === btn));
+      $("#adminTabFleet").classList.toggle("hidden", tab !== "fleet");
+      $("#adminTabUsers").classList.toggle("hidden", tab !== "users");
+      $("#adminTabWifi").classList.toggle("hidden", tab !== "wifi");
+    });
+  });
+  $("#adoptForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api("/api/frames/adopt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: $("#adoptCodeInput").value.trim() }),
+      });
+      state.activeFrameId = res.frame.id;
+      closeModal("adoptModal");
+      toast(`Adopted "${res.frame.name}"!`);
+      await loadFrames(true);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  $("#adminInviteForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/admin/users", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: $("#inviteEmail").value.trim(),
+          name: $("#inviteName").value.trim(),
+          role: $("#inviteRole").value,
+        }),
+      });
+      $("#adminInviteForm").reset();
+      toast("User added");
+      await refreshAdminConsole();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  $("#adminPresetForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/wifi/presets", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          label: $("#presetLabel").value.trim(),
+          ssid: $("#presetSsid").value.trim(),
+          password: $("#presetPassword").value,
+        }),
+      });
+      $("#adminPresetForm").reset();
+      toast("Encrypted Wi-Fi preset saved");
+      await refreshAdminConsole();
+    } catch (err) {
+      toast(err.message);
+    }
   });
 
   // Mobile sidebar drawer
@@ -1160,17 +1497,20 @@ function bindEvents() {
     const f = activeFrame();
     if (!f) return;
     try {
+      const patchPayload = {
+        name: $("#setFrameName").value.trim(),
+        subtitle: $("#setFrameSubtitle").value.trim(),
+        orientation: $("#setOrientation").value,
+        refresh_hours: parseInt($("#setRefreshHours").value, 10),
+        shuffle: $("#setShuffle").checked,
+      };
+      if (isAdminUser()) {
+        patchPayload.firmware_channel = $("#setFirmwareChannel").value;
+      }
       await api(`/api/frames/${f.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: $("#setFrameName").value.trim(),
-          subtitle: $("#setFrameSubtitle").value.trim(),
-          orientation: $("#setOrientation").value,
-          refresh_hours: parseInt($("#setRefreshHours").value, 10),
-          shuffle: $("#setShuffle").checked,
-          firmware_channel: $("#setFirmwareChannel").value,
-        }),
+        body: JSON.stringify(patchPayload),
       });
 
       const networks = [];
@@ -1246,11 +1586,16 @@ function bindEvents() {
         body: JSON.stringify({
           name: $("#newFrameName").value.trim(),
           subtitle: $("#newFrameSubtitle").value.trim(),
+          adoptable: $("#newFrameAdoptable").checked,
         }),
       });
       state.activeFrameId = res.frame.id;
       closeModal("newFrameModal");
-      toast(`Created "${res.frame.name}"`);
+      toast(
+        res.frame.adoption_code
+          ? `Created "${res.frame.name}" — Claim code: ${res.frame.adoption_code}`
+          : `Created "${res.frame.name}"`
+      );
       await loadFrames(true);
     } catch (err) {
       toast(err.message);

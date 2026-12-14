@@ -17,15 +17,14 @@ Product roadmap for scaling FrameHub from a 3-frame family build into a polished
 
 ---
 
-## Phase 2 — Multi-User Google SSO, RBAC & 20-Frame Fleet Admin *(Next)*
-- [ ] **1. Google SSO & Per-Frame Access Control**
-  - Google OAuth 2.0 / OIDC sign-in (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `ADMIN_EMAILS`) with signed `HttpOnly` session cookies (optional `ADMIN_PASSWORD` fallback for local development).
-  - Invite-only & pending-approval access control so only authorized family/contributors can access assigned frames.
+## Phase 2 — Multi-User Google SSO, Adoptable Frames, RBAC & 20-Frame Fleet Admin *(Completed)*
+- [x] **1. Google SSO, Self-Service Adoption & Per-Frame Access Control**
+  - Google OAuth 2.0 + PKCE (`S256`) sign-in (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `ADMIN_EMAILS`) with signed `HttpOnly` session cookies (optional `ADMIN_PASSWORD` fallback).
+  - **Adoptable Frame Flow:** Newly installed frames start in **Adoptable Mode** with a single-use 6-character claim code (`XXX-XXX`). Users sign in via Google SSO, adopt **only** their frame (burning the claim code), and get strict server-side isolation across every frame, photo, `/media/*`, and Wi-Fi endpoint.
   - Role-based permissions:
-    - **Admin:** Full fleet access, user & frame-assignment console, shared Wi-Fi presets, device tokens, USB flasher, OTA channel management, create/delete frames.
-    - **Editor:** Upload, crop, caption, pin, and delete photos plus update safe settings (name, subtitle, refresh schedule, shuffle) strictly on assigned frames.
+    - **Admin:** Full 20+ frame fleet access, Admin Console (Fleet Overview, Users & Frame Matrix, Adoptable Claim Codes, Shared Wi-Fi Presets), device tokens, USB flasher, OTA channels, create/delete frames.
+    - **Editor:** Upload, crop, caption, pin, delete photos, and edit safe settings + encrypted Wi-Fi strictly on adopted/assigned frames (never seeing Bearer tokens or other users' frames).
     - **Viewer:** Read-only album browsing on assigned frames.
-  - **Admin Console & 20-Frame Fleet Dashboard:** Searchable/filterable frame directory, live fleet health grid (battery %, last check-in, low-battery flags, firmware version, storage budget).
 
 ---
 

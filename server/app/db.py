@@ -16,6 +16,19 @@ DATA_DIR = pathlib.Path(os.environ.get("DATA_DIR", "./data")).resolve()
 MEDIA_DIR = DATA_DIR / "media"
 DB_PATH = DATA_DIR / "framehub.db"
 MAX_WIFI_NETWORKS = 5
+_ADOPTION_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+
+def generate_adoption_code() -> str:
+    raw = "".join(secrets.choice(_ADOPTION_ALPHABET) for _ in range(6))
+    return f"{raw[:3]}-{raw[3:]}"
+
+
+def normalize_adoption_code(value: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9]", "", value.upper())
+    if len(clean) != 6:
+        return ""
+    return f"{clean[:3]}-{clean[3:]}"
 
 
 def utc_now_iso() -> str:
@@ -97,6 +110,30 @@ def init_db() -> None:
                 has_password INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                email TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                avatar_url TEXT NOT NULL DEFAULT '',
+                google_sub TEXT UNIQUE,
+                role TEXT NOT NULL DEFAULT 'user',
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                last_login_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS frame_memberships (
+                frame_id TEXT NOT NULL REFERENCES frames(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                role TEXT NOT NULL DEFAULT 'editor',
+                granted_by TEXT,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (frame_id, user_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_memberships_user
+                ON frame_memberships(user_id);
             """
         )
 
@@ -109,6 +146,11 @@ def init_db() -> None:
             ("firmware_channel", "ALTER TABLE frames ADD COLUMN firmware_channel TEXT NOT NULL DEFAULT 'stable'"),
             ("firmware_version", "ALTER TABLE frames ADD COLUMN firmware_version TEXT"),
             ("board_id", "ALTER TABLE frames ADD COLUMN board_id TEXT"),
+            ("adoptable", "ALTER TABLE frames ADD COLUMN adoptable INTEGER NOT NULL DEFAULT 0"),
+            ("adoption_code", "ALTER TABLE frames ADD COLUMN adoption_code TEXT"),
+            ("adopted_by_user_id", "ALTER TABLE frames ADD COLUMN adopted_by_user_id TEXT"),
+            ("adopted_at", "ALTER TABLE frames ADD COLUMN adopted_at TEXT"),
+            ("display_profile", "ALTER TABLE frames ADD COLUMN display_profile TEXT NOT NULL DEFAULT 'spectra6_73'"),
         ]
         for col_name, ddl in migrations:
             if col_name not in cols:
@@ -165,23 +207,46 @@ def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
-def list_frames() -> list[dict[str, Any]]:
+def list_frames(user_id: str | None = None, is_admin: bool = True) -> list[dict[str, Any]]:
     with get_conn() as conn:
-        rows = conn.execute(
-            """
-            SELECT f.*,
-                   COUNT(p.id) AS photo_count,
-                   COALESCE(SUM(p.bytes_gz), 0) AS total_gz_bytes,
-                   COALESCE(
-                       (SELECT p1.preview_rel FROM photos p1 WHERE p1.id = f.pinned_photo_id LIMIT 1),
-                       (SELECT p2.preview_rel FROM photos p2 WHERE p2.frame_id = f.id ORDER BY p2.created_at DESC LIMIT 1)
-                   ) AS cover_preview_rel
-            FROM frames f
-            LEFT JOIN photos p ON p.frame_id = f.id
-            GROUP BY f.id
-            ORDER BY f.created_at ASC, f.rowid ASC
-            """
-        ).fetchall()
+        if is_admin or not user_id:
+            rows = conn.execute(
+                """
+                SELECT f.*,
+                       'admin' AS user_role,
+                       COUNT(DISTINCT p.id) AS photo_count,
+                       COALESCE(SUM(p.bytes_gz), 0) AS total_gz_bytes,
+                       (SELECT COUNT(*) FROM frame_memberships fm WHERE fm.frame_id = f.id) AS member_count,
+                       COALESCE(
+                           (SELECT p1.preview_rel FROM photos p1 WHERE p1.id = f.pinned_photo_id LIMIT 1),
+                           (SELECT p2.preview_rel FROM photos p2 WHERE p2.frame_id = f.id ORDER BY p2.created_at DESC LIMIT 1)
+                       ) AS cover_preview_rel
+                FROM frames f
+                LEFT JOIN photos p ON p.frame_id = f.id
+                GROUP BY f.id
+                ORDER BY f.created_at ASC, f.rowid ASC
+                """
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT f.*,
+                       fm.role AS user_role,
+                       COUNT(DISTINCT p.id) AS photo_count,
+                       COALESCE(SUM(p.bytes_gz), 0) AS total_gz_bytes,
+                       (SELECT COUNT(*) FROM frame_memberships fm2 WHERE fm2.frame_id = f.id) AS member_count,
+                       COALESCE(
+                           (SELECT p1.preview_rel FROM photos p1 WHERE p1.id = f.pinned_photo_id LIMIT 1),
+                           (SELECT p2.preview_rel FROM photos p2 WHERE p2.frame_id = f.id ORDER BY p2.created_at DESC LIMIT 1)
+                       ) AS cover_preview_rel
+                FROM frames f
+                INNER JOIN frame_memberships fm ON fm.frame_id = f.id AND fm.user_id = ?
+                LEFT JOIN photos p ON p.frame_id = f.id
+                GROUP BY f.id
+                ORDER BY f.created_at ASC, f.rowid ASC
+                """,
+                (user_id,),
+            ).fetchall()
         return [dict(r) for r in rows]
 
 
@@ -214,6 +279,8 @@ def create_frame(
     orientation: str = "landscape",
     refresh_hours: int = 24,
     shuffle: bool = True,
+    adoptable: bool = False,
+    display_profile: str = "spectra6_73",
 ) -> dict[str, Any]:
     frame_id = str(uuid.uuid4())
     base_slug = slugify(name)
@@ -226,12 +293,13 @@ def create_frame(
         while conn.execute("SELECT 1 FROM frames WHERE slug = ?", (slug,)).fetchone():
             slug = f"{base_slug}-{suffix}"
             suffix += 1
+        adoption_code = _unique_adoption_code(conn) if adoptable else None
         conn.execute(
             """
             INSERT INTO frames (
                 id, slug, name, subtitle, token, orientation,
-                refresh_hours, shuffle, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                refresh_hours, shuffle, adoptable, adoption_code, display_profile, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 frame_id,
@@ -242,10 +310,260 @@ def create_frame(
                 "portrait" if orientation == "portrait" else "landscape",
                 max(1, min(168, int(refresh_hours))),
                 1 if shuffle else 0,
+                1 if adoptable else 0,
+                adoption_code,
+                display_profile.strip() or "spectra6_73",
                 now,
             ),
         )
     return get_frame(frame_id)  # type: ignore[return-value]
+
+
+def _unique_adoption_code(conn: sqlite3.Connection) -> str:
+    for _ in range(30):
+        code = generate_adoption_code()
+        if not conn.execute("SELECT 1 FROM frames WHERE adoption_code = ?", (code,)).fetchone():
+            return code
+    raise RuntimeError("Unable to generate unique adoption code")
+
+
+def set_frame_adoptable(frame_id: str, adoptable: bool, regenerate: bool = False) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT id, adoption_code FROM frames WHERE id = ?", (frame_id,)).fetchone()
+        if not row:
+            return None
+        if adoptable:
+            code = row["adoption_code"] if (row["adoption_code"] and not regenerate) else _unique_adoption_code(conn)
+            conn.execute(
+                "UPDATE frames SET adoptable = 1, adoption_code = ? WHERE id = ?",
+                (code, frame_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE frames SET adoptable = 0, adoption_code = NULL WHERE id = ?",
+                (frame_id,),
+            )
+    return get_frame(frame_id)
+
+
+def adopt_frame_by_code(code: str, user_id: str) -> dict[str, Any] | None:
+    """Atomically claim an adoptable frame via its single-use 6-char code and burn the code."""
+    norm = normalize_adoption_code(code)
+    if not norm:
+        return None
+    now = utc_now_iso()
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id FROM frames WHERE adoptable = 1 AND adoption_code = ?",
+            (norm,),
+        ).fetchone()
+        if not row:
+            return None
+        frame_id = row["id"]
+        # Burn the adoption code so no one else can claim this frame
+        conn.execute(
+            """
+            UPDATE frames
+            SET adoptable = 0, adoption_code = NULL, adopted_by_user_id = ?, adopted_at = ?
+            WHERE id = ? AND adoptable = 1
+            """,
+            (user_id, now, frame_id),
+        )
+        if user_id != "local-admin":
+            conn.execute(
+                """
+                INSERT INTO frame_memberships (frame_id, user_id, role, granted_by, created_at)
+                VALUES (?, ?, 'editor', 'self-adoption', ?)
+                ON CONFLICT(frame_id, user_id) DO UPDATE SET role = 'editor'
+                """,
+                (frame_id, user_id, now),
+            )
+    return get_frame(frame_id)
+
+
+# ---------- Users & Per-Frame RBAC Memberships ----------
+
+
+def get_user(user_id: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return row_to_dict(row)
+
+
+def get_user_by_email(email: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM users WHERE lower(email) = lower(?)", (email.strip(),)).fetchone()
+        return row_to_dict(row)
+
+
+def upsert_google_user(
+    *,
+    email: str,
+    name: str,
+    avatar_url: str,
+    google_sub: str,
+    promote_admin: bool = False,
+) -> dict[str, Any]:
+    now = utc_now_iso()
+    norm_email = email.strip().lower()
+    with get_conn() as conn:
+        existing = conn.execute(
+            "SELECT * FROM users WHERE google_sub = ? OR lower(email) = ?",
+            (google_sub, norm_email),
+        ).fetchone()
+        if existing:
+            new_role = "admin" if (promote_admin or existing["role"] == "admin") else "user"
+            conn.execute(
+                """
+                UPDATE users
+                SET email = ?, name = ?, avatar_url = ?, google_sub = ?, role = ?, last_login_at = ?
+                WHERE id = ?
+                """,
+                (
+                    norm_email,
+                    name.strip() or existing["name"] or norm_email.split("@")[0],
+                    avatar_url.strip(),
+                    google_sub,
+                    new_role,
+                    now,
+                    existing["id"],
+                ),
+            )
+            uid = existing["id"]
+        else:
+            uid = str(uuid.uuid4())
+            role = "admin" if promote_admin else "user"
+            conn.execute(
+                """
+                INSERT INTO users (id, email, name, avatar_url, google_sub, role, is_active, created_at, last_login_at)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    uid,
+                    norm_email,
+                    name.strip() or norm_email.split("@")[0],
+                    avatar_url.strip(),
+                    google_sub,
+                    role,
+                    now,
+                    now,
+                ),
+            )
+    return get_user(uid)  # type: ignore[return-value]
+
+
+def create_invited_user(email: str, name: str = "", role: str = "user") -> dict[str, Any]:
+    norm_email = email.strip().lower()
+    now = utc_now_iso()
+    clean_role = "admin" if role == "admin" else "user"
+    with get_conn() as conn:
+        existing = conn.execute("SELECT id FROM users WHERE lower(email) = ?", (norm_email,)).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE users SET name = CASE WHEN ? != '' THEN ? ELSE name END, role = ?, is_active = 1 WHERE id = ?",
+                (name.strip(), name.strip(), clean_role, existing["id"]),
+            )
+            uid = existing["id"]
+        else:
+            uid = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO users (id, email, name, avatar_url, google_sub, role, is_active, created_at)
+                VALUES (?, ?, ?, '', NULL, ?, 1, ?)
+                """,
+                (uid, norm_email, name.strip() or norm_email.split("@")[0], clean_role, now),
+            )
+    return get_user(uid)  # type: ignore[return-value]
+
+
+def update_user(user_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+    fields: list[str] = []
+    values: list[Any] = []
+    if "role" in updates and updates["role"] in ("admin", "user"):
+        fields.append("role = ?")
+        values.append(updates["role"])
+    if "is_active" in updates:
+        fields.append("is_active = ?")
+        values.append(1 if updates["is_active"] else 0)
+    if "name" in updates and isinstance(updates["name"], str):
+        fields.append("name = ?")
+        values.append(updates["name"].strip())
+    if not fields:
+        return get_user(user_id)
+    values.append(user_id)
+    with get_conn() as conn:
+        conn.execute(f"UPDATE users SET {', '.join(fields)} WHERE id = ?", values)
+    return get_user(user_id)
+
+
+def list_users_with_memberships() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        users = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM users ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, created_at ASC"
+            ).fetchall()
+        ]
+        mems = conn.execute(
+            """
+            SELECT fm.user_id, fm.frame_id, fm.role, f.name AS frame_name, f.slug AS frame_slug
+            FROM frame_memberships fm
+            INNER JOIN frames f ON f.id = fm.frame_id
+            ORDER BY f.name ASC
+            """
+        ).fetchall()
+    by_user: dict[str, list[dict[str, Any]]] = {}
+    for m in mems:
+        by_user.setdefault(m["user_id"], []).append(
+            {
+                "frame_id": m["frame_id"],
+                "frame_name": m["frame_name"],
+                "frame_slug": m["frame_slug"],
+                "role": m["role"],
+            }
+        )
+    for u in users:
+        u["is_active"] = bool(u.get("is_active", 1))
+        u["frames"] = by_user.get(u["id"], [])
+    return users
+
+
+def get_membership_role(frame_id: str, user_id: str) -> str | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT role FROM frame_memberships WHERE frame_id = ? AND user_id = ?",
+            (frame_id, user_id),
+        ).fetchone()
+        return str(row["role"]) if row else None
+
+
+def set_user_frame_memberships(
+    user_id: str,
+    memberships: list[dict[str, Any]],
+    granted_by: str = "admin",
+) -> list[dict[str, Any]]:
+    now = utc_now_iso()
+    with get_conn() as conn:
+        valid_frames = {
+            r["id"] for r in conn.execute("SELECT id FROM frames").fetchall()
+        }
+        conn.execute("DELETE FROM frame_memberships WHERE user_id = ?", (user_id,))
+        seen: set[str] = set()
+        for m in memberships:
+            fid = str(m.get("frame_id") or "").strip()
+            if not fid or fid not in valid_frames or fid in seen:
+                continue
+            seen.add(fid)
+            role = "viewer" if m.get("role") == "viewer" else "editor"
+            conn.execute(
+                """
+                INSERT INTO frame_memberships (frame_id, user_id, role, granted_by, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (fid, user_id, role, granted_by, now),
+            )
+    users = [u for u in list_users_with_memberships() if u["id"] == user_id]
+    return users[0]["frames"] if users else []
 
 
 def update_frame(frame_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:

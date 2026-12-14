@@ -117,7 +117,11 @@ def test_admin_auth_gate_and_device_bypass(client: TestClient, monkeypatch: pyte
 
     # Health & auth status stay public; management API requires login
     assert client.get("/health").status_code == 200
-    assert client.get("/api/auth/status").json() == {"auth_required": True, "authenticated": False}
+    status = client.get("/api/auth/status").json()
+    assert status["auth_required"] is True
+    assert status["authenticated"] is False
+    assert status["password_enabled"] is True
+    assert status["user"] is None
     assert client.get("/api/frames").status_code == 401
 
     # Device API still authenticates independently with per-frame Bearer token
@@ -299,3 +303,133 @@ def test_ota_manifest_download_and_firmware_telemetry(client: TestClient):
     refreshed = [f for f in client.get("/api/frames").json()["frames"] if f["id"] == f0["id"]][0]
     assert refreshed["firmware_version"] == "2.3.0"
     assert refreshed["board_id"] == "waveshare-photopainter-73"
+
+
+def test_google_sso_adoptable_frame_and_strict_rbac_isolation(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    import app.auth as frame_auth
+
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "test-google-client-id")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "test-google-client-secret")
+    monkeypatch.setenv("ADMIN_EMAILS", "boss@example.com")
+    monkeypatch.setenv("AUTH_SECRET", "rbac-test-hmac-secret-key")
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+
+    # Unauthenticated users see google_enabled=True and are rejected on /api/frames
+    st = client.get("/api/auth/status").json()
+    assert st["auth_required"] is True
+    assert st["google_enabled"] is True
+    assert st["authenticated"] is False
+    assert client.get("/api/frames").status_code == 401
+
+    # Helper to sign in a Google user through the real OAuth PKCE start + callback flow
+    def sso_login(email: str, name: str, sub: str) -> TestClient:
+        from app.main import app as fastapi_app
+
+        c = TestClient(fastapi_app)
+        start = c.get("/api/auth/google/start", follow_redirects=False)
+        assert start.status_code == 302
+        loc = start.headers["location"]
+        assert "code_challenge_method=S256" in loc
+        from urllib.parse import parse_qs, urlparse
+
+        state_val = parse_qs(urlparse(loc).query)["state"][0]
+        with mock.patch.object(
+            frame_auth,
+            "exchange_google_code",
+            return_value={
+                "email": email,
+                "email_verified": True,
+                "name": name,
+                "sub": sub,
+                "picture": "https://example.com/avatar.png",
+            },
+        ):
+            cb = c.get(f"/api/auth/google/callback?code=fake&state={state_val}", follow_redirects=False)
+            assert cb.status_code == 302
+            assert cb.headers["location"] == "/"
+        return c
+
+    admin_c = sso_login("boss@example.com", "Admin User", "sub-admin")
+    alice_c = sso_login("alice@example.com", "Alice", "sub-alice")
+    bob_c = sso_login("bob@example.com", "Bob", "sub-bob")
+
+    # Admin sees all seeded frames + can create an adoptable frame
+    assert admin_c.get("/api/auth/status").json()["user"]["role"] == "admin"
+    created = admin_c.post(
+        "/api/frames",
+        json={"name": "Alice's New Frame", "subtitle": "Desk", "adoptable": True},
+    )
+    assert created.status_code == 201
+    new_frame = created.json()["frame"]
+    claim_code = new_frame["adoption_code"]
+    assert claim_code and len(claim_code) == 7  # XXX-XXX
+
+    # Newly signed-in Alice & Bob see ZERO frames initially and cannot hit Admin endpoints
+    assert alice_c.get("/api/frames").json()["frames"] == []
+    assert bob_c.get("/api/frames").json()["frames"] == []
+    assert alice_c.get("/api/admin/overview").status_code == 403
+    assert alice_c.post("/api/frames", json={"name": "Rogue"}).status_code == 403
+
+    # Alice adopts the frame using the single-use claim code
+    adopted = alice_c.post("/api/frames/adopt", json={"code": claim_code.replace("-", "").lower()})
+    assert adopted.status_code == 200
+    adopted_frame = adopted.json()["frame"]
+    assert adopted_frame["id"] == new_frame["id"]
+    # Device Bearer token & adoption code are NEVER exposed to non-admins
+    assert "token" not in adopted_frame
+    assert "adoption_code" not in adopted_frame
+
+    # Code is immediately burned: Bob cannot reuse it
+    assert bob_c.post("/api/frames/adopt", json={"code": claim_code}).status_code == 404
+
+    # Alice sees ONLY her 1 adopted frame and can upload a photo & edit safe settings
+    alice_frames = alice_c.get("/api/frames").json()["frames"]
+    assert [f["id"] for f in alice_frames] == [new_frame["id"]]
+    assert alice_c.patch(f"/api/frames/{new_frame['id']}", json={"name": "Alice Desk"}).status_code == 200
+    # Alice cannot rotate device token or change OTA channel
+    assert alice_c.patch(f"/api/frames/{new_frame['id']}", json={"rotate_token": True}).status_code == 403
+    assert alice_c.patch(f"/api/frames/{new_frame['id']}", json={"firmware_channel": "canary"}).status_code == 403
+
+    up = alice_c.post(
+        "/api/photos/upload",
+        files={"file": ("cat.jpg", _make_sample_jpeg(), "image/jpeg")},
+        data={"frame_ids": new_frame["id"], "caption": "My cat"},
+    )
+    assert up.status_code == 201
+    preview_url = up.json()["photos"][0]["preview_url"]
+    assert alice_c.get(preview_url).status_code == 200
+
+    # Strict isolation: Bob gets 403 on Alice's frame, photos, media file, and Wi-Fi
+    assert bob_c.get(f"/api/frames/{new_frame['id']}/photos").status_code == 403
+    assert bob_c.get(preview_url).status_code == 403
+    assert bob_c.get(f"/api/frames/{new_frame['id']}/wifi").status_code == 403
+    assert (
+        bob_c.post(
+            "/api/photos/upload",
+            files={"file": ("sneak.jpg", _make_sample_jpeg(), "image/jpeg")},
+            data={"frame_ids": new_frame["id"]},
+        ).status_code
+        == 403
+    )
+
+    # Admin grants Bob viewer-only access: Bob can view photos & media, but cannot upload/edit
+    users = admin_c.get("/api/admin/users").json()["users"]
+    bob_id = [u["id"] for u in users if u["email"] == "bob@example.com"][0]
+    grant = admin_c.put(
+        f"/api/admin/users/{bob_id}/frames",
+        json={"memberships": [{"frame_id": new_frame["id"], "role": "viewer"}]},
+    )
+    assert grant.status_code == 200
+    assert bob_c.get(f"/api/frames/{new_frame['id']}/photos").status_code == 200
+    assert bob_c.get(preview_url).status_code == 200
+    assert bob_c.patch(f"/api/frames/{new_frame['id']}", json={"name": "Hacked"}).status_code == 403
+    assert (
+        bob_c.post(
+            "/api/photos/upload",
+            files={"file": ("nope.jpg", _make_sample_jpeg(), "image/jpeg")},
+            data={"frame_ids": new_frame["id"]},
+        ).status_code
+        == 403
+    )

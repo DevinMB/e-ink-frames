@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=4" />
+  <link rel="stylesheet" href="/static/styles.css?v=5" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -39,12 +39,19 @@
       <div class="sidebar-section">
         <div class="sidebar-label-row">
           <span class="sidebar-label">Frames</span>
-          <button class="icon-text-btn" id="openNewFrameBtn" type="button" title="Add frame">+ New</button>
+          <div class="sidebar-mini-actions">
+            <button class="icon-text-btn" id="openAdoptBtn" type="button" title="Adopt a frame with claim code">Adopt</button>
+            <button class="icon-text-btn admin-only" id="openNewFrameBtn" type="button" title="Add frame">+ New</button>
+          </div>
         </div>
+        <input type="search" id="frameSearchInput" class="sidebar-search hidden" placeholder="Filter frames..." aria-label="Filter frames" />
         <nav class="frame-nav" id="frameNav" aria-label="Frames"></nav>
       </div>
 
       <div class="sidebar-footer">
+        <button class="btn-secondary btn-full admin-only hidden" id="openAdminBtn" type="button" style="margin-bottom:10px;">
+          Admin Console
+        </button>
         <div class="storage-card" id="sidebarSummary">
           <div class="storage-row">
             <span>16MB Flash Budget</span>
@@ -54,6 +61,14 @@
             <div class="storage-fill" id="sidebarFlashFill" style="width: 0%"></div>
           </div>
           <p class="storage-hint" id="sidebarFlashHint">Select a frame to view offline cache</p>
+        </div>
+        <div class="user-chip hidden" id="userChip">
+          <div class="user-avatar" id="userAvatar">A</div>
+          <div class="user-meta">
+            <div class="user-name" id="userName">Admin</div>
+            <div class="user-email" id="userEmail"></div>
+          </div>
+          <span class="role-badge" id="userRoleBadge">Admin</span>
         </div>
         <button class="btn-ghost btn-full hidden" id="logoutBtn" type="button" style="margin-top:8px;">Sign out</button>
       </div>
@@ -362,7 +377,7 @@
           </label>
         </div>
 
-        <div class="pairing-box" style="margin-top:14px;">
+        <div class="pairing-box admin-only" id="otaBox" style="margin-top:14px;">
           <div class="pairing-title">OTA Firmware Updates</div>
           <div class="form-row-2">
             <div class="form-group">
@@ -380,9 +395,9 @@
           <p class="field-hint">Frames auto-update safely over HTTPS with SHA-256 verification and A/B rollback when plugged in or battery ≥ 40%.</p>
         </div>
 
-        <hr class="divider" />
+        <hr class="divider admin-only" />
 
-        <div class="pairing-box">
+        <div class="pairing-box admin-only" id="pairingBox">
           <div class="pairing-title">ESP32-S3 Device Sync Credentials</div>
           <div class="form-group">
             <label>Manifest URL</label>
@@ -402,7 +417,7 @@
         </div>
 
         <div class="drawer-footer">
-          <button class="btn-danger-ghost" id="deleteFrameBtn" type="button">Delete frame</button>
+          <button class="btn-danger-ghost admin-only" id="deleteFrameBtn" type="button">Delete frame</button>
           <button class="btn-primary-pill" type="submit">Save changes</button>
         </div>
       </form>
@@ -428,6 +443,10 @@
           <label for="newFrameSubtitle">Note (optional)</label>
           <input type="text" id="newFrameSubtitle" placeholder="e.g. Fridge mount · daily refresh" maxlength="100" />
         </div>
+        <label class="checkbox-inline" style="margin-bottom:14px;">
+          <input type="checkbox" id="newFrameAdoptable" checked />
+          <span>Start in Adoptable Mode (generates a one-time 6-character claim code)</span>
+        </label>
         <div class="modal-footer">
           <button class="btn-ghost" data-close="newFrameModal" type="button">Cancel</button>
           <button class="btn-primary-pill" type="submit">Create frame</button>
@@ -539,29 +558,120 @@
     </div>
   </div>
 
-  <!-- Admin Sign-In Gate (shown only when ADMIN_PASSWORD is enabled) -->
-  <div class="modal-backdrop hidden" id="loginModal" role="dialog" aria-modal="true">
+  <!-- Adopt a Frame Modal (self-service single-use claim code) -->
+  <div class="modal-backdrop hidden" id="adoptModal" role="dialog" aria-modal="true">
     <div class="modal-card modal-sm">
       <div class="modal-header">
         <div>
-          <h2>Sign in to FrameHub</h2>
-          <p class="modal-sub">Enter your upload password to manage photo frames.</p>
+          <h2>Adopt a frame</h2>
+          <p class="modal-sub">Enter the 6-character claim code from your new e-ink frame to link it to your account.</p>
         </div>
+        <button class="icon-close" data-close="adoptModal" type="button" aria-label="Close">✕</button>
       </div>
-      <form id="loginForm" class="modal-form">
+      <form id="adoptForm" class="modal-form">
         <div class="form-group">
-          <label for="loginPassword">Password</label>
-          <input type="password" id="loginPassword" required autocomplete="current-password" placeholder="Enter password" />
+          <label for="adoptCodeInput">Claim code</label>
+          <input type="text" id="adoptCodeInput" required maxlength="10" placeholder="K7P-4M2" autocomplete="off" style="text-transform:uppercase;letter-spacing:0.14em;font-weight:700;font-size:18px;text-align:center;" />
         </div>
         <div class="modal-footer">
-          <button class="btn-primary-pill btn-full" id="loginSubmitBtn" type="submit">Unlock FrameHub</button>
+          <button class="btn-ghost" data-close="adoptModal" type="button">Cancel</button>
+          <button class="btn-primary-pill" type="submit">Adopt frame</button>
         </div>
       </form>
     </div>
   </div>
 
+  <!-- Admin Console Modal (20+ Frame Fleet, Users & RBAC, Shared Wi-Fi Presets) -->
+  <div class="modal-backdrop hidden" id="adminModal" role="dialog" aria-modal="true">
+    <div class="modal-card modal-xl">
+      <div class="modal-header">
+        <div>
+          <h2>Admin Console</h2>
+          <p class="modal-sub">Fleet health, user permissions, adoptable claim codes, and shared encrypted Wi-Fi presets.</p>
+        </div>
+        <button class="icon-close" data-close="adminModal" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="admin-body">
+        <div class="admin-kpis" id="adminKpis"></div>
+        <div class="admin-tabs">
+          <button class="seg-btn active" data-admin-tab="fleet" type="button">Fleet Overview</button>
+          <button class="seg-btn" data-admin-tab="users" type="button">Users &amp; Access</button>
+          <button class="seg-btn" data-admin-tab="wifi" type="button">Shared Wi-Fi Presets</button>
+        </div>
+
+        <section id="adminTabFleet" class="admin-panel">
+          <div class="admin-table-wrap">
+            <table class="admin-table">
+              <thead>
+                <tr>
+                  <th>Frame</th>
+                  <th>Battery</th>
+                  <th>Sync &amp; Firmware</th>
+                  <th>Members</th>
+                  <th>Adoption</th>
+                </tr>
+              </thead>
+              <tbody id="adminFleetBody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="adminTabUsers" class="admin-panel hidden">
+          <form id="adminInviteForm" class="admin-inline-form">
+            <input type="email" id="inviteEmail" required placeholder="family@gmail.com" />
+            <input type="text" id="inviteName" placeholder="Display name (optional)" />
+            <select id="inviteRole">
+              <option value="user">Member</option>
+              <option value="admin">Admin</option>
+            </select>
+            <button class="btn-primary-pill btn-sm" type="submit">Add / Pre-invite</button>
+          </form>
+          <div id="adminUsersList" class="admin-users-list"></div>
+        </section>
+
+        <section id="adminTabWifi" class="admin-panel hidden">
+          <form id="adminPresetForm" class="admin-inline-form">
+            <input type="text" id="presetLabel" required placeholder="Label (e.g. Home Wi-Fi)" />
+            <input type="text" id="presetSsid" required placeholder="SSID" />
+            <input type="password" id="presetPassword" placeholder="Password (encrypted AES-256-GCM)" />
+            <button class="btn-primary-pill btn-sm" type="submit">Save preset</button>
+          </form>
+          <div id="adminPresetsList" class="admin-users-list"></div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- Sign-In Gate (Google SSO + Optional Admin Password Fallback) -->
+  <div class="modal-backdrop hidden" id="loginModal" role="dialog" aria-modal="true">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <h2>Sign in to FrameHub</h2>
+          <p class="modal-sub" id="loginSubtitle">Sign in to view and upload photos to your frames.</p>
+        </div>
+      </div>
+      <div class="modal-form">
+        <a class="btn-google hidden" id="googleSignInBtn" href="/api/auth/google/start">
+          <svg width="18" height="18" viewBox="0 0 24 24"><path fill="#4285F4" d="M23.745 12.27c0-.79-.07-1.54-.19-2.27h-11.3v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"/><path fill="#34A853" d="M12.255 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96h-3.98v3.09C3.515 21.3 7.565 24 12.255 24z"/><path fill="#FBBC05" d="M5.525 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62h-3.98a11.86 11.86 0 0 0 0 10.76l3.98-3.09z"/><path fill="#EA4335" d="M12.255 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C18.205 1.19 15.495 0 12.255 0c-4.69 0-8.74 2.7-10.71 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"/></svg>
+          <span>Continue with Google</span>
+        </a>
+        <div class="auth-divider hidden" id="authDivider"><span>or admin password</span></div>
+        <form id="loginForm">
+          <div class="form-group">
+            <label for="loginPassword">Admin password</label>
+            <input type="password" id="loginPassword" required autocomplete="current-password" placeholder="Enter password" />
+          </div>
+          <div class="modal-footer">
+            <button class="btn-primary-pill btn-full" id="loginSubmitBtn" type="submit">Sign in</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>
