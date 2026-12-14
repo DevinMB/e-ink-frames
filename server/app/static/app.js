@@ -425,7 +425,7 @@ function renderStage() {
   $("#mobileFrameTitle").textContent = frame.name;
   $("#frameSubtitle").textContent = frame.subtitle || `${frame.slug}`;
   const dispBadge = $("#frameDisplayBadge");
-  dispBadge.textContent = `${prof.short_name} · ${prof.width}×${prof.height}`;
+  dispBadge.textContent = prof.short_name;
   dispBadge.classList.remove("hidden");
   const isNsfw = Boolean(frame.is_nsfw);
   const nsfwRevealed = state.revealedNsfwFrames.has(frame.id);
@@ -435,16 +435,32 @@ function renderStage() {
   revealBtn.textContent = nsfwRevealed ? "Blur NSFW" : "Reveal NSFW";
   $("#emptyDisplaySpec").textContent = `${prof.width} × ${prof.height} · ${prof.short_name}`;
 
-  const chips = [];
-  if (frame.battery_pct != null) {
-    chips.push(`<span class="meta-chip ok">Battery ${frame.battery_pct}%</span>`);
-  } else {
-    chips.push(`<span class="meta-chip">Not synced yet</span>`);
+  // Hide E-Ink/Original toggle when there are no photos yet
+  $("#galleryViewToggle")?.classList.toggle("hidden", state.photos.length === 0);
+
+  // Calm single metadata line (no redundant double-pills or decorative colored chips)
+  const metaParts = [];
+  const rowEl = $("#telemetryRow");
+  rowEl.textContent = "";
+  if (frame.battery_pct != null && frame.battery_pct <= 20) {
+    const low = document.createElement("span");
+    low.className = "meta-chip warn";
+    low.textContent = `Low battery ${frame.battery_pct}%`;
+    rowEl.appendChild(low);
+  } else if (frame.battery_pct != null) {
+    metaParts.push(`Battery ${frame.battery_pct}%`);
   }
-  chips.push(`<span class="meta-chip">${fmtRelative(frame.last_seen_at)}</span>`);
-  chips.push(`<span class="meta-chip brass">Rotates every ${frame.refresh_hours}h${frame.shuffle ? " · Shuffle" : ""}</span>`);
-  chips.push(`<span class="meta-chip">${state.photos.length} photo${state.photos.length === 1 ? "" : "s"} · ${fmtBytes(frame.total_gz_bytes)}</span>`);
-  $("#telemetryRow").innerHTML = chips.join("");
+  if (frame.last_seen_at) {
+    metaParts.push(fmtRelative(frame.last_seen_at));
+  } else {
+    metaParts.push("Not paired yet");
+  }
+  metaParts.push(`Every ${frame.refresh_hours}h${frame.shuffle ? " · Shuffle" : ""}`);
+  metaParts.push(`${state.photos.length} photo${state.photos.length === 1 ? "" : "s"}`);
+  const summary = document.createElement("span");
+  summary.className = "meta-summary-line";
+  summary.textContent = metaParts.join(" · ");
+  rowEl.appendChild(summary);
 
   const grid = $("#photoGrid");
   const empty = $("#emptyState");
@@ -2191,6 +2207,7 @@ function diaryTrackScreenChange() {
 
 function setDiaryEnabled(on) {
   diary.on = Boolean(on) && isAdminUser();
+  document.body.classList.toggle("diary-active", diary.on);
   $("#diaryNoteWrap")?.classList.toggle("hidden", !diary.on);
   if (!diary.on) {
     diary.queue = [];
@@ -2414,7 +2431,10 @@ function renderAdminFleet(frames) {
       <td class="adopt-cell" data-label="Adoption"></td>
     `;
     tr.querySelector("strong").textContent = f.name;
-    tr.querySelector(".f-meta").textContent = `${f.slug} · ${f.display_name || "7.3\" Spectra 6"}`;
+    const subParts = [];
+    if (f.subtitle) subParts.push(f.subtitle);
+    subParts.push(f.display_name || '7.3" Spectra 6');
+    tr.querySelector(".f-meta").textContent = subParts.join(" · ");
     tr.querySelector(".f-nsfw-btn").textContent = f.is_nsfw ? "Remove NSFW tag" : "Tag NSFW";
     tr.querySelector(".f-batt").textContent = batt;
     tr.querySelector(".f-seen").textContent = fmtRelative(f.last_seen_at);

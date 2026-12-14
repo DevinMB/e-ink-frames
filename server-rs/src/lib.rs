@@ -945,8 +945,40 @@ pub async fn run_self_tests() -> Result<(), String> {
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
+    // 16. Legacy Python-schema frame_wifi_networks migration (missing preset_id) + unpaired slug auto-sync
+    {
+        let leg_dir = tmp_root.join("legacy_db_test");
+        std::fs::create_dir_all(&leg_dir).unwrap();
+        let leg_db = leg_dir.join("framehub.db");
+        {
+            let c = rusqlite::Connection::open(&leg_db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE frame_wifi_networks (
+                    id TEXT PRIMARY KEY,
+                    frame_id TEXT NOT NULL,
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    ssid TEXT NOT NULL,
+                    password_enc TEXT NOT NULL DEFAULT '',
+                    has_password INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+        }
+        let leg_cfg = AppConfig::for_test(leg_dir, cfg.static_dir.clone(), cfg.firmware_dir.clone());
+        let migrated = Database::open(&leg_cfg)?;
+        let f0 = migrated.list_frames(None, true)?[0].clone();
+        // Must succeed with zero SQL errors after auto-migration!
+        assert!(migrated.list_frame_wifi(&f0.id, false)?.is_empty());
+        // Renaming an unpaired frame auto-updates its slug cleanly
+        let renamed = migrated
+            .update_frame(&f0.id, Some("769 House! <3"), None, None, None, None, None, None, None, None, None, None, None)?
+            .unwrap();
+        assert_eq!(renamed.slug, "769-house-3");
+    }
+
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 15 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 16 SUITES PASSED");
     Ok(())
 }
 

@@ -32,7 +32,13 @@ def load_events(args: argparse.Namespace) -> list[dict]:
     elif args.url and args.token:
         sep = "&" if "?" in args.url else "?"
         url = f"{args.url}{sep}since={args.since}&limit=20000"
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {args.token}"})
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {args.token}",
+                "User-Agent": "framehub-diary-analyzer/1.0",
+            },
+        )
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     else:
