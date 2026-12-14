@@ -149,8 +149,13 @@ function applyRoleVisibility() {
     $("#userEmail").textContent = state.user.email || "";
     $("#userRoleBadge").textContent = admin ? "Admin" : "Member";
     const av = $("#userAvatar");
-    if (state.user.avatar_url) {
-      av.innerHTML = `<img src="${state.user.avatar_url}" alt="" referrerpolicy="no-referrer" />`;
+    av.textContent = "";
+    if (state.user.avatar_url && state.user.avatar_url.startsWith("https://")) {
+      const img = document.createElement("img");
+      img.src = state.user.avatar_url;
+      img.alt = "";
+      img.referrerPolicy = "no-referrer";
+      av.appendChild(img);
     } else {
       av.textContent = (state.user.name || state.user.email || "U")[0].toUpperCase();
     }
@@ -1484,13 +1489,19 @@ function renderAdminFleet(frames) {
     const batt = f.battery_pct != null ? `${f.battery_pct}%` : "—";
     const fw = f.firmware_version ? `v${f.firmware_version}` : "Unreported";
     tr.innerHTML = `
-      <td><strong></strong>${f.is_nsfw ? ` <span class="nsfw-badge" style="margin-left:5px;">18+ NSFW</span>` : ""}<div class="field-hint" style="margin:2px 0 0">${f.slug} · ${f.display_name || "7.3\" Spectra 6"} · <button type="button" class="link-btn f-nsfw-btn" style="padding:0;font-size:11.5px;">${f.is_nsfw ? "Remove NSFW tag" : "Tag NSFW"}</button></div></td>
-      <td>${batt}</td>
-      <td>${fmtRelative(f.last_seen_at)}<div class="field-hint" style="margin:2px 0 0">${fw} · ${f.firmware_channel || "stable"}</div></td>
-      <td>${f.member_count || 0}</td>
+      <td><strong></strong>${f.is_nsfw ? ` <span class="nsfw-badge" style="margin-left:5px;">18+ NSFW</span>` : ""}<div class="field-hint" style="margin:2px 0 0"><span class="f-meta"></span> · <button type="button" class="link-btn f-nsfw-btn" style="padding:0;font-size:11.5px;"></button></div></td>
+      <td class="f-batt"></td>
+      <td><span class="f-seen"></span><div class="field-hint f-fw" style="margin:2px 0 0"></div></td>
+      <td class="f-mems"></td>
       <td class="adopt-cell"></td>
     `;
     tr.querySelector("strong").textContent = f.name;
+    tr.querySelector(".f-meta").textContent = `${f.slug} · ${f.display_name || "7.3\" Spectra 6"}`;
+    tr.querySelector(".f-nsfw-btn").textContent = f.is_nsfw ? "Remove NSFW tag" : "Tag NSFW";
+    tr.querySelector(".f-batt").textContent = batt;
+    tr.querySelector(".f-seen").textContent = fmtRelative(f.last_seen_at);
+    tr.querySelector(".f-fw").textContent = `${fw} · ${f.firmware_channel || "stable"}`;
+    tr.querySelector(".f-mems").textContent = String(f.member_count || 0);
     tr.querySelector(".f-nsfw-btn").addEventListener("click", async () => {
       await api(`/api/frames/${f.id}`, {
         method: "PATCH",

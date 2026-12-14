@@ -551,8 +551,51 @@ pub async fn run_self_tests() -> Result<(), String> {
     assert_eq!(st, StatusCode::TEMPORARY_REDIRECT);
     assert_eq!(hdrs.get(header::LOCATION).unwrap(), "/?auth_error=invite_invalid");
 
+    // 12. Red-Team Regression Checks: shared /invite/* rate-limit bucket, strict telemetry sanitization, tight CSP img-src
+    let csp = hdrs
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(csp.contains("https://*.googleusercontent.com"));
+    assert!(!csp.contains("img-src 'self' data: blob: https:;"));
+
+    // Probing 10 DIFFERENT /invite/* guesses from the same IP must hit 429 on the shared bucket!
+    let mut inv_429 = false;
+    for i in 0..10 {
+        let (st, _, _) = send(
+            &app,
+            Request::builder()
+                .uri(format!("/invite/brute-guess-{i}"))
+                .header("cf-connecting-ip", "198.51.100.77")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        if st == StatusCode::TOO_MANY_REQUESTS {
+            inv_429 = true;
+            break;
+        }
+    }
+    assert!(inv_429, "Shared /invite/* rate-limit bucket must block token spraying");
+
+    // Malicious HTML in device telemetry firmware_version is stripped strictly to [A-Za-z0-9._-]
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/device/{}/telemetry", frame.slug))
+            .header(header::AUTHORIZATION, format!("Bearer {}", frame.token))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"firmware_version":"2.4<script>alert(1)</script>"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sanitized_fw = state.db.get_frame(&frame.id)?.unwrap().firmware_version.unwrap_or_default();
+    assert!(!sanitized_fw.contains('<') && !sanitized_fw.contains('>'));
+
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 11 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 12 SUITES PASSED");
     Ok(())
 }
 
