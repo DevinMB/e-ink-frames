@@ -768,14 +768,15 @@ html, body {
   background: rgba(23, 22, 20, 0.52);
   backdrop-filter: blur(4px);
   z-index: 60;
-  display: grid;
-  place-items: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   padding: 20px;
   overflow-y: auto;
 }
 
 .drawer-backdrop {
-  display: flex;
+  align-items: stretch;
   justify-content: flex-end;
   padding: 0;
 }
@@ -789,7 +790,7 @@ html, body {
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  max-height: calc(100vh - 40px);
+  max-height: calc(100dvh - 40px);
 }
 
 .modal-sm { max-width: 440px; }
@@ -799,7 +800,7 @@ html, body {
   background: var(--bg-surface);
   width: 100%;
   max-width: 440px;
-  height: 100vh;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
   box-shadow: var(--shadow-lg);
@@ -812,6 +813,7 @@ html, body {
   gap: 16px;
   padding: 20px 24px 16px;
   border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .modal-header h2 {
@@ -835,6 +837,7 @@ html, body {
   padding: 16px 24px;
   border-top: 1px solid var(--border);
   background: #fcfbf9;
+  flex-shrink: 0;
 }
 
 /* ---------- Upload Dropzone & Crop Studio ---------- */
@@ -1438,18 +1441,37 @@ html, body {
 @media (max-width: 900px) {
   .app-shell {
     grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
   }
 
   .mobile-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 12px 16px;
+    gap: 10px;
+    padding: max(10px, env(safe-area-inset-top)) 14px 10px;
     background: var(--bg-surface);
     border-bottom: 1px solid var(--border);
     position: sticky;
     top: 0;
     z-index: 25;
+  }
+
+  .mobile-brand-center {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+    justify-content: center;
+  }
+
+  .mobile-brand-icon {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    flex-shrink: 0;
+    box-shadow: 0 1px 4px rgba(17, 24, 39, 0.14);
   }
 
   .mobile-menu-btn {
@@ -1458,14 +1480,19 @@ html, body {
     border-radius: 10px;
     width: 38px;
     height: 38px;
+    flex-shrink: 0;
     display: grid;
     place-items: center;
     cursor: pointer;
+    color: var(--ink);
   }
 
   .mobile-title {
     font-weight: 700;
     font-size: 15px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .sidebar {
@@ -1685,8 +1712,10 @@ html, body {
 
 .admin-body {
   padding: 18px 24px 24px;
-  max-height: 78vh;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .admin-kpis {
@@ -1716,12 +1745,28 @@ html, body {
 }
 
 .admin-tabs {
-  display: inline-flex;
+  display: flex;
+  flex-wrap: nowrap;
   gap: 4px;
   background: var(--bg-subtle);
   padding: 4px;
-  border-radius: 999px;
+  border-radius: 14px;
   margin-bottom: 16px;
+  width: fit-content;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.admin-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.admin-tabs .seg-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+  border-radius: 10px;
 }
 
 .admin-table-wrap {
@@ -2486,4 +2531,452 @@ html, body {
   font-size: 11px;
   font-weight: 700;
   color: var(--ink-muted);
+}
+
+/* ---------- Comprehensive Mobile UX Polish (Phones <= 768px) ---------- */
+@media (max-width: 768px) {
+  /* Native full-screen modal sheets so headers & close buttons are NEVER clipped */
+  .modal-backdrop {
+    padding: 0;
+    align-items: stretch;
+    justify-content: stretch;
+  }
+
+  .modal-card,
+  .modal-xl,
+  .modal-wide,
+  .modal-lightbox,
+  .modal-flash {
+    width: 100%;
+    max-width: 100%;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: 0;
+  }
+
+  .modal-card.modal-sm {
+    width: calc(100% - 28px);
+    max-width: 420px;
+    height: auto;
+    max-height: calc(100dvh - 32px);
+    margin: auto;
+    border-radius: 18px;
+  }
+
+  .modal-header {
+    padding: max(14px, env(safe-area-inset-top)) 16px 12px;
+    gap: 12px;
+  }
+
+  .modal-header h2 {
+    font-size: 17px;
+  }
+
+  .modal-sub {
+    font-size: 12.5px;
+    line-height: 1.4;
+  }
+
+  .icon-close {
+    width: 36px;
+    height: 36px;
+    flex-shrink: 0;
+  }
+
+  .modal-footer {
+    padding: 12px 16px max(12px, env(safe-area-inset-bottom));
+    flex-wrap: wrap;
+  }
+
+  .drawer-panel {
+    max-width: 100%;
+    height: 100dvh;
+  }
+
+  .drawer-body,
+  .modal-form,
+  .flash-body {
+    padding: 16px;
+  }
+
+  /* Prevent iOS Safari zoom on form focus */
+  input[type="text"],
+  input[type="password"],
+  input[type="email"],
+  input[type="search"],
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+
+  /* Main gallery stage spacing & actions */
+  .main-stage {
+    padding: 16px 14px 48px;
+  }
+
+  .stage-header {
+    gap: 14px;
+    padding-bottom: 18px;
+    margin-bottom: 18px;
+  }
+
+  .stage-title {
+    font-size: clamp(28px, 7.5vw, 36px);
+  }
+
+  .stage-actions {
+    width: 100%;
+    gap: 8px;
+  }
+
+  .stage-actions .segmented {
+    flex: 1 1 100%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .stage-actions .seg-btn {
+    text-align: center;
+    padding: 8px 10px;
+  }
+
+  .stage-actions .btn-secondary {
+    flex: 1 1 auto;
+    justify-content: center;
+    padding: 9px 12px;
+    font-size: 12.5px;
+  }
+
+  /* Web Serial USB flashing is desktop-only */
+  #openFlashBtn {
+    display: none !important;
+  }
+
+  .photo-grid {
+    grid-template-columns: 1fr;
+    gap: 16px;
+  }
+
+  .card-hover-actions {
+    opacity: 1;
+    top: 8px;
+    right: 8px;
+    gap: 5px;
+  }
+
+  .card-action-btn {
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+
+  /* Lightbox mobile polish */
+  .lightbox-body {
+    padding: 14px;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .lightbox-footer {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .lightbox-footer .segmented {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
+  }
+
+  .lightbox-actions {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .lightbox-actions button {
+    flex: 1;
+    justify-content: center;
+    padding: 9px 10px;
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
+
+  /* Upload & Edit Studio mobile polish */
+  .upload-dropzone {
+    margin: 16px;
+    padding: 36px 18px;
+  }
+
+  .studio-layout {
+    padding: 14px 16px 20px;
+    gap: 18px;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .studio-toolbar {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .studio-controls-row {
+    gap: 6px;
+  }
+
+  .tool-pill-btn,
+  .fit-pill-btn {
+    padding: 6px 9px;
+    font-size: 11.5px;
+  }
+
+  .crop-hint {
+    font-size: 10.5px;
+    max-width: calc(100% - 16px);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .tuning-grid {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+
+  .batch-studio {
+    padding: 14px 16px;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .form-row-2 {
+    grid-template-columns: 1fr !important;
+  }
+
+  /* Admin Console mobile native layout */
+  .admin-body {
+    padding: 14px 14px 24px;
+  }
+
+  .admin-kpis {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+
+  .kpi-card {
+    padding: 9px 10px;
+    border-radius: 10px;
+  }
+
+  .kpi-val {
+    font-size: 18px;
+  }
+
+  .kpi-lbl {
+    font-size: 10.5px;
+    line-height: 1.25;
+  }
+
+  .admin-tabs {
+    width: 100%;
+    padding: 4px;
+    margin-bottom: 14px;
+    border-radius: 12px;
+  }
+
+  .admin-tabs .seg-btn {
+    padding: 7px 12px;
+    font-size: 12.5px;
+  }
+
+  .admin-inline-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .admin-inline-form input,
+  .admin-inline-form select,
+  .admin-inline-form button {
+    flex: 1 1 auto;
+    width: 100%;
+  }
+
+  /* Transform Fleet Overview & Fleet Telemetry tables into crisp stacked mobile cards */
+  .mobile-cards-wrap {
+    border: none;
+    border-radius: 0;
+    overflow: visible;
+  }
+
+  .admin-table.mobile-cards thead {
+    display: none;
+  }
+
+  .admin-table.mobile-cards,
+  .admin-table.mobile-cards tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 100%;
+  }
+
+  .admin-table.mobile-cards tr {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: var(--bg-surface);
+    padding: 12px 14px;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .admin-table.mobile-cards td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border);
+    text-align: right;
+    white-space: normal;
+  }
+
+  .admin-table.mobile-cards td:last-child {
+    border-bottom: none;
+    padding-bottom: 2px;
+  }
+
+  .admin-table.mobile-cards td.cell-primary {
+    display: block;
+    text-align: left;
+    padding-top: 2px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .admin-table.mobile-cards td[data-label]::before {
+    content: attr(data-label);
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--ink-muted);
+    text-align: left;
+    flex-shrink: 0;
+  }
+
+  .cell-val-stack {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    text-align: right;
+  }
+
+  /* Observability Dashboard mobile polish */
+  .obs-toolbar {
+    padding: 10px 12px;
+    gap: 10px;
+  }
+
+  .obs-actions {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .obs-golden-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .obs-kpi {
+    padding: 10px 11px;
+  }
+
+  .obs-kpi-val {
+    font-size: 17px;
+  }
+
+  .obs-kpi-sub {
+    font-size: 10.5px;
+    line-height: 1.3;
+  }
+
+  .obs-card {
+    padding: 12px;
+    border-radius: 12px;
+  }
+
+  .obs-card-head {
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .obs-event-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 9px 10px;
+  }
+
+  .obs-ev-detail {
+    flex: 1 0 100%;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: unset;
+    line-height: 1.35;
+    order: 4;
+  }
+
+  .obs-ev-status {
+    margin-left: auto;
+  }
+
+  /* Compact Endpoint Latency table so all 4 columns fit 390px screens cleanly */
+  .obs-table:not(.mobile-cards) th,
+  .obs-table:not(.mobile-cards) td {
+    padding: 8px 6px;
+    font-size: 11.5px;
+  }
+
+  .obs-table:not(.mobile-cards) .obs-route-code {
+    max-width: 155px;
+    display: inline-block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: middle;
+    font-size: 10.5px;
+  }
+
+  /* Wi-Fi rows stack neatly on phones */
+  .wifi-row {
+    grid-template-columns: 24px 1fr 32px;
+    gap: 6px;
+  }
+
+  .wifi-row .wifi-pass-input {
+    grid-column: 2 / 3;
+  }
+
+  .wifi-row .wifi-remove-btn {
+    grid-column: 3 / 4;
+    grid-row: 1 / 3;
+    height: 100%;
+  }
+
+  /* Sign-in card mobile polish */
+  .signin-screen {
+    padding: 16px;
+  }
+
+  .signin-card {
+    padding: 28px 20px;
+  }
 }

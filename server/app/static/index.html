@@ -9,13 +9,13 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="FrameHub" />
   <link rel="manifest" href="/manifest.webmanifest" />
-  <link rel="icon" type="image/svg+xml" href="/static/icons/icon.svg?v=14" />
-  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=14" />
-  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png?v=14" />
+  <link rel="icon" type="image/svg+xml" href="/static/icons/icon.svg?v=15" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=15" />
+  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png?v=15" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=14" />
+  <link rel="stylesheet" href="/static/styles.css?v=15" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -96,7 +96,10 @@
       <button class="mobile-menu-btn" id="mobileMenuBtn" type="button" aria-label="Open frames menu">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
       </button>
-      <span class="mobile-title" id="mobileFrameTitle">FrameHub</span>
+      <div class="mobile-brand-center">
+        <img class="mobile-brand-icon" src="/static/icons/icon.svg?v=15" alt="" width="24" height="24" />
+        <span class="mobile-title" id="mobileFrameTitle">FrameHub</span>
+      </div>
       <button class="btn-primary-pill btn-sm" id="mobileUploadBtn" type="button">+ Upload</button>
     </header>
     <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
@@ -807,8 +810,8 @@
               </div>
               <span class="obs-meta-pill" id="obsSamplesPill">0 samples</span>
             </div>
-            <div class="admin-table-wrap">
-              <table class="admin-table obs-table">
+            <div class="admin-table-wrap mobile-cards-wrap">
+              <table class="admin-table obs-table mobile-cards">
                 <thead>
                   <tr>
                     <th>Frame</th>
@@ -859,8 +862,8 @@
         </section>
 
         <section id="adminTabFleet" class="admin-panel">
-          <div class="admin-table-wrap">
-            <table class="admin-table">
+          <div class="admin-table-wrap mobile-cards-wrap">
+            <table class="admin-table mobile-cards">
               <thead>
                 <tr>
                   <th>Frame &amp; Display</th>
@@ -974,6 +977,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=14"></script>
+  <script src="/static/app.js?v=15"></script>
 </body>
 </html>
