@@ -32,6 +32,7 @@ pub struct SessionUser {
     pub role: String,
     pub is_active: bool,
     pub social_enabled: bool,
+    pub tour_completed: bool,
 }
 
 impl SessionUser {
@@ -44,6 +45,7 @@ impl SessionUser {
             role: "admin".to_string(),
             is_active: true,
             social_enabled: true,
+            tour_completed: false,
         }
     }
 
@@ -278,6 +280,7 @@ pub fn resolve_user(
         role: user.role,
         is_active: user.is_active,
         social_enabled: user.social_enabled,
+        tour_completed: user.tour_completed,
     })
 }
 

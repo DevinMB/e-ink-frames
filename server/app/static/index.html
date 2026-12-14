@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=23" />
+  <link rel="stylesheet" href="/static/styles.css?v=24" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -87,7 +87,10 @@
           </div>
           <span class="role-badge" id="userRoleBadge">Admin</span>
         </div>
-        <button class="btn-ghost btn-full hidden" id="logoutBtn" type="button" style="margin-top:6px;">Sign out</button>
+        <div class="sidebar-footer-links">
+          <button class="btn-ghost sidebar-util-btn" id="replayTourSidebarBtn" type="button">App Guide</button>
+          <button class="btn-ghost sidebar-util-btn hidden" id="logoutBtn" type="button">Sign out</button>
+        </div>
       </div>
     </aside>
 
@@ -129,6 +132,18 @@
           </div>
         </header>
 
+        <section class="getting-started-card hidden" id="homeGettingStarted">
+          <div class="gs-copy">
+            <div class="gs-kicker">Getting Started</div>
+            <h2 class="gs-title">Welcome to FrameHub</h2>
+            <p class="gs-sub">Take a quick 1-minute tour of how your e-ink frame, friends, and privacy controls work.</p>
+          </div>
+          <div class="gs-actions">
+            <button class="btn-primary-pill btn-sm" id="homeStartTourBtn" type="button">Start tour</button>
+            <button class="btn-ghost btn-sm" id="homeDismissTourBtn" type="button">Dismiss</button>
+          </div>
+        </section>
+
         <section class="home-requests hidden" id="homeRequestsSection">
           <div class="home-section-head">
             <h2 class="home-section-title">Friend requests</h2>
@@ -159,6 +174,17 @@
 
       <!-- Single Frame Gallery View -->
       <div class="frame-view" id="frameView">
+      <section class="getting-started-card getting-started-compact hidden" id="frameGettingStarted">
+        <div class="gs-copy">
+          <div class="gs-kicker">Getting Started</div>
+          <h2 class="gs-title">New to FrameHub?</h2>
+          <p class="gs-sub">See how framing, friends, and privacy work in 1 minute.</p>
+        </div>
+        <div class="gs-actions">
+          <button class="btn-primary-pill btn-sm" id="frameStartTourBtn" type="button">Start tour</button>
+          <button class="btn-ghost btn-sm" id="frameDismissTourBtn" type="button">Dismiss</button>
+        </div>
+      </section>
       <header class="stage-header">
         <div class="stage-title-block">
           <button class="back-home-btn hidden" id="backToHomeBtn" type="button">
@@ -654,6 +680,16 @@
             </div>
           </div>
           <button class="link-btn danger-link" id="rotateTokenBtn" type="button">Rotate device token</button>
+        </div>
+
+        <div class="pairing-box" style="margin-top:14px;">
+          <div class="settings-guide-row">
+            <div>
+              <div class="pairing-title" style="margin-bottom:2px;">App Guide &amp; Privacy Tour</div>
+              <p class="field-hint" style="margin:0;">Re-run the walkthrough of framing, friends, and who can see what.</p>
+            </div>
+            <button class="btn-secondary btn-sm" id="replayTourSettingsBtn" type="button">Replay tour</button>
+          </div>
         </div>
 
         <div class="drawer-footer">
@@ -1160,8 +1196,38 @@
     </button>
   </div>
 
+  <!-- Guided Onboarding Tour Modal (Responsive Desktop + Mobile Bottom Sheet) -->
+  <div class="modal-backdrop hidden" id="tourModal" role="dialog" aria-modal="true" aria-labelledby="tourTitle">
+    <div class="modal-card tour-card">
+      <div class="tour-top">
+        <div class="tour-progress-meta">
+          <span class="tour-step-pill" id="tourStepLabel">Step 1 of 6</span>
+          <div class="tour-progress-track" aria-hidden="true">
+            <div class="tour-progress-fill" id="tourProgressFill" style="width:16%"></div>
+          </div>
+        </div>
+        <button class="icon-close" id="tourCloseBtn" type="button" aria-label="Close tour">✕</button>
+      </div>
+
+      <div class="tour-body">
+        <div class="tour-visual" id="tourVisual" aria-hidden="true"></div>
+        <h2 class="tour-title" id="tourTitle">Welcome to FrameHub</h2>
+        <p class="tour-desc" id="tourDesc"></p>
+        <div class="tour-points" id="tourPoints"></div>
+      </div>
+
+      <div class="tour-footer">
+        <button class="btn-ghost btn-sm" id="tourBackBtn" type="button">Back</button>
+        <div class="tour-footer-right">
+          <button class="btn-ghost btn-sm" id="tourSkipBtn" type="button">Skip</button>
+          <button class="btn-primary-pill btn-sm" id="tourNextBtn" type="button">Next</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=23"></script>
+  <script src="/static/app.js?v=24"></script>
 </body>
 </html>

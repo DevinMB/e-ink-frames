@@ -262,6 +262,7 @@ async function initAuthAndLoad() {
     const banner = $("#signinBanner");
     if (params.get("invite") === "1" && banner) {
       banner.textContent = "You've been invited to FrameHub — click Continue with Google below to accept your invite.";
+      banner.dataset.infoBanner = "true";
       banner.classList.remove("hidden");
       window.history.replaceState({}, "", "/");
     } else if (params.get("auth_error")) {
@@ -273,6 +274,7 @@ async function initAuthAndLoad() {
             ? "This invite link is expired, revoked, or has already been used."
             : `Sign-in error: ${code}`;
       if (banner) {
+        delete banner.dataset.infoBanner;
         banner.textContent = msg;
         banner.classList.remove("hidden");
       }
@@ -285,9 +287,14 @@ async function initAuthAndLoad() {
       if (status.password_enabled) setTimeout(() => $("#loginPassword")?.focus(), 80);
       return;
     }
+    if (banner) {
+      banner.classList.add("hidden");
+      banner.textContent = "";
+    }
     await loadDisplays();
     if (isSocialEnabled()) await refreshFriendsBadge();
     await loadFrames(false);
+    renderGettingStartedBanners();
     if (isAdminUser()) initAdminUsageDiary();
     await consumeSharedPwaPhoto();
   } catch (err) {
@@ -889,7 +896,8 @@ function renderStage() {
 
   if (!approvedPhotos.length) {
     grid.innerHTML = "";
-    $("#emptyHeading").textContent = `Start filling ${frame.name}`;
+    $("#emptyHeading").textContent = canEdit ? `Start filling ${frame.name}` : `${frame.name} is empty`;
+    $("#emptyUploadBtn")?.classList.toggle("hidden", !canEdit);
     empty.classList.remove("hidden");
     return;
   }
@@ -2812,6 +2820,7 @@ function diaryCurrentPage() {
   if (!$("#uploadModal")?.classList.contains("hidden")) {
     return crop.editingPhoto ? "modal:edit-photo" : state.batchFiles.length > 1 ? "modal:batch-upload" : "modal:upload";
   }
+  if (!$("#tourModal")?.classList.contains("hidden")) return "modal:tour";
   if (!$("#lightboxModal")?.classList.contains("hidden")) return "modal:lightbox";
   if (!$("#settingsDrawer")?.classList.contains("hidden")) return "drawer:settings";
   if (!$("#notesDrawer")?.classList.contains("hidden")) return "drawer:notes";
@@ -2914,6 +2923,7 @@ function bindDiaryWatchersOnce() {
       obsPending = null;
       diaryTrackScreenChange();
       for (const el of document.querySelectorAll('[role="alert"], .alert-banner:not(.hidden)')) {
+        if (el.closest(".hidden") || el.dataset.infoBanner === "true") continue;
         const text = (el.textContent || "").trim();
         if (!text) continue;
         const key = `${diaryCurrentPage()}|${text}`;
@@ -3784,16 +3794,50 @@ function bindEvents() {
   $$("[data-close]").forEach((btn) => {
     btn.addEventListener("click", () => closeModal(btn.dataset.close));
   });
-  ["uploadModal", "lightboxModal", "settingsDrawer", "notesDrawer", "friendsModal", "adoptModal", "adminModal", "newFrameModal", "flashModal"].forEach((id) => {
+  ["uploadModal", "lightboxModal", "settingsDrawer", "notesDrawer", "friendsModal", "adoptModal", "adminModal", "newFrameModal", "flashModal", "tourModal"].forEach((id) => {
     $(`#${id}`)?.addEventListener("click", (e) => {
       if (e.target.id === id) closeModal(id);
     });
   });
   document.addEventListener("keydown", (e) => {
+    if (!$("#tourModal")?.classList.contains("hidden")) {
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        advanceTour(1);
+        return;
+      }
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        advanceTour(-1);
+        return;
+      }
+      if (e.key === "Escape") {
+        closeModal("tourModal");
+        return;
+      }
+    }
     if (e.key === "Escape") {
-      ["uploadModal", "lightboxModal", "settingsDrawer", "notesDrawer", "friendsModal", "adoptModal", "adminModal", "newFrameModal", "flashModal"].forEach(closeModal);
+      ["uploadModal", "lightboxModal", "settingsDrawer", "notesDrawer", "friendsModal", "adoptModal", "adminModal", "newFrameModal", "flashModal", "tourModal"].forEach(closeModal);
     }
   });
+
+  // Guided Tour & Getting Started controls
+  $("#homeStartTourBtn")?.addEventListener("click", () => openGuidedTour(0));
+  $("#frameStartTourBtn")?.addEventListener("click", () => openGuidedTour(0));
+  $("#homeDismissTourBtn")?.addEventListener("click", () => markTourCompleted(true));
+  $("#frameDismissTourBtn")?.addEventListener("click", () => markTourCompleted(true));
+  $("#replayTourSidebarBtn")?.addEventListener("click", () => openGuidedTour(0));
+  $("#replayTourSettingsBtn")?.addEventListener("click", () => {
+    closeModal("settingsDrawer");
+    openGuidedTour(0);
+  });
+  $("#tourCloseBtn")?.addEventListener("click", () => closeModal("tourModal"));
+  $("#tourBackBtn")?.addEventListener("click", () => advanceTour(-1));
+  $("#tourSkipBtn")?.addEventListener("click", async () => {
+    await markTourCompleted(false);
+    closeModal("tourModal");
+  });
+  $("#tourNextBtn")?.addEventListener("click", () => advanceTour(1));
 
   // Upload dropzone & file picker
   $("#pickFileBtn").addEventListener("click", (e) => {
@@ -3819,9 +3863,14 @@ function bindEvents() {
         body: JSON.stringify({ password: $("#loginPassword").value }),
       });
       $("#loginPassword").value = "";
+      if ($("#signinBanner")) {
+        $("#signinBanner").classList.add("hidden");
+        $("#signinBanner").textContent = "";
+      }
       closeModal("loginModal");
       $("#logoutBtn").classList.remove("hidden");
       await loadFrames(false);
+      renderGettingStartedBanners();
     } catch (err) {
       toast(err.message);
     } finally {
@@ -4099,6 +4148,276 @@ function bindEvents() {
       toast(err.message);
     }
   });
+}
+
+// ---------- Responsive Guided Onboarding Tour ----------
+
+const tour = {
+  steps: [],
+  idx: 0,
+};
+
+function tourStorageKey() {
+  return `framehub_tour_done_${state.user?.id || "local-admin"}`;
+}
+
+function isTourCompleted() {
+  if (state.user && state.user.id !== "local-admin" && state.user.tour_completed) {
+    return true;
+  }
+  try {
+    return localStorage.getItem(tourStorageKey()) === "1";
+  } catch (_) {
+    return false;
+  }
+}
+
+function renderGettingStartedBanners() {
+  const show = !isTourCompleted();
+  $("#homeGettingStarted")?.classList.toggle("hidden", !show);
+  $("#frameGettingStarted")?.classList.toggle("hidden", !show);
+}
+
+async function markTourCompleted(showToast = false) {
+  if (state.user) state.user.tour_completed = true;
+  try {
+    localStorage.setItem(tourStorageKey(), "1");
+  } catch (_) {}
+  renderGettingStartedBanners();
+  try {
+    await api("/api/me/tour", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ completed: true }),
+    });
+  } catch (_) {}
+  if (showToast) {
+    toast("You can replay the App Guide anytime from the menu or Frame Setup");
+  }
+}
+
+function buildTourSteps() {
+  const steps = [
+    {
+      title: "Welcome to FrameHub",
+      desc: "Your calm, paper-like e-ink gallery. Frames wake on schedule to pull new photos, then sleep for months on a single charge.",
+      visualHtml: `
+        <div class="tour-mock-row">
+          <div class="tour-mock-frame">
+            <div class="tour-mock-screen"><span class="tour-mock-bar">Living Room · Spectra 6</span></div>
+            <div class="tour-mock-label"><span>Your Wall</span><span>24h sync</span></div>
+          </div>
+          <div class="tour-mock-frame">
+            <div class="tour-mock-screen alt"><span class="tour-mock-bar">"Safe travels!" — Alex</span></div>
+            <div class="tour-mock-label"><span>Board Notes</span><span>On screen</span></div>
+          </div>
+        </div>
+      `,
+      points: [
+        ["Home is your hub:", "Switch between your frames and friends' boards in one tap, on desktop or your phone."],
+        ["Offline-first battery:", "Your frame caches photos locally so it keeps rotating smoothly even without Wi-Fi."],
+      ],
+    },
+    {
+      title: "Frame & Preview Every Photo",
+      desc: "E-ink uses physical color pigments rather than a backlit LCD, so how you crop and tune a photo makes a huge difference.",
+      visualHtml: `
+        <div class="tour-mock-row">
+          <div class="tour-mock-frame">
+            <div class="tour-mock-screen"><span class="tour-mock-bar">Fill frame · Pan &amp; zoom</span></div>
+            <div class="tour-mock-label"><span>Edge-to-edge</span><span>90° rotate</span></div>
+          </div>
+          <div class="tour-mock-frame">
+            <div class="tour-mock-screen matte"></div>
+            <div class="tour-mock-label"><span>Archival matte</span><span>White / Black</span></div>
+          </div>
+        </div>
+      `,
+      points: [
+        ["Live pigment preview:", "Drag to reposition, rotate 90°, or add a white/black matte border for opposite-orientation photos."],
+        ["Show next:", "Pin any photo to display first on the frame's next wakeup — or let it shuffle through your album."],
+      ],
+    },
+  ];
+
+  if (isSocialEnabled()) {
+    steps.push(
+      {
+        title: "Friends & Board Notes",
+        desc: "Stay close with the people who matter without turning your wall into a noisy social network.",
+        visualHtml: `
+          <div class="tour-privacy-matrix">
+            <div class="tour-priv-row">
+              <span class="tour-priv-who">Connect by email in your Circle</span>
+              <span class="tour-priv-tag">No public directory</span>
+            </div>
+            <div class="tour-priv-row">
+              <span class="tour-priv-who">Post a Board Note to a friend's frame</span>
+              <span class="tour-priv-tag ok">Appears on e-ink</span>
+            </div>
+            <div class="tour-priv-row">
+              <span class="tour-priv-who">Reply in comment threads in-app</span>
+              <span class="tour-priv-tag">Just between you</span>
+            </div>
+          </div>
+        `,
+        points: [
+          ["Private by invite:", "There is no global user search — you only connect with accepted friends who share your Circle."],
+          ["Notes on the frame:", "Short notes render as a clean caption strip on your friend's display, with comments right in the app."],
+        ],
+      },
+      {
+        title: "Temporary Friend Photo Drops",
+        desc: "Want friends to surprise you with a brief photo on your frame — without giving them access to browse your album?",
+        visualHtml: `
+          <div class="tour-privacy-matrix">
+            <div class="tour-priv-row">
+              <span class="tour-priv-who">Friend clicks "Send photo" (24h · 3d · 7d)</span>
+              <span class="tour-priv-tag">Write-only</span>
+            </div>
+            <div class="tour-priv-row">
+              <span class="tour-priv-who">Your approval queue (recommended)</span>
+              <span class="tour-priv-tag ok">Approve or Decline</span>
+            </div>
+            <div class="tour-priv-row">
+              <span class="tour-priv-who">Love it? Tap "Keep" · Otherwise auto-deletes</span>
+              <span class="tour-priv-tag">Your call</span>
+            </div>
+          </div>
+        `,
+        points: [
+          ["Off by default:", "Enable it per frame in Setup → Friend photo drops (Require my approval, or Auto-display briefly)."],
+          ["Zero read access:", "Sending a photo never lets a friend view any photos already on your frame."],
+        ],
+      }
+    );
+  }
+
+  steps.push(
+    {
+      title: "Privacy — Who Can See What",
+      desc: "Every frame is private by default. You have complete control over who can view your photos and what appears on the physical screen.",
+      visualHtml: `
+        <div class="tour-privacy-matrix">
+          <div class="tour-priv-row">
+            <span class="tour-priv-who">Your Frame Album &amp; Photos</span>
+            <span class="tour-priv-tag locked">Only Frame Members</span>
+          </div>
+          <div class="tour-priv-row">
+            <span class="tour-priv-who">Friends &amp; Other Circles</span>
+            <span class="tour-priv-tag">Cannot browse photos</span>
+          </div>
+          <div class="tour-priv-row">
+            <span class="tour-priv-who">Site Admin (on your adopted frame)</span>
+            <span class="tour-priv-tag">Hardware ops only · No photos</span>
+          </div>
+          <div class="tour-priv-row">
+            <span class="tour-priv-who">Sensitive Photos + Guest Mode</span>
+            <span class="tour-priv-tag ok">1-tap hide on frame</span>
+          </div>
+        </div>
+      `,
+      points: [
+        ["You own your frame:", "Add or remove co-editors from your Circle anytime in Setup → Frame Members."],
+        ["Guest Mode & Sensitive blur:", "Mark individual photos Sensitive to blur them in-app and hide them from the display in 1 tap when company visits — without deleting them."],
+      ],
+    },
+    {
+      title: "You're Ready to Go",
+      desc: "You can revisit this tour anytime from the App Guide button in the menu or inside Frame Setup.",
+      visualHtml: `
+        <div class="tour-privacy-matrix">
+          <div class="tour-priv-row">
+            <span class="tour-priv-who">1. Have a 6-character claim code?</span>
+            <span class="tour-priv-tag ok">Tap Adopt frame</span>
+          </div>
+          <div class="tour-priv-row">
+            <span class="tour-priv-who">2. Add your favorite memories</span>
+            <span class="tour-priv-tag">Tap + Upload</span>
+          </div>
+          <div class="tour-priv-row">
+            <span class="tour-priv-who">3. Re-run this guide later</span>
+            <span class="tour-priv-tag">Menu → App Guide</span>
+          </div>
+        </div>
+      `,
+      points: [
+        ["Install on your phone:", "Add FrameHub to your home screen to share photos straight from your phone's Share menu."],
+        ["Need a refresher?", "Look for App Guide at the bottom of the menu or Replay tour inside Frame Setup."],
+      ],
+      isFinal: true,
+    }
+  );
+  return steps;
+}
+
+function openGuidedTour(startIdx = 0) {
+  closeMobileSidebar();
+  tour.steps = buildTourSteps();
+  tour.idx = Math.max(0, Math.min(startIdx, tour.steps.length - 1));
+  renderTourStep();
+  $("#tourModal").classList.remove("hidden");
+  diaryTrackScreenChange();
+}
+
+function renderTourStep() {
+  const step = tour.steps[tour.idx];
+  if (!step) return;
+  const total = tour.steps.length;
+  $("#tourStepLabel").textContent = `Step ${tour.idx + 1} of ${total}`;
+  $("#tourProgressFill").style.width = `${Math.round(((tour.idx + 1) / total) * 100)}%`;
+  $("#tourVisual").innerHTML = step.visualHtml;
+  $("#tourTitle").textContent = step.title;
+  $("#tourDesc").textContent = step.desc;
+
+  const pts = $("#tourPoints");
+  pts.textContent = "";
+  for (const [lead, text] of step.points || []) {
+    const row = document.createElement("div");
+    row.className = "tour-point";
+    const dot = document.createElement("span");
+    dot.className = "tour-point-dot";
+    const body = document.createElement("div");
+    const strong = document.createElement("strong");
+    strong.textContent = `${lead} `;
+    body.append(strong, document.createTextNode(text));
+    row.append(dot, body);
+    pts.appendChild(row);
+  }
+
+  $("#tourBackBtn").classList.toggle("hidden", tour.idx === 0);
+  $("#tourSkipBtn").classList.toggle("hidden", Boolean(step.isFinal));
+
+  const nextBtn = $("#tourNextBtn");
+  if (step.isFinal) {
+    if (state.frames.length === 0) {
+      nextBtn.textContent = "Adopt my frame";
+    } else {
+      nextBtn.textContent = "Finish tour";
+    }
+  } else {
+    nextBtn.textContent = "Next";
+  }
+}
+
+async function advanceTour(delta) {
+  const next = tour.idx + delta;
+  if (next < 0) return;
+  if (next >= tour.steps.length) {
+    await markTourCompleted(false);
+    closeModal("tourModal");
+    if (state.frames.length === 0) {
+      $("#adoptModal")?.classList.remove("hidden");
+      setTimeout(() => $("#adoptCodeInput")?.focus(), 60);
+    } else {
+      toast("Tour complete — replay anytime from App Guide or Setup");
+    }
+    return;
+  }
+  tour.idx = next;
+  renderTourStep();
+  const body = $("#tourModal .tour-body");
+  if (body) body.scrollTop = 0;
 }
 
 bindEvents();
