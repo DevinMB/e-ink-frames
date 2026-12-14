@@ -40,6 +40,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         // Static UI, PWA & Health
         .route("/", get(routes::serve_index))
+        .route("/privacy", get(routes::serve_privacy))
         .route("/static/*path", get(routes::serve_static))
         .route("/manifest.webmanifest", get(routes::serve_manifest))
         .route("/sw.js", get(routes::serve_sw))

@@ -269,6 +269,16 @@ pub async fn serve_index(State(state): State<Arc<AppState>>) -> Result<Response,
         .into_response())
 }
 
+pub async fn serve_privacy(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
+    let path = safe_join(&state.cfg.static_dir, "privacy.html")?;
+    let body = fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "Privacy policy missing"))?;
+    Ok((
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        body,
+    )
+        .into_response())
+}
+
 pub async fn serve_static(
     State(state): State<Arc<AppState>>,
     Path(rel): Path<String>,
