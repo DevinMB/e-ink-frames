@@ -302,23 +302,35 @@ pub fn require_admin(
     Ok(user)
 }
 
+fn role_rank(role: &str) -> u8 {
+    match role {
+        "owner" => 3,
+        "editor" => 2,
+        "viewer" => 1,
+        _ => 0,
+    }
+}
+
+/// Strictly verify frame photo/settings membership (`owner` > `editor` > `viewer`).
+/// Real Admin users do NOT bypass frame privacy for frames they aren't explicit members of;
+/// only unauthenticated single-user local mode (`local-admin`) acts as local owner.
 pub fn require_frame_access(
     user: &SessionUser,
     frame_id: &str,
     min_role: &str,
     database: &db::Database,
 ) -> Result<String, (StatusCode, String)> {
-    if user.is_admin() {
-        return Ok("admin".to_string());
+    if user.id == "local-admin" {
+        return Ok("owner".to_string());
     }
     let role = database
         .get_membership_role(frame_id, &user.id)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Database error".to_string()))?
         .ok_or_else(|| (StatusCode::FORBIDDEN, "Access denied for this frame".to_string()))?;
-    if min_role == "editor" && role != "editor" {
+    if role_rank(&role) < role_rank(min_role) {
         return Err((
             StatusCode::FORBIDDEN,
-            "Editor permission required for this frame".to_string(),
+            format!("{min_role} permission required for this frame"),
         ));
     }
     Ok(role)
@@ -329,8 +341,8 @@ pub fn require_social_or_frame_access(
     frame_id: &str,
     database: &db::Database,
 ) -> Result<String, (StatusCode, String)> {
-    if user.is_admin() {
-        return Ok("admin".to_string());
+    if user.id == "local-admin" {
+        return Ok("owner".to_string());
     }
     if let Ok(Some(role)) = database.get_membership_role(frame_id, &user.id) {
         return Ok(role);

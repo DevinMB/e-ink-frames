@@ -138,6 +138,8 @@ pub struct FrameRow {
     pub display_profile: String,
     pub allow_friend_notes: bool,
     pub is_nsfw: bool,
+    pub guest_mode: bool,
+    pub friend_photo_mode: String, // "off" | "approve" | "auto"
     pub created_at: String,
     pub photo_count: i64,
     pub total_gz_bytes: i64,
@@ -147,6 +149,7 @@ pub struct FrameRow {
     pub note_count: i64,
     pub latest_note_body: Option<String>,
     pub latest_note_author: Option<String>,
+    pub pending_friend_photos: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -165,6 +168,11 @@ pub struct PhotoRow {
     pub bytes_raw: i64,
     pub bytes_gz: i64,
     pub pinned: bool,
+    pub is_sensitive: bool,
+    pub approval_status: String, // "approved" | "pending"
+    pub sender_user_id: Option<String>,
+    pub sender_name: String,
+    pub expires_at: Option<String>,
     pub created_at: String,
 }
 
@@ -237,6 +245,24 @@ pub struct FriendFrameBrief {
     pub note_count: i64,
     pub latest_note_body: Option<String>,
     pub latest_note_author: Option<String>,
+    pub friend_photo_mode: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FrameMemberDetail {
+    pub user_id: String,
+    pub name: String,
+    pub email: String,
+    pub avatar_url: String,
+    pub role: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CirclePeerBrief {
+    pub user_id: String,
+    pub name: String,
+    pub email: String,
+    pub avatar_url: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -380,6 +406,12 @@ fn map_frame_row(row: &Row<'_>, with_stats: bool) -> rusqlite::Result<FrameRow> 
             .unwrap_or_else(|| "spectra6_73".to_string()),
         allow_friend_notes: row.get::<_, Option<i64>>("allow_friend_notes")?.unwrap_or(1) != 0,
         is_nsfw: row.get::<_, Option<i64>>("is_nsfw")?.unwrap_or(0) != 0,
+        guest_mode: row.get::<_, Option<i64>>("guest_mode").ok().flatten().unwrap_or(0) != 0,
+        friend_photo_mode: row
+            .get::<_, Option<String>>("friend_photo_mode")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "off".to_string()),
         created_at: row.get("created_at")?,
         photo_count: if with_stats {
             row.get::<_, Option<i64>>("photo_count")?.unwrap_or(0)
@@ -420,6 +452,14 @@ fn map_frame_row(row: &Row<'_>, with_stats: bool) -> rusqlite::Result<FrameRow> 
             row.get("latest_note_author").ok().flatten()
         } else {
             None
+        },
+        pending_friend_photos: if with_stats {
+            row.get::<_, Option<i64>>("pending_friend_photos")
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+        } else {
+            0
         },
     })
 }
@@ -691,9 +731,37 @@ impl Database {
             ("display_profile", "ALTER TABLE frames ADD COLUMN display_profile TEXT NOT NULL DEFAULT 'spectra6_73'"),
             ("allow_friend_notes", "ALTER TABLE frames ADD COLUMN allow_friend_notes INTEGER NOT NULL DEFAULT 1"),
             ("is_nsfw", "ALTER TABLE frames ADD COLUMN is_nsfw INTEGER NOT NULL DEFAULT 0"),
+            ("guest_mode", "ALTER TABLE frames ADD COLUMN guest_mode INTEGER NOT NULL DEFAULT 0"),
+            ("friend_photo_mode", "ALTER TABLE frames ADD COLUMN friend_photo_mode TEXT NOT NULL DEFAULT 'off'"),
         ];
         for (col, ddl) in migrations {
             if !frame_cols.contains(col) {
+                conn.execute(ddl, []).map_err(|e| e.to_string())?;
+            }
+        }
+
+        // Photo privacy & temporary friend photo drop columns
+        let mut photo_cols = HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(photos)")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?;
+            for c in rows.flatten() {
+                photo_cols.insert(c);
+            }
+        }
+        let photo_migrations = [
+            ("is_sensitive", "ALTER TABLE photos ADD COLUMN is_sensitive INTEGER NOT NULL DEFAULT 0"),
+            ("approval_status", "ALTER TABLE photos ADD COLUMN approval_status TEXT NOT NULL DEFAULT 'approved'"),
+            ("sender_user_id", "ALTER TABLE photos ADD COLUMN sender_user_id TEXT"),
+            ("sender_name", "ALTER TABLE photos ADD COLUMN sender_name TEXT NOT NULL DEFAULT ''"),
+            ("expires_at", "ALTER TABLE photos ADD COLUMN expires_at TEXT"),
+        ];
+        for (col, ddl) in photo_migrations {
+            if !photo_cols.contains(col) {
                 conn.execute(ddl, []).map_err(|e| e.to_string())?;
             }
         }
@@ -737,6 +805,46 @@ impl Database {
                 [],
             )
             .map_err(|e| e.to_string())?;
+        }
+
+        // One-time owner bootstrap: any legacy unowned non-adoptable frames (created before Owner role)
+        // grant 'owner' membership to existing active Admin users so their personal frames never disappear.
+        {
+            let now = utc_now_iso();
+            let mut admin_ids = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare("SELECT id FROM users WHERE role = 'admin' AND is_active = 1")
+                    .map_err(|e| e.to_string())?;
+                for id in stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?.flatten() {
+                    admin_ids.push(id);
+                }
+            }
+            if !admin_ids.is_empty() {
+                let mut unowned = Vec::new();
+                {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id FROM frames
+                             WHERE adoptable = 0 AND adopted_by_user_id IS NULL
+                               AND NOT EXISTS (SELECT 1 FROM frame_memberships fm WHERE fm.frame_id = frames.id AND fm.role = 'owner')",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    for fid in stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?.flatten() {
+                        unowned.push(fid);
+                    }
+                }
+                for fid in unowned {
+                    for aid in &admin_ids {
+                        let _ = conn.execute(
+                            "INSERT INTO frame_memberships (frame_id, user_id, role, granted_by, created_at)
+                             VALUES (?1, ?2, 'owner', 'owner-migration', ?3)
+                             ON CONFLICT(frame_id, user_id) DO UPDATE SET role = 'owner'",
+                            params![fid, aid, now],
+                        );
+                    }
+                }
+            }
         }
 
         // Seed Family & Friends circles on first boot
@@ -794,16 +902,17 @@ impl Database {
                     SELECT f.*,
                            COALESCE(s.photo_count, 0) AS photo_count,
                            COALESCE(s.total_gz_bytes, 0) AS total_gz_bytes,
-                           (SELECT p.preview_rel FROM photos p WHERE p.frame_id = f.id ORDER BY p.created_at DESC LIMIT 1) AS cover_preview_rel,
+                           (SELECT p.preview_rel FROM photos p WHERE p.frame_id = f.id AND p.approval_status = 'approved' ORDER BY p.is_sensitive ASC, p.created_at DESC LIMIT 1) AS cover_preview_rel,
                            (SELECT COUNT(*) FROM frame_memberships fm WHERE fm.frame_id = f.id) AS member_count,
                            (SELECT COUNT(*) FROM frame_notes fn WHERE fn.frame_id = f.id) AS note_count,
                            (SELECT fn.body FROM frame_notes fn WHERE fn.frame_id = f.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_body,
                            (SELECT fn.author_name FROM frame_notes fn WHERE fn.frame_id = f.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_author,
-                           'admin' AS user_role
+                           (SELECT COUNT(*) FROM photos p WHERE p.frame_id = f.id AND p.approval_status = 'pending') AS pending_friend_photos,
+                           'owner' AS user_role
                     FROM frames f
                     LEFT JOIN (
                         SELECT frame_id, COUNT(*) AS photo_count, SUM(bytes_gz) AS total_gz_bytes
-                        FROM photos GROUP BY frame_id
+                        FROM photos WHERE approval_status = 'approved' GROUP BY frame_id
                     ) s ON s.frame_id = f.id
                     ORDER BY f.created_at ASC
                     "#,
@@ -822,17 +931,18 @@ impl Database {
                     SELECT f.*,
                            COALESCE(s.photo_count, 0) AS photo_count,
                            COALESCE(s.total_gz_bytes, 0) AS total_gz_bytes,
-                           (SELECT p.preview_rel FROM photos p WHERE p.frame_id = f.id ORDER BY p.created_at DESC LIMIT 1) AS cover_preview_rel,
+                           (SELECT p.preview_rel FROM photos p WHERE p.frame_id = f.id AND p.approval_status = 'approved' ORDER BY p.is_sensitive ASC, p.created_at DESC LIMIT 1) AS cover_preview_rel,
                            (SELECT COUNT(*) FROM frame_memberships fm2 WHERE fm2.frame_id = f.id) AS member_count,
                            (SELECT COUNT(*) FROM frame_notes fn WHERE fn.frame_id = f.id) AS note_count,
                            (SELECT fn.body FROM frame_notes fn WHERE fn.frame_id = f.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_body,
                            (SELECT fn.author_name FROM frame_notes fn WHERE fn.frame_id = f.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_author,
+                           (SELECT COUNT(*) FROM photos p WHERE p.frame_id = f.id AND p.approval_status = 'pending') AS pending_friend_photos,
                            fm.role AS user_role
                     FROM frames f
                     INNER JOIN frame_memberships fm ON fm.frame_id = f.id AND fm.user_id = ?1
                     LEFT JOIN (
                         SELECT frame_id, COUNT(*) AS photo_count, SUM(bytes_gz) AS total_gz_bytes
-                        FROM photos GROUP BY frame_id
+                        FROM photos WHERE approval_status = 'approved' GROUP BY frame_id
                     ) s ON s.frame_id = f.id
                     ORDER BY f.created_at ASC
                     "#,
@@ -1009,6 +1119,37 @@ impl Database {
         self.get_frame(frame_id)
     }
 
+    pub fn update_frame_privacy(
+        &self,
+        frame_id: &str,
+        guest_mode: Option<bool>,
+        friend_photo_mode: Option<&str>,
+    ) -> Result<Option<FrameRow>, String> {
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(g) = guest_mode {
+                conn.execute(
+                    "UPDATE frames SET guest_mode = ?1 WHERE id = ?2",
+                    params![if g { 1 } else { 0 }, frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(m) = friend_photo_mode {
+                let clean = match m {
+                    "approve" => "approve",
+                    "auto" => "auto",
+                    _ => "off",
+                };
+                conn.execute(
+                    "UPDATE frames SET friend_photo_mode = ?1 WHERE id = ?2",
+                    params![clean, frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        self.get_frame(frame_id)
+    }
+
     pub fn adopt_frame_by_code(&self, code: &str, user_id: &str) -> Result<Option<FrameRow>, String> {
         let norm = normalize_adoption_code(code);
         if norm.is_empty() {
@@ -1036,8 +1177,8 @@ impl Database {
             if user_id != "local-admin" {
                 conn.execute(
                     "INSERT INTO frame_memberships (frame_id, user_id, role, granted_by, created_at)
-                     VALUES (?1, ?2, 'editor', 'self-adoption', ?3)
-                     ON CONFLICT(frame_id, user_id) DO UPDATE SET role = 'editor'",
+                     VALUES (?1, ?2, 'owner', 'self-adoption', ?3)
+                     ON CONFLICT(frame_id, user_id) DO UPDATE SET role = 'owner'",
                     params![fid, user_id, now],
                 )
                 .map_err(|e| e.to_string())?;
@@ -1346,6 +1487,19 @@ impl Database {
                     bytes_raw: r.get("bytes_raw")?,
                     bytes_gz: r.get("bytes_gz")?,
                     pinned,
+                    is_sensitive: r.get::<_, Option<i64>>("is_sensitive").ok().flatten().unwrap_or(0) != 0,
+                    approval_status: r
+                        .get::<_, Option<String>>("approval_status")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "approved".to_string()),
+                    sender_user_id: r.get("sender_user_id").ok().flatten(),
+                    sender_name: r
+                        .get::<_, Option<String>>("sender_name")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                    expires_at: r.get("expires_at").ok().flatten(),
                     created_at: r.get("created_at")?,
                 })
             })
@@ -1390,6 +1544,19 @@ impl Database {
                     gz_rel: r.get("gz_rel")?,
                     bytes_raw: r.get("bytes_raw")?,
                     bytes_gz: r.get("bytes_gz")?,
+                    is_sensitive: r.get::<_, Option<i64>>("is_sensitive").ok().flatten().unwrap_or(0) != 0,
+                    approval_status: r
+                        .get::<_, Option<String>>("approval_status")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "approved".to_string()),
+                    sender_user_id: r.get("sender_user_id").ok().flatten(),
+                    sender_name: r
+                        .get::<_, Option<String>>("sender_name")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                    expires_at: r.get("expires_at").ok().flatten(),
                     created_at: r.get("created_at")?,
                 })
             },
@@ -1400,9 +1567,14 @@ impl Database {
 
     pub fn insert_photo(&self, p: &PhotoRow) -> Result<(), String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let status = if p.approval_status == "pending" {
+            "pending"
+        } else {
+            "approved"
+        };
         conn.execute(
-            "INSERT INTO photos (id, frame_id, caption, sha256, orientation, width, height, original_rel, preview_rel, bin_rel, gz_rel, bytes_raw, bytes_gz, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            "INSERT INTO photos (id, frame_id, caption, sha256, orientation, width, height, original_rel, preview_rel, bin_rel, gz_rel, bytes_raw, bytes_gz, is_sensitive, approval_status, sender_user_id, sender_name, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 p.id,
                 p.frame_id,
@@ -1417,11 +1589,71 @@ impl Database {
                 p.gz_rel,
                 p.bytes_raw,
                 p.bytes_gz,
+                if p.is_sensitive { 1 } else { 0 },
+                status,
+                p.sender_user_id,
+                p.sender_name,
+                p.expires_at,
                 p.created_at
             ],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub fn set_photo_sensitive(&self, frame_id: &str, photo_id: &str, is_sensitive: bool) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE photos SET is_sensitive = ?1 WHERE id = ?2 AND frame_id = ?3",
+            params![if is_sensitive { 1 } else { 0 }, photo_id, frame_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn approve_photo(&self, frame_id: &str, photo_id: &str, pin_next: bool) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let n = conn
+            .execute(
+                "UPDATE photos SET approval_status = 'approved' WHERE id = ?1 AND frame_id = ?2",
+                params![photo_id, frame_id],
+            )
+            .map_err(|e| e.to_string())?;
+        if n > 0 && pin_next {
+            let _ = conn.execute(
+                "UPDATE frames SET pinned_photo_id = ?1 WHERE id = ?2",
+                params![photo_id, frame_id],
+            );
+        }
+        Ok(n > 0)
+    }
+
+    pub fn keep_photo_permanently(&self, frame_id: &str, photo_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let n = conn
+            .execute(
+                "UPDATE photos SET expires_at = NULL, approval_status = 'approved' WHERE id = ?1 AND frame_id = ?2",
+                params![photo_id, frame_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    /// Remove expired temporary friend photos from DB and return their rows so caller can clean disk files.
+    pub fn purge_expired_photos(&self, frame_id: &str) -> Result<Vec<PhotoRow>, String> {
+        let now = utc_now_iso();
+        let all = self.list_photos(frame_id)?;
+        let mut removed = Vec::new();
+        for p in all {
+            if let Some(ref exp) = p.expires_at {
+                if exp.as_str() <= now.as_str() {
+                    if let Some(del) = self.delete_photo(frame_id, &p.id)? {
+                        removed.push(del);
+                    }
+                }
+            }
+        }
+        Ok(removed)
     }
 
     pub fn update_photo_rendered(
@@ -1754,7 +1986,11 @@ impl Database {
                 if !valid.contains(fid) || !seen.insert(fid.clone()) {
                     continue;
                 }
-                let r = if role == "viewer" { "viewer" } else { "editor" };
+                let r = match role.as_str() {
+                    "owner" => "owner",
+                    "viewer" => "viewer",
+                    _ => "editor",
+                };
                 conn.execute(
                     "INSERT INTO frame_memberships (frame_id, user_id, role, granted_by, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1769,6 +2005,138 @@ impl Database {
             .find(|u| u.id == user_id)
             .map(|u| u.frames)
             .unwrap_or_default())
+    }
+
+    pub fn grant_frame_owner(&self, frame_id: &str, user_id: &str, granted_by: &str) -> Result<(), String> {
+        if user_id == "local-admin" {
+            return Ok(());
+        }
+        let now = utc_now_iso();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO frame_memberships (frame_id, user_id, role, granted_by, created_at)
+             VALUES (?1, ?2, 'owner', ?3, ?4)
+             ON CONFLICT(frame_id, user_id) DO UPDATE SET role = 'owner'",
+            params![frame_id, user_id, granted_by, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_frame_members(&self, frame_id: &str) -> Result<Vec<FrameMemberDetail>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT u.id, u.name, u.email, u.avatar_url, fm.role
+                 FROM frame_memberships fm
+                 INNER JOIN users u ON u.id = fm.user_id
+                 WHERE fm.frame_id = ?1
+                 ORDER BY CASE fm.role WHEN 'owner' THEN 0 WHEN 'editor' THEN 1 ELSE 2 END, u.name ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![frame_id], |r| {
+                Ok(FrameMemberDetail {
+                    user_id: r.get(0)?,
+                    name: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    email: r.get(2)?,
+                    avatar_url: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    role: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn list_eligible_circle_peers(
+        &self,
+        owner_user_id: &str,
+        frame_id: &str,
+    ) -> Result<Vec<CirclePeerBrief>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT u.id, u.name, u.email, u.avatar_url
+                 FROM users u
+                 INNER JOIN user_circles uc_other ON uc_other.user_id = u.id
+                 INNER JOIN user_circles uc_me ON uc_me.circle_id = uc_other.circle_id AND uc_me.user_id = ?1
+                 WHERE u.id != ?1 AND u.is_active = 1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM frame_memberships fm WHERE fm.frame_id = ?2 AND fm.user_id = u.id
+                   )
+                 ORDER BY u.name ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![owner_user_id, frame_id], |r| {
+                Ok(CirclePeerBrief {
+                    user_id: r.get(0)?,
+                    name: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    email: r.get(2)?,
+                    avatar_url: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    /// Owner adds/updates a co-editor or viewer STRICTLY within their shared Privacy Circle.
+    pub fn owner_upsert_frame_member(
+        &self,
+        frame_id: &str,
+        owner_user_id: &str,
+        target_user_id: &str,
+        role: &str,
+    ) -> Result<bool, String> {
+        let now = utc_now_iso();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if owner_user_id != "local-admin"
+            && !Self::users_share_circle_conn(&conn, owner_user_id, target_user_id)
+        {
+            return Ok(false);
+        }
+        let clean_role = match role {
+            "viewer" => "viewer",
+            "owner" => "owner",
+            _ => "editor",
+        };
+        conn.execute(
+            "INSERT INTO frame_memberships (frame_id, user_id, role, granted_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(frame_id, user_id) DO UPDATE SET role = excluded.role",
+            params![frame_id, target_user_id, clean_role, owner_user_id, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    pub fn owner_remove_frame_member(&self, frame_id: &str, target_user_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let owner_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM frame_memberships WHERE frame_id = ?1 AND role = 'owner'",
+                params![frame_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let target_role: Option<String> = conn
+            .query_row(
+                "SELECT role FROM frame_memberships WHERE frame_id = ?1 AND user_id = ?2",
+                params![frame_id, target_user_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if target_role.as_deref() == Some("owner") && owner_count <= 1 {
+            return Err("Cannot remove the sole owner of a frame".to_string());
+        }
+        let n = conn
+            .execute(
+                "DELETE FROM frame_memberships WHERE frame_id = ?1 AND user_id = ?2",
+                params![frame_id, target_user_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
     }
 
     // ---------- Encrypted Wi-Fi Networks & Presets ----------
@@ -2325,10 +2693,13 @@ impl Database {
                         "SELECT fr.id, fr.name, fr.slug,
                                 (SELECT COUNT(*) FROM frame_notes fn WHERE fn.frame_id = fr.id) AS note_count,
                                 (SELECT fn.body FROM frame_notes fn WHERE fn.frame_id = fr.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_body,
-                                (SELECT fn.author_name FROM frame_notes fn WHERE fn.frame_id = fr.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_author
+                                (SELECT fn.author_name FROM frame_notes fn WHERE fn.frame_id = fr.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_author,
+                                COALESCE(fr.friend_photo_mode, 'off') AS friend_photo_mode
                          FROM frame_memberships fm
                          INNER JOIN frames fr ON fr.id = fm.frame_id
-                         WHERE fm.user_id = ?1 AND fm.role = 'editor' AND fr.allow_friend_notes = 1 AND fr.is_nsfw = 0
+                         WHERE fm.user_id = ?1 AND fm.role IN ('owner', 'editor')
+                           AND (fr.allow_friend_notes = 1 OR COALESCE(fr.friend_photo_mode, 'off') != 'off')
+                           AND fr.is_nsfw = 0
                          ORDER BY fr.name ASC",
                     )
                     .map_err(|e| e.to_string())?;
@@ -2341,6 +2712,9 @@ impl Database {
                             note_count: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
                             latest_note_body: r.get(4)?,
                             latest_note_author: r.get(5)?,
+                            friend_photo_mode: r
+                                .get::<_, Option<String>>(6)?
+                                .unwrap_or_else(|| "off".to_string()),
                         })
                     })
                     .map_err(|e| e.to_string())?
@@ -2376,7 +2750,7 @@ impl Database {
             return Ok(false);
         }
         let mut stmt = conn
-            .prepare("SELECT user_id FROM frame_memberships WHERE frame_id = ?1 AND role = 'editor'")
+            .prepare("SELECT user_id FROM frame_memberships WHERE frame_id = ?1 AND role IN ('owner', 'editor')")
             .map_err(|e| e.to_string())?;
         let editors: Vec<String> = stmt
             .query_map(params![frame_id], |r| r.get(0))
@@ -2404,6 +2778,54 @@ impl Database {
             }
         }
         Ok(false)
+    }
+
+    /// Returns `Some("approve")` or `Some("auto")` if `user_id` is an accepted friend (in a shared Circle)
+    /// of an owner/editor of `frame_id` and that frame accepts friend photo drops (and is not NSFW).
+    pub fn can_friend_drop_photo(&self, frame_id: &str, user_id: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT COALESCE(friend_photo_mode, 'off'), COALESCE(is_nsfw, 0) FROM frames WHERE id = ?1",
+                params![frame_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((mode, is_nsfw)) = row else {
+            return Ok(None);
+        };
+        if is_nsfw != 0 || (mode != "approve" && mode != "auto") {
+            return Ok(None);
+        }
+        let mut stmt = conn
+            .prepare("SELECT user_id FROM frame_memberships WHERE frame_id = ?1 AND role IN ('owner', 'editor')")
+            .map_err(|e| e.to_string())?;
+        let owners: Vec<String> = stmt
+            .query_map(params![frame_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        for owner_id in owners {
+            if !Self::users_share_circle_conn(&conn, user_id, &owner_id) {
+                continue;
+            }
+            let accepted: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM friendships
+                     WHERE status = 'accepted'
+                       AND ((requester_id = ?1 AND addressee_id = ?2) OR (requester_id = ?2 AND addressee_id = ?1))
+                     LIMIT 1",
+                    params![user_id, owner_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if accepted.is_some() {
+                return Ok(Some(mode));
+            }
+        }
+        Ok(None)
     }
 
     pub fn create_frame_note(

@@ -152,7 +152,7 @@ pub async fn security_middleware(
             !state
                 .limiter
                 .check(&format!("sensitive:/invite:{ip}"), 8, Duration::from_secs(300))
-        } else if path == "/api/photos/upload" || path == "/api/photos/preview" {
+        } else if path == "/api/photos/upload" || path == "/api/photos/preview" || path.ends_with("/friend-drop") {
             !state
                 .limiter
                 .check(&format!("upload:{ip}"), 30, Duration::from_secs(60))
