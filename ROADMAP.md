@@ -4,7 +4,7 @@ Product roadmap for scaling FrameHub from a 3-frame family build into a polished
 
 ---
 
-## Phase 1 — Pre-Gift Hardware-Critical Foundation *(In Progress)*
+## Phase 1 — Pre-Gift Hardware-Critical Foundation *(Completed)*
 - [x] **4. Brick-Proof OTA Firmware Updates**
   - Dual A/B OTA partition layout (`ota_0` / `ota_1`, 2 MB each) with automatic bootloader rollback (`esp_ota_mark_app_valid_cancel_rollback()`).
   - Manifest-driven HTTPS OTA (`version`, `board`, `sha256`, `size`, `url`) with streaming SHA-256 verification before reboot.
@@ -28,10 +28,13 @@ Product roadmap for scaling FrameHub from a 3-frame family build into a polished
 
 ---
 
-## Phase 3 — Display-Agnostic Engine, Flagship UI Polish & Mobile PWA
-- [ ] **3. Multi-Display Engine & Fortune-100 UI Polish**
-  - Hardware-agnostic display profile registry (4.0" / 7.3" / 13.3" Spectra 6, ACeP 7-color, monochrome, tri-color) automatically adapting crop aspect ratio, color palette, dithering, live preview, and binary format per frame.
-  - Full visual & interaction redesign grounded in Mobbin flagship product patterns across Sign-In, Fleet Dashboard, Photo Studio, Settings/Wi-Fi, USB Flasher, and Admin Console.
-- [ ] **5. Installable Mobile PWA**
-  - Web App Manifest, custom app icons, and service worker for full-screen install on iOS and Android ("Add to Home Screen").
-  - Web Share Target integration for 2-tap photo sharing straight from mobile photo libraries.
+## Phase 3 — Display-Agnostic Engine, Flagship UI Polish, Mobile PWA & Circle-Segregated Social *(Completed)*
+- [x] **3. Multi-Display Engine & Fortune-100 UI Polish**
+  - Hardware-agnostic display profile registry (`spectra6_73`, `spectra6_133`, `spectra6_40`, `acep_73`, `mono_75`, `tricolor_75`) automatically adapting crop aspect ratio, color palette, dithering, live preview, and 4bpp/1bpp binary output per frame.
+  - Visual & interaction redesign grounded in flagship product patterns across Sign-In, Left Rail & Gallery Canvas, Photo Studio, Board Notes Drawer, and 4-tab Admin Console.
+- [x] **5. Installable Mobile PWA**
+  - Web App Manifest (`/manifest.webmanifest`), custom app icons, and service worker (`/sw.js`) for full-screen install on iOS and Android ("Add to Home Screen").
+  - Web Share Target integration (`/?shared_ready=1`) for 2-tap photo sharing straight from mobile photo libraries into the Crop Studio.
+- [x] **6. Circle-Segregated Mutual Friends, On-Screen E-Ink Notes & Comment Threads**
+  - Fail-closed **Privacy Circles** (`Family`, `Friends`, custom admin-managed circles) + zero global user directory + non-enumerating friend requests + per-user **Social** off-switch so family and friends stay completely isolated.
+  - Accepted friends within a shared Circle can post notes directly onto each other's frames (rendered as a bottom museum-placard caption bar on the e-ink display) and reply in threaded in-app comments.

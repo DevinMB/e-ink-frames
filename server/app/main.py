@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import auth, db, spectra6
+from . import auth, db, displays, spectra6
 
 log = logging.getLogger("framehub")
 
@@ -111,6 +111,7 @@ class FrameCreate(BaseModel):
     shuffle: bool = True
     adoptable: bool = False
     display_profile: str = Field("spectra6_73", max_length=40)
+    is_nsfw: bool = False
 
 
 class AdoptFrameIn(BaseModel):
@@ -127,12 +128,7 @@ class AdminUserCreate(BaseModel):
     name: str = Field("", max_length=80)
     role: str = Field("user")
     frame_ids: list[str] = Field(default_factory=list)
-
-
-class AdminUserUpdate(BaseModel):
-    role: str | None = None
-    is_active: bool | None = None
-    name: str | None = Field(None, max_length=80)
+    circle_ids: list[str] = Field(default_factory=list)
 
 
 class FrameMembershipIn(BaseModel):
@@ -151,8 +147,44 @@ class FrameUpdate(BaseModel):
     refresh_hours: int | None = Field(None, ge=1, le=168)
     shuffle: bool | None = None
     allow_open_wifi: bool | None = None
+    allow_friend_notes: bool | None = None
+    display_profile: str | None = Field(None, max_length=40)
+    is_nsfw: bool | None = None
     firmware_channel: str | None = None
     rotate_token: bool = False
+
+
+class AdminUserUpdate(BaseModel):
+    role: str | None = None
+    is_active: bool | None = None
+    social_enabled: bool | None = None
+    name: str | None = Field(None, max_length=80)
+
+
+class CircleCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=50)
+
+
+class UserCirclesUpdate(BaseModel):
+    circle_ids: list[str] = Field(default_factory=list)
+
+
+class FriendRequestIn(BaseModel):
+    email: str = Field(..., min_length=3, max_length=120)
+
+
+class FriendRespondIn(BaseModel):
+    action: str = Field(..., pattern="^(accept|decline)$")
+
+
+class FrameNoteCreate(BaseModel):
+    body: str = Field(..., min_length=1, max_length=180)
+    photo_id: str | None = None
+    show_on_screen: bool = True
+
+
+class NoteCommentCreate(BaseModel):
+    body: str = Field(..., min_length=1, max_length=280)
 
 
 class WifiNetworkIn(BaseModel):
@@ -230,10 +262,16 @@ def _serialize_frame(frame: dict[str, Any], *, is_admin: bool = True, user_role:
     out = dict(frame)
     out["shuffle"] = bool(out.get("shuffle", 1))
     out["allow_open_wifi"] = bool(out.get("allow_open_wifi", 0))
+    out["allow_friend_notes"] = bool(out.get("allow_friend_notes", 1))
+    out["is_nsfw"] = bool(out.get("is_nsfw", 0))
     out["adoptable"] = bool(out.get("adoptable", 0))
     out["wifi_version"] = int(out.get("wifi_version") or 0)
     out["firmware_channel"] = out.get("firmware_channel") or "stable"
-    out["display_profile"] = out.get("display_profile") or "spectra6_73"
+    prof = displays.get_profile(out.get("display_profile"))
+    out["display_profile"] = prof.id
+    out["display_name"] = prof.short_name
+    out["display_width"] = prof.width
+    out["display_height"] = prof.height
     out["latest_firmware_version"] = FIRMWARE_VERSION
     out["user_role"] = user_role or out.get("user_role") or ("admin" if is_admin else "editor")
     out["cover_preview_url"] = _media_url(out.pop("cover_preview_rel", None))
@@ -245,7 +283,46 @@ def _serialize_frame(frame: dict[str, Any], *, is_admin: bool = True, user_role:
     return out
 
 
+def _rerender_photo_with_note(frame: dict[str, Any], photo: dict[str, Any], note_text: str) -> None:
+    """Re-dither an existing photo cleanly from its saved original JPEG with/without an e-ink note placard."""
+    orig_path = (db.MEDIA_DIR / photo["original_rel"]).resolve()
+    if not orig_path.is_file():
+        return
+    raw_orig = orig_path.read_bytes()
+    processed = spectra6.process_photo_bytes(
+        raw_orig,
+        orientation=photo.get("orientation") or frame.get("orientation") or "landscape",
+        display_profile=frame.get("display_profile") or "spectra6_73",
+        note_text=note_text,
+    )
+    (db.MEDIA_DIR / photo["preview_rel"]).write_bytes(processed.preview_png)
+    (db.MEDIA_DIR / photo["bin_rel"]).write_bytes(processed.eink_bin)
+    (db.MEDIA_DIR / photo["gz_rel"]).write_bytes(processed.eink_gz)
+    db.update_photo_rendered(
+        photo["id"],
+        sha256=processed.sha256,
+        bytes_raw=len(processed.eink_bin),
+        bytes_gz=len(processed.eink_gz),
+    )
+
+
+def _require_social_or_frame_access(user: dict[str, Any], frame_id: str) -> str:
+    """Allow frame members OR accepted friends (within a shared Circle) of a frame editor."""
+    if user["role"] == "admin":
+        return "admin"
+    role = db.get_membership_role(frame_id, user["id"])
+    if role:
+        return role
+    if user.get("social_enabled", True) and db.is_friend_of_frame_editor(frame_id, user["id"]):
+        return "friend"
+    raise HTTPException(status_code=403, detail="Access denied for this frame")
+
+
 def _serialize_photo(photo: dict[str, Any]) -> dict[str, Any]:
+    ver = (photo.get("sha256") or "")[:8]
+    prev_url = _media_url(photo["preview_rel"])
+    if prev_url and ver:
+        prev_url = f"{prev_url}?v={ver}"
     return {
         "id": photo["id"],
         "frame_id": photo["frame_id"],
@@ -259,7 +336,7 @@ def _serialize_photo(photo: dict[str, Any]) -> dict[str, Any]:
         "pinned": bool(photo.get("pinned", False)),
         "created_at": photo["created_at"],
         "original_url": _media_url(photo["original_rel"]),
-        "preview_url": _media_url(photo["preview_rel"]),
+        "preview_url": prev_url,
     }
 
 
@@ -295,6 +372,25 @@ def _auth_device(slug: str, authorization: str | None, query_token: str | None) 
 @app.get("/", response_class=HTMLResponse)
 def index() -> HTMLResponse:
     return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"))
+
+
+@app.get("/manifest.webmanifest")
+def pwa_manifest() -> FileResponse:
+    return FileResponse(STATIC_DIR / "manifest.webmanifest", media_type="application/manifest+json")
+
+
+@app.get("/sw.js")
+def pwa_sw() -> FileResponse:
+    return FileResponse(
+        STATIC_DIR / "sw.js",
+        media_type="application/javascript",
+        headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"},
+    )
+
+
+@app.get("/api/displays")
+def api_list_displays() -> dict[str, Any]:
+    return {"displays": displays.list_profiles()}
 
 
 @app.get("/health")
@@ -448,6 +544,7 @@ def api_create_frame(body: FrameCreate, user: dict[str, Any] = Depends(auth.requ
         shuffle=body.shuffle,
         adoptable=body.adoptable,
         display_profile=body.display_profile,
+        is_nsfw=body.is_nsfw,
     )
     return {"frame": _serialize_frame(frame, is_admin=True)}
 
@@ -475,9 +572,9 @@ def api_update_frame(
 
     updates = body.model_dump(exclude_none=True, exclude={"rotate_token"})
     if not is_admin:
-        # Non-admin editors cannot rotate device tokens or switch OTA release channels
-        if body.rotate_token or "firmware_channel" in updates:
-            raise HTTPException(status_code=403, detail="Admin privileges required for token/firmware controls")
+        # Non-admin editors cannot rotate device tokens, switch OTA channels, or toggle NSFW tag
+        if body.rotate_token or "firmware_channel" in updates or "is_nsfw" in updates:
+            raise HTTPException(status_code=403, detail="Admin privileges required for token/firmware/NSFW controls")
     elif body.rotate_token:
         updates["token"] = secrets.token_urlsafe(24)
 
@@ -601,8 +698,199 @@ def api_admin_overview(_admin: dict[str, Any] = Depends(auth.require_admin)) -> 
         },
         "frames": frames,
         "users": users,
+        "circles": db.list_circles(),
         "wifi_presets": presets,
     }
+
+
+@app.get("/api/admin/circles")
+def api_admin_list_circles(_admin: dict[str, Any] = Depends(auth.require_admin)) -> dict[str, Any]:
+    return {"circles": db.list_circles()}
+
+
+@app.post("/api/admin/circles", status_code=201)
+def api_admin_create_circle(
+    body: CircleCreate,
+    _admin: dict[str, Any] = Depends(auth.require_admin),
+) -> dict[str, Any]:
+    return {"circle": db.create_circle(body.name)}
+
+
+@app.delete("/api/admin/circles/{circle_id}")
+def api_admin_delete_circle(
+    circle_id: str,
+    _admin: dict[str, Any] = Depends(auth.require_admin),
+) -> dict[str, str]:
+    if not db.delete_circle(circle_id):
+        raise HTTPException(status_code=404, detail="Circle not found")
+    return {"status": "deleted"}
+
+
+@app.put("/api/admin/users/{user_id}/circles")
+def api_admin_set_user_circles(
+    user_id: str,
+    body: UserCirclesUpdate,
+    _admin: dict[str, Any] = Depends(auth.require_admin),
+) -> dict[str, Any]:
+    if not db.get_user(user_id):
+        raise HTTPException(status_code=404, detail="User not found")
+    return {"circles": db.set_user_circles(user_id, body.circle_ids)}
+
+
+# ---------- Segregated Friends, On-Screen Frame Notes & Comment Threads ----------
+
+
+@app.get("/api/friends")
+def api_list_friends(user: dict[str, Any] = Depends(auth.require_user)) -> dict[str, Any]:
+    if not user.get("social_enabled", True):
+        return {"social_enabled": False, "accepted": [], "incoming": [], "outgoing": []}
+    if user["id"] == "local-admin":
+        return {"social_enabled": True, "accepted": [], "incoming": [], "outgoing": []}
+    data = db.list_friendships_for_user(user["id"])
+    return {"social_enabled": True, **data}
+
+
+@app.post("/api/friends/request")
+def api_request_friend(
+    body: FriendRequestIn,
+    user: dict[str, Any] = Depends(auth.require_user),
+) -> dict[str, str]:
+    if not user.get("social_enabled", True):
+        raise HTTPException(status_code=403, detail="Social features are disabled on this account")
+    if user["id"] != "local-admin":
+        db.create_friend_request(user["id"], body.email)
+    # Generic response prevents email enumeration or cross-circle probing
+    return {"status": "ok", "message": "Friend request sent if eligible"}
+
+
+@app.post("/api/friends/{friendship_id}/respond")
+def api_respond_friend(
+    friendship_id: str,
+    body: FriendRespondIn,
+    user: dict[str, Any] = Depends(auth.require_user),
+) -> dict[str, Any]:
+    res = db.respond_friend_request(friendship_id, user["id"], body.action)
+    if not res:
+        raise HTTPException(status_code=404, detail="Friend request not found")
+    return {"friendship": res}
+
+
+@app.delete("/api/friends/{friendship_id}")
+def api_delete_friend(
+    friendship_id: str,
+    user: dict[str, Any] = Depends(auth.require_user),
+) -> dict[str, str]:
+    if not db.delete_friendship(friendship_id, user["id"]):
+        raise HTTPException(status_code=404, detail="Friendship not found")
+    return {"status": "removed"}
+
+
+@app.get("/api/frames/{frame_id}/notes")
+def api_list_frame_notes(
+    frame_id: str,
+    user: dict[str, Any] = Depends(auth.require_user),
+) -> dict[str, Any]:
+    frame = db.get_frame(frame_id)
+    if not frame:
+        raise HTTPException(status_code=404, detail="Frame not found")
+    _require_social_or_frame_access(user, frame_id)
+    return {"notes": db.list_frame_notes(frame_id)}
+
+
+@app.post("/api/frames/{frame_id}/notes", status_code=201)
+def api_create_frame_note(
+    frame_id: str,
+    body: FrameNoteCreate,
+    user: dict[str, Any] = Depends(auth.require_user),
+) -> dict[str, Any]:
+    frame = db.get_frame(frame_id)
+    if not frame:
+        raise HTTPException(status_code=404, detail="Frame not found")
+    role = _require_social_or_frame_access(user, frame_id)
+    if role == "viewer":
+        raise HTTPException(status_code=403, detail="Viewers cannot post frame notes")
+
+    target_photo = None
+    if body.photo_id:
+        target_photo = db.get_photo(frame_id, body.photo_id)
+    if not target_photo:
+        photos = db.list_photos(frame_id)
+        if frame.get("pinned_photo_id"):
+            target_photo = next((p for p in photos if p["id"] == frame["pinned_photo_id"]), None)
+        if not target_photo and photos:
+            target_photo = photos[0]
+
+    # If switching the active on-screen placard to another photo, restore the previous photo first
+    if body.show_on_screen:
+        for prev in db.list_frame_notes(frame_id):
+            if prev.get("show_on_screen") and prev.get("photo_id") and (
+                not target_photo or prev["photo_id"] != target_photo["id"]
+            ):
+                prev_photo = db.get_photo(frame_id, prev["photo_id"])
+                if prev_photo:
+                    _rerender_photo_with_note(frame, prev_photo, "")
+
+    author_name = (user.get("name") or user.get("email", "Friend").split("@")[0]).strip()
+    note = db.create_frame_note(
+        frame_id=frame_id,
+        photo_id=target_photo["id"] if target_photo else None,
+        author_user_id=user["id"],
+        author_name=author_name,
+        body=body.body,
+        show_on_screen=body.show_on_screen,
+    )
+
+    # Re-render the target photo with the museum-placard note strip & pin it for next e-ink sync
+    if body.show_on_screen and target_photo:
+        _rerender_photo_with_note(frame, target_photo, f"{note['body']} - {author_name}")
+        db.update_frame(frame_id, {"pinned_photo_id": target_photo["id"]})
+
+    return {"note": note}
+
+
+@app.delete("/api/frames/{frame_id}/notes/{note_id}")
+def api_delete_frame_note(
+    frame_id: str,
+    note_id: str,
+    user: dict[str, Any] = Depends(auth.require_user),
+) -> dict[str, str]:
+    frame = db.get_frame(frame_id)
+    if not frame:
+        raise HTTPException(status_code=404, detail="Frame not found")
+    note = db.get_frame_note(note_id)
+    if not note or note["frame_id"] != frame_id:
+        raise HTTPException(status_code=404, detail="Note not found")
+    is_author = note["author_user_id"] == user["id"]
+    if not is_author:
+        auth.require_frame_access(user, frame_id, "editor")
+
+    db.delete_frame_note(note_id)
+    # Restore clean full-bleed e-ink image if this note was shown on screen
+    if note.get("show_on_screen") and note.get("photo_id"):
+        photo = db.get_photo(frame_id, note["photo_id"])
+        if photo:
+            _rerender_photo_with_note(frame, photo, "")
+    return {"status": "deleted"}
+
+
+@app.post("/api/notes/{note_id}/comments", status_code=201)
+def api_add_note_comment(
+    note_id: str,
+    body: NoteCommentCreate,
+    user: dict[str, Any] = Depends(auth.require_user),
+) -> dict[str, Any]:
+    note = db.get_frame_note(note_id)
+    if not note:
+        raise HTTPException(status_code=404, detail="Note not found")
+    _require_social_or_frame_access(user, note["frame_id"])
+    author_name = (user.get("name") or user.get("email", "Member").split("@")[0]).strip()
+    comment = db.add_note_comment(
+        note_id=note_id,
+        author_user_id=user["id"],
+        author_name=author_name,
+        body=body.body,
+    )
+    return {"comment": comment}
 
 
 @app.get("/api/admin/users")
@@ -622,6 +910,8 @@ def api_admin_create_user(
             [{"frame_id": fid, "role": "editor"} for fid in body.frame_ids],
             granted_by=admin["email"],
         )
+    if body.circle_ids:
+        db.set_user_circles(user["id"], body.circle_ids)
     full = [u for u in db.list_users_with_memberships() if u["id"] == user["id"]]
     return {"user": full[0] if full else user}
 
@@ -686,6 +976,7 @@ def api_list_photos(frame_id: str, user: dict[str, Any] = Depends(auth.require_u
 async def api_preview_photo(
     file: UploadFile = File(...),
     orientation: str = Form("landscape"),
+    display_profile: str = Form("spectra6_73"),
     crop_x: float = Form(0.0),
     crop_y: float = Form(0.0),
     crop_w: float = Form(1.0),
@@ -693,6 +984,7 @@ async def api_preview_photo(
     brightness: float = Form(1.0),
     contrast: float = Form(1.08),
     saturation: float = Form(1.25),
+    note_text: str = Form(""),
     _user: dict[str, Any] = Depends(auth.require_user),
 ) -> Response:
     raw = await file.read()
@@ -709,6 +1001,8 @@ async def api_preview_photo(
             brightness=brightness,
             contrast=contrast,
             saturation=saturation,
+            display_profile=display_profile,
+            note_text=note_text,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Could not process image: {exc}") from exc
@@ -747,25 +1041,29 @@ async def api_upload_photo(
     if not raw or len(raw) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=400, detail="Invalid or oversized image (max 25 MB)")
 
-    try:
-        processed = spectra6.process_photo_bytes(
-            raw,
-            orientation=orientation,
-            crop_x=crop_x,
-            crop_y=crop_y,
-            crop_w=crop_w,
-            crop_h=crop_h,
-            brightness=brightness,
-            contrast=contrast,
-            saturation=saturation,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Could not decode image: {exc}") from exc
-
     created: list[dict[str, Any]] = []
     now = db.utc_now_iso()
+    processed_by_profile: dict[str, spectra6.ProcessedPhoto] = {}
 
     for frame in frames:
+        prof_id = frame.get("display_profile") or "spectra6_73"
+        if prof_id not in processed_by_profile:
+            try:
+                processed_by_profile[prof_id] = spectra6.process_photo_bytes(
+                    raw,
+                    orientation=orientation,
+                    crop_x=crop_x,
+                    crop_y=crop_y,
+                    crop_w=crop_w,
+                    crop_h=crop_h,
+                    brightness=brightness,
+                    contrast=contrast,
+                    saturation=saturation,
+                    display_profile=prof_id,
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Could not decode image: {exc}") from exc
+        processed = processed_by_profile[prof_id]
         photo_id = str(uuid.uuid4())
         frame_dir = db.MEDIA_DIR / frame["slug"]
         frame_dir.mkdir(parents=True, exist_ok=True)

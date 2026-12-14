@@ -2,17 +2,24 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>FrameHub — Spectra 6 E-Ink Photo Frames</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>FrameHub — E-Ink Photo Frame Studio</title>
+  <meta name="theme-color" content="#111827" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="FrameHub" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=5" />
+  <link rel="stylesheet" href="/static/styles.css?v=7" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
   <div class="app-shell">
-    <!-- Left Rail (Contra-inspired clean navigation + dark pill primary CTA) -->
+    <!-- Left Rail (Air / Mercury inspired crisp utility rail) -->
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-top">
         <div class="brand">
@@ -26,7 +33,7 @@
           </div>
           <div>
             <div class="brand-name">FrameHub</div>
-            <div class="brand-sub">Spectra 6 Studio</div>
+            <div class="brand-sub">E-Ink Studio</div>
           </div>
         </div>
 
@@ -49,12 +56,21 @@
       </div>
 
       <div class="sidebar-footer">
-        <button class="btn-secondary btn-full admin-only hidden" id="openAdminBtn" type="button" style="margin-bottom:10px;">
-          Admin Console
-        </button>
+        <div class="sidebar-nav-actions">
+          <button class="rail-action-btn social-only hidden" id="openFriendsBtn" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            <span>Friends</span>
+            <span class="badge-pill hidden" id="friendsBadge">0</span>
+          </button>
+          <button class="rail-action-btn admin-only hidden" id="openAdminBtn" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+            <span>Admin Console</span>
+          </button>
+        </div>
+
         <div class="storage-card" id="sidebarSummary">
           <div class="storage-row">
-            <span>16MB Flash Budget</span>
+            <span>Offline Frame Cache</span>
             <span id="sidebarFlashText">0%</span>
           </div>
           <div class="storage-bar">
@@ -62,6 +78,7 @@
           </div>
           <p class="storage-hint" id="sidebarFlashHint">Select a frame to view offline cache</p>
         </div>
+
         <div class="user-chip hidden" id="userChip">
           <div class="user-avatar" id="userAvatar">A</div>
           <div class="user-meta">
@@ -70,7 +87,7 @@
           </div>
           <span class="role-badge" id="userRoleBadge">Admin</span>
         </div>
-        <button class="btn-ghost btn-full hidden" id="logoutBtn" type="button" style="margin-top:8px;">Sign out</button>
+        <button class="btn-ghost btn-full hidden" id="logoutBtn" type="button" style="margin-top:6px;">Sign out</button>
       </div>
     </aside>
 
@@ -91,18 +108,22 @@
           <div class="drop-icon">
             <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
           </div>
-          <h2>Drop photo to crop for Spectra 6</h2>
-          <p>JPG, PNG, or WebP — live 6-color e-ink preview opens automatically</p>
+          <h2>Drop photo to frame for E-Ink</h2>
+          <p>JPG, PNG, or WebP — live pigment preview opens automatically</p>
         </div>
       </div>
 
       <header class="stage-header">
         <div class="stage-title-block">
-          <div class="stage-kicker" id="frameSubtitle">Loading frame...</div>
+          <div class="stage-kicker-row">
+            <span class="stage-kicker" id="frameSubtitle">Loading frame...</span>
+            <span class="display-badge hidden" id="frameDisplayBadge">7.3" Spectra 6</span>
+            <span class="nsfw-badge hidden" id="frameNsfwBadge">18+ NSFW</span>
+          </div>
           <div class="stage-title-row" id="titleDisplayRow">
             <h1 class="stage-title" id="frameTitle" title="Click to rename frame">Frames</h1>
             <button class="rename-icon-btn" id="renameFrameBtn" type="button" title="Rename frame" aria-label="Rename frame">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>
               <span>Rename</span>
             </button>
           </div>
@@ -119,29 +140,37 @@
             <button class="seg-btn active" data-view="eink" type="button">E-Ink Preview</button>
             <button class="seg-btn" data-view="original" type="button">Original</button>
           </div>
-          <button class="btn-secondary" id="openFlashBtn" type="button">
+          <button class="btn-secondary hidden" id="toggleNsfwRevealBtn" type="button">
+            Reveal NSFW
+          </button>
+          <button class="btn-secondary" id="openNotesBtn" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            <span>Board Notes</span>
+            <span class="inline-count hidden" id="notesCountBadge">0</span>
+          </button>
+          <button class="btn-secondary admin-only" id="openFlashBtn" type="button">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-            Flash via USB
+            Flash USB
           </button>
           <button class="btn-secondary" id="openSettingsBtn" type="button">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-            Frame setup
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            Setup
           </button>
         </div>
       </header>
 
-      <!-- Empty State (WeTransfer Albums-inspired warm tactile stack) -->
+      <!-- Empty State -->
       <section class="empty-state hidden" id="emptyState">
         <div class="polaroid-stack" aria-hidden="true">
           <div class="mini-print p1"></div>
           <div class="mini-print p2"></div>
           <div class="mini-print p3">
-            <span class="mini-print-badge">800 × 480 · E6</span>
+            <span class="mini-print-badge" id="emptyDisplaySpec">800 × 480 · E-Ink</span>
           </div>
         </div>
         <h2 class="empty-heading" id="emptyHeading">No photos in this album yet</h2>
         <p class="empty-copy">
-          Upload a favorite memory, crop it for the 7.3-inch screen, and preview how the six Spectra pigment inks bring it to life.
+          Upload a favorite memory, crop it to fit this panel, and preview how the calibrated e-ink pigments bring it to life.
         </p>
         <button class="btn-primary-pill btn-lg" id="emptyUploadBtn" type="button">
           Upload your first photo
@@ -153,25 +182,25 @@
     </main>
   </div>
 
-  <!-- Upload & Interactive Crop Modal (Workable + Contra + Later inspired) -->
+  <!-- Upload & Interactive Crop Modal -->
   <div class="modal-backdrop hidden" id="uploadModal" role="dialog" aria-modal="true" aria-labelledby="uploadModalTitle">
     <div class="modal-card modal-wide">
       <div class="modal-header">
         <div>
           <h2 id="uploadModalTitle">Upload &amp; frame photo</h2>
-          <p class="modal-sub">Drag to reframe, tune pigment balance, and send to one or more frames.</p>
+          <p class="modal-sub">Drag to reframe, tune pigment balance, and send to one or more e-ink displays.</p>
         </div>
         <button class="icon-close" data-close="uploadModal" type="button" aria-label="Close">✕</button>
       </div>
 
-      <!-- Step 1: Dropzone (supports 1 photo for custom crop OR many photos for batch upload!) -->
+      <!-- Step 1: Dropzone -->
       <div class="upload-dropzone" id="uploadDropzone">
         <input type="file" id="fileInput" accept="image/*" multiple hidden />
         <div class="dropzone-icon">
           <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
         </div>
         <h3>Choose photos or drop them here</h3>
-        <p>Pick 1 photo for custom crop &amp; live Spectra 6 preview, or drop a whole batch at once</p>
+        <p>Pick 1 photo for custom crop &amp; live e-ink preview, or drop a whole batch at once</p>
         <button class="btn-primary-pill" id="pickFileBtn" type="button">Select photo(s)</button>
       </div>
 
@@ -180,7 +209,7 @@
         <div class="studio-toolbar">
           <div>
             <strong id="batchCountTitle">0 photos selected</strong>
-            <span class="step-sub" style="margin-left:8px;">Auto-centered &amp; Floyd-Steinberg dithered for Spectra 6</span>
+            <span class="step-sub" style="margin-left:8px;">Auto-centered &amp; dithered per frame display profile</span>
           </div>
           <button class="link-btn" id="batchChangeBtn" type="button">Choose different photos</button>
         </div>
@@ -189,8 +218,8 @@
           <div class="form-group">
             <label for="batchOrientation">Orientation for batch</label>
             <select id="batchOrientation">
-              <option value="landscape">Landscape (800×480)</option>
-              <option value="portrait">Portrait (480×800)</option>
+              <option value="landscape">Landscape</option>
+              <option value="portrait">Portrait</option>
             </select>
           </div>
           <div class="form-group">
@@ -215,10 +244,10 @@
           <div class="studio-toolbar">
             <div class="orientation-pills" role="group" aria-label="Orientation">
               <button class="pill-btn active" data-orient="landscape" type="button">
-                <span class="orient-icon orient-land"></span> Landscape 5:3
+                <span class="orient-icon orient-land"></span> Landscape
               </button>
               <button class="pill-btn" data-orient="portrait" type="button">
-                <span class="orient-icon orient-port"></span> Portrait 3:5
+                <span class="orient-icon orient-port"></span> Portrait
               </button>
             </div>
             <button class="link-btn" id="changeImageBtn" type="button">Use another image</button>
@@ -254,7 +283,7 @@
 
         <div class="studio-right">
           <div class="preview-header">
-            <span class="preview-label">Live Spectra 6 E-Ink Preview</span>
+            <span class="preview-label" id="previewLabel">Live E-Ink Preview</span>
             <span class="preview-spec" id="previewDims">800 × 480 · 6 pigments</span>
           </div>
 
@@ -288,7 +317,7 @@
     </div>
   </div>
 
-  <!-- Photo Lightbox (E-Ink vs Original Inspection) -->
+  <!-- Photo Lightbox -->
   <div class="modal-backdrop hidden" id="lightboxModal" role="dialog" aria-modal="true">
     <div class="modal-card modal-lightbox">
       <div class="modal-header">
@@ -318,13 +347,76 @@
     </div>
   </div>
 
-  <!-- Frame Settings & ESP32 Pairing Drawer -->
+  <!-- Board Notes & Comments Drawer (works on your frame OR an accepted friend's frame) -->
+  <div class="drawer-backdrop hidden" id="notesDrawer" role="dialog" aria-modal="true">
+    <div class="drawer-panel drawer-wide">
+      <div class="modal-header">
+        <div>
+          <h2 id="notesDrawerTitle">Board Notes</h2>
+          <p class="modal-sub" id="notesDrawerSub">Leave a note on the e-ink display or comment in-app.</p>
+        </div>
+        <button class="icon-close" data-close="notesDrawer" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="drawer-body">
+        <form id="noteCreateForm" class="note-composer">
+          <div class="form-group">
+            <label for="noteBodyInput">Post a note to this board</label>
+            <textarea id="noteBodyInput" rows="2" maxlength="180" required placeholder="Miss you guys! Hope the road trip is going great..."></textarea>
+          </div>
+          <div class="note-composer-controls">
+            <label class="checkbox-inline">
+              <input type="checkbox" id="noteShowOnScreen" checked />
+              <span>Display as caption bar on e-ink screen</span>
+            </label>
+            <button class="btn-primary-pill btn-sm" id="noteSubmitBtn" type="submit">Post note</button>
+          </div>
+        </form>
+        <div id="notesList" class="notes-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Friends Modal (Circle-Segregated — Zero Global Directory) -->
+  <div class="modal-backdrop hidden" id="friendsModal" role="dialog" aria-modal="true">
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <div>
+          <h2>Friends</h2>
+          <p class="modal-sub">Connect by email with people in your circle to post notes on each other's boards.</p>
+        </div>
+        <button class="icon-close" data-close="friendsModal" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="admin-body">
+        <form id="friendRequestForm" class="admin-inline-form">
+          <input type="email" id="friendEmailInput" required placeholder="Enter friend's email address..." />
+          <button class="btn-primary-pill btn-sm" type="submit">Send request</button>
+        </form>
+
+        <div id="friendsIncomingWrap" class="hidden">
+          <div class="section-mini-title">Incoming requests</div>
+          <div id="friendsIncomingList" class="admin-users-list"></div>
+        </div>
+
+        <div>
+          <div class="section-mini-title">Accepted friends</div>
+          <div id="friendsAcceptedList" class="admin-users-list"></div>
+        </div>
+
+        <div id="friendsOutgoingWrap" class="hidden">
+          <div class="section-mini-title">Pending sent requests</div>
+          <div id="friendsOutgoingList" class="admin-users-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Frame Settings & Pairing Drawer -->
   <div class="drawer-backdrop hidden" id="settingsDrawer" role="dialog" aria-modal="true">
     <div class="drawer-panel">
       <div class="modal-header">
         <div>
           <h2>Frame setup &amp; pairing</h2>
-          <p class="modal-sub">Configure schedule, encrypted Wi-Fi networks, and OTA firmware channel.</p>
+          <p class="modal-sub">Configure display hardware, schedule, encrypted Wi-Fi, and OTA updates.</p>
         </div>
         <button class="icon-close" data-close="settingsDrawer" type="button" aria-label="Close">✕</button>
       </div>
@@ -336,14 +428,18 @@
         </div>
         <div class="form-group">
           <label for="setFrameSubtitle">Location / note</label>
-          <input type="text" id="setFrameSubtitle" maxlength="100" placeholder="e.g. On the road · van wall" />
+          <input type="text" id="setFrameSubtitle" maxlength="100" placeholder="e.g. Living room · kitchen wall" />
+        </div>
+        <div class="form-group admin-only">
+          <label for="setDisplayProfile">E-Ink display hardware</label>
+          <select id="setDisplayProfile"></select>
         </div>
         <div class="form-row-2">
           <div class="form-group">
             <label for="setOrientation">Default orientation</label>
             <select id="setOrientation">
-              <option value="landscape">Landscape (800×480)</option>
-              <option value="portrait">Portrait (480×800)</option>
+              <option value="landscape">Landscape</option>
+              <option value="portrait">Portrait</option>
             </select>
           </div>
           <div class="form-group">
@@ -361,6 +457,14 @@
         <label class="checkbox-inline">
           <input type="checkbox" id="setShuffle" />
           <span>Shuffle cached photos offline</span>
+        </label>
+        <label class="checkbox-inline">
+          <input type="checkbox" id="setAllowFriendNotes" />
+          <span>Allow accepted friends to post board notes on this frame</span>
+        </label>
+        <label class="checkbox-inline admin-only">
+          <input type="checkbox" id="setIsNsfw" />
+          <span>Tag frame as NSFW (18+) — blurs previews until revealed &amp; hides from friend lists</span>
         </label>
 
         <hr class="divider" />
@@ -398,7 +502,7 @@
         <hr class="divider admin-only" />
 
         <div class="pairing-box admin-only" id="pairingBox">
-          <div class="pairing-title">ESP32-S3 Device Sync Credentials</div>
+          <div class="pairing-title">Device Sync Credentials</div>
           <div class="form-group">
             <label>Manifest URL</label>
             <div class="copy-row">
@@ -430,22 +534,30 @@
       <div class="modal-header">
         <div>
           <h2>Add a new frame</h2>
-          <p class="modal-sub">Each frame gets its own dedicated photo feed and API token.</p>
+          <p class="modal-sub">Each frame gets its own display profile, photo feed, and device token.</p>
         </div>
         <button class="icon-close" data-close="newFrameModal" type="button" aria-label="Close">✕</button>
       </div>
       <form id="newFrameForm" class="modal-form">
         <div class="form-group">
           <label for="newFrameName">Name</label>
-          <input type="text" id="newFrameName" required placeholder="e.g. Grandma's Kitchen" maxlength="60" />
+          <input type="text" id="newFrameName" required placeholder="e.g. Living Room Frame" maxlength="60" />
         </div>
         <div class="form-group">
           <label for="newFrameSubtitle">Note (optional)</label>
-          <input type="text" id="newFrameSubtitle" placeholder="e.g. Fridge mount · daily refresh" maxlength="100" />
+          <input type="text" id="newFrameSubtitle" placeholder="e.g. Kitchen fridge · daily refresh" maxlength="100" />
         </div>
-        <label class="checkbox-inline" style="margin-bottom:14px;">
+        <div class="form-group">
+          <label for="newFrameDisplay">E-Ink display panel</label>
+          <select id="newFrameDisplay"></select>
+        </div>
+        <label class="checkbox-inline" style="margin-bottom:8px;">
           <input type="checkbox" id="newFrameAdoptable" checked />
           <span>Start in Adoptable Mode (generates a one-time 6-character claim code)</span>
+        </label>
+        <label class="checkbox-inline" style="margin-bottom:14px;">
+          <input type="checkbox" id="newFrameNsfw" />
+          <span>Tag as NSFW (18+ blurred previews by default)</span>
         </label>
         <div class="modal-footer">
           <button class="btn-ghost" data-close="newFrameModal" type="button">Cancel</button>
@@ -455,13 +567,13 @@
     </div>
   </div>
 
-  <!-- USB Flash & Wi-Fi Provisioning Modal (ESP Web Tools + Web Serial) -->
+  <!-- USB Flash & Wi-Fi Provisioning Modal -->
   <div class="modal-backdrop hidden" id="flashModal" role="dialog" aria-modal="true" aria-labelledby="flashModalTitle">
     <div class="modal-card modal-flash">
       <div class="modal-header">
         <div>
-          <h2 id="flashModalTitle">Flash &amp; Pair ESP32-S3 via USB</h2>
-          <p class="modal-sub" id="flashFrameTarget">Plug your Waveshare ESP32-S3-PhotoPainter into USB-C to flash firmware and save Wi-Fi credentials.</p>
+          <h2 id="flashModalTitle">Flash &amp; Pair Frame via USB</h2>
+          <p class="modal-sub" id="flashFrameTarget">Plug your ESP32 board into USB-C to flash firmware and save Wi-Fi credentials.</p>
         </div>
         <button class="icon-close" data-close="flashModal" type="button" aria-label="Close">✕</button>
       </div>
@@ -476,7 +588,7 @@
           <div class="step-head">
             <span class="step-num">1</span>
             <div>
-              <h3>Flash Spectra 6 Firmware</h3>
+              <h3>Flash E-Ink Firmware</h3>
               <p class="step-sub" id="fwStatusText">Checking compiled firmware...</p>
             </div>
           </div>
@@ -502,7 +614,7 @@
 
           <div class="form-group">
             <label for="usbServerUrl">FrameHub Server URL (reachable by the frame)</label>
-            <input type="text" id="usbServerUrl" placeholder="https://frames.example.com or http://framehub.local:8088" />
+            <input type="text" id="usbServerUrl" placeholder="https://frames.example.com" />
           </div>
 
           <div class="wifi-grid">
@@ -528,7 +640,7 @@
             </div>
             <div class="form-row-2">
               <div class="form-group">
-                <label for="wifiSsid3">Wi-Fi #3 (Family / Extra)</label>
+                <label for="wifiSsid3">Wi-Fi #3 (Extra)</label>
                 <input type="text" id="wifiSsid3" placeholder="Optional third SSID" />
               </div>
               <div class="form-group">
@@ -544,7 +656,7 @@
           </label>
           <label class="checkbox-inline">
             <input type="checkbox" id="usbRotate180" />
-            <span>Flip image 180° (check this if keeping Waveshare's stock wood frame; leave unchecked for 3D-printed frame)</span>
+            <span>Flip image 180° (for stock wood frame; leave unchecked for 3D-printed frame)</span>
           </label>
 
           <div class="flash-action-row">
@@ -552,13 +664,13 @@
             <button class="btn-secondary" id="usbTestSyncBtn" type="button">Trigger Test Sync</button>
           </div>
 
-          <pre class="serial-console" id="serialConsole">Ready. Connect your XIAO EE04 via USB-C and click a button above.</pre>
+          <pre class="serial-console" id="serialConsole">Ready. Connect your frame via USB-C and click a button above.</pre>
         </section>
       </div>
     </div>
   </div>
 
-  <!-- Adopt a Frame Modal (self-service single-use claim code) -->
+  <!-- Adopt a Frame Modal -->
   <div class="modal-backdrop hidden" id="adoptModal" role="dialog" aria-modal="true">
     <div class="modal-card modal-sm">
       <div class="modal-header">
@@ -581,13 +693,13 @@
     </div>
   </div>
 
-  <!-- Admin Console Modal (20+ Frame Fleet, Users & RBAC, Shared Wi-Fi Presets) -->
+  <!-- Admin Console Modal (Mercury / OpenAI Platform inspired) -->
   <div class="modal-backdrop hidden" id="adminModal" role="dialog" aria-modal="true">
     <div class="modal-card modal-xl">
       <div class="modal-header">
         <div>
           <h2>Admin Console</h2>
-          <p class="modal-sub">Fleet health, user permissions, adoptable claim codes, and shared encrypted Wi-Fi presets.</p>
+          <p class="modal-sub">Fleet health, user permissions, privacy Circles, adoption codes, and encrypted Wi-Fi presets.</p>
         </div>
         <button class="icon-close" data-close="adminModal" type="button" aria-label="Close">✕</button>
       </div>
@@ -596,7 +708,8 @@
         <div class="admin-tabs">
           <button class="seg-btn active" data-admin-tab="fleet" type="button">Fleet Overview</button>
           <button class="seg-btn" data-admin-tab="users" type="button">Users &amp; Access</button>
-          <button class="seg-btn" data-admin-tab="wifi" type="button">Shared Wi-Fi Presets</button>
+          <button class="seg-btn" data-admin-tab="circles" type="button">Privacy Circles</button>
+          <button class="seg-btn" data-admin-tab="wifi" type="button">Wi-Fi Presets</button>
         </div>
 
         <section id="adminTabFleet" class="admin-panel">
@@ -604,7 +717,7 @@
             <table class="admin-table">
               <thead>
                 <tr>
-                  <th>Frame</th>
+                  <th>Frame &amp; Display</th>
                   <th>Battery</th>
                   <th>Sync &amp; Firmware</th>
                   <th>Members</th>
@@ -618,7 +731,7 @@
 
         <section id="adminTabUsers" class="admin-panel hidden">
           <form id="adminInviteForm" class="admin-inline-form">
-            <input type="email" id="inviteEmail" required placeholder="family@gmail.com" />
+            <input type="email" id="inviteEmail" required placeholder="member@gmail.com" />
             <input type="text" id="inviteName" placeholder="Display name (optional)" />
             <select id="inviteRole">
               <option value="user">Member</option>
@@ -627,6 +740,17 @@
             <button class="btn-primary-pill btn-sm" type="submit">Add / Pre-invite</button>
           </form>
           <div id="adminUsersList" class="admin-users-list"></div>
+        </section>
+
+        <section id="adminTabCircles" class="admin-panel hidden">
+          <p class="field-hint" style="margin-top:0;">
+            Circles isolate your social groups with fail-closed privacy: two members can only send friend requests or post notes on each other's boards if they share at least one Circle (e.g. keep <strong>Family</strong> and <strong>Friends</strong> completely separate).
+          </p>
+          <form id="adminCircleForm" class="admin-inline-form">
+            <input type="text" id="circleNameInput" required maxlength="40" placeholder="New circle name (e.g. Road Trip Crew)" />
+            <button class="btn-primary-pill btn-sm" type="submit">Create Circle</button>
+          </form>
+          <div id="adminCirclesList" class="admin-users-list"></div>
         </section>
 
         <section id="adminTabWifi" class="admin-panel hidden">
@@ -642,16 +766,22 @@
     </div>
   </div>
 
-  <!-- Sign-In Gate (Google SSO + Optional Admin Password Fallback) -->
-  <div class="modal-backdrop hidden" id="loginModal" role="dialog" aria-modal="true">
-    <div class="modal-card modal-sm">
-      <div class="modal-header">
-        <div>
-          <h2>Sign in to FrameHub</h2>
-          <p class="modal-sub" id="loginSubtitle">Sign in to view and upload photos to your frames.</p>
+  <!-- Full-Bleed Sign-In Gate (Attio-inspired minimalist surface) -->
+  <div class="signin-screen hidden" id="loginModal" role="dialog" aria-modal="true">
+    <div class="signin-card">
+      <div class="signin-brand">
+        <div class="brand-mark brand-mark-lg" aria-hidden="true">
+          <span class="dot d-black"></span>
+          <span class="dot d-red"></span>
+          <span class="dot d-yellow"></span>
+          <span class="dot d-green"></span>
+          <span class="dot d-blue"></span>
+          <span class="dot d-white"></span>
         </div>
+        <h1>Welcome to FrameHub</h1>
+        <p class="signin-sub" id="loginSubtitle">Sign in to manage your e-ink photo frames and share memories.</p>
       </div>
-      <div class="modal-form">
+      <div class="signin-body">
         <a class="btn-google hidden" id="googleSignInBtn" href="/api/auth/google/start">
           <svg width="18" height="18" viewBox="0 0 24 24"><path fill="#4285F4" d="M23.745 12.27c0-.79-.07-1.54-.19-2.27h-11.3v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"/><path fill="#34A853" d="M12.255 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96h-3.98v3.09C3.515 21.3 7.565 24 12.255 24z"/><path fill="#FBBC05" d="M5.525 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62h-3.98a11.86 11.86 0 0 0 0 10.76l3.98-3.09z"/><path fill="#EA4335" d="M12.255 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C18.205 1.19 15.495 0 12.255 0c-4.69 0-8.74 2.7-10.71 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"/></svg>
           <span>Continue with Google</span>
@@ -662,9 +792,7 @@
             <label for="loginPassword">Admin password</label>
             <input type="password" id="loginPassword" required autocomplete="current-password" placeholder="Enter password" />
           </div>
-          <div class="modal-footer">
-            <button class="btn-primary-pill btn-full" id="loginSubmitBtn" type="submit">Sign in</button>
-          </div>
+          <button class="btn-primary-pill btn-full" id="loginSubmitBtn" type="submit" style="margin-top:12px;">Sign in</button>
         </form>
       </div>
     </div>
@@ -672,6 +800,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=5"></script>
+  <script src="/static/app.js?v=7"></script>
 </body>
 </html>
