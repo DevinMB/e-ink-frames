@@ -188,6 +188,24 @@ pub struct FrameNoteRow {
     pub comments: Vec<NoteCommentRow>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InviteLinkRow {
+    pub id: String,
+    pub token: String,
+    pub label: String,
+    pub circle_id: Option<String>,
+    pub circle_name: Option<String>,
+    pub frame_id: Option<String>,
+    pub frame_name: Option<String>,
+    pub frame_role: String,
+    pub social_enabled: bool,
+    pub max_uses: i64,
+    pub use_count: i64,
+    pub expires_at: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+}
+
 pub fn utc_now_iso() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
@@ -484,6 +502,21 @@ impl Database {
 
             CREATE INDEX IF NOT EXISTS idx_comments_note_created
                 ON note_comments(note_id, created_at ASC);
+
+            CREATE TABLE IF NOT EXISTS invite_links (
+                id TEXT PRIMARY KEY,
+                token TEXT UNIQUE NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                circle_id TEXT REFERENCES circles(id) ON DELETE SET NULL,
+                frame_id TEXT REFERENCES frames(id) ON DELETE SET NULL,
+                frame_role TEXT NOT NULL DEFAULT 'editor',
+                social_enabled INTEGER NOT NULL DEFAULT 1,
+                max_uses INTEGER NOT NULL DEFAULT 1,
+                use_count INTEGER NOT NULL DEFAULT 0,
+                expires_at TEXT,
+                created_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
             "#,
         )
         .map_err(|e| format!("Schema init error: {e}"))?;
@@ -2291,5 +2324,196 @@ impl Database {
             body: clean,
             created_at: now,
         })
+    }
+
+    // ---------- Admin Invite Links (Closed-Door Invite-Only Signup) ----------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_invite_link(
+        &self,
+        label: &str,
+        circle_id: Option<&str>,
+        frame_id: Option<&str>,
+        frame_role: &str,
+        social_enabled: bool,
+        max_uses: i64,
+        expires_days: Option<i64>,
+        created_by: &str,
+    ) -> Result<InviteLinkRow, String> {
+        let id = Uuid::new_v4().to_string();
+        let token = crypto::random_token_urlsafe(18);
+        let now = utc_now_iso();
+        let clean_label: String = label.trim().chars().take(60).collect();
+        let clean_role = if frame_role == "viewer" { "viewer" } else { "editor" };
+        let clean_uses = max_uses.clamp(1, 100);
+        let expires_at = expires_days.and_then(|d| {
+            if d <= 0 {
+                None
+            } else {
+                Some(
+                    (Utc::now() + chrono::Duration::days(d.min(365)))
+                        .format("%Y-%m-%dT%H:%M:%SZ")
+                        .to_string(),
+                )
+            }
+        });
+        let cid = circle_id.filter(|s| !s.trim().is_empty());
+        let fid = frame_id.filter(|s| !s.trim().is_empty());
+
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute(
+                "INSERT INTO invite_links (id, token, label, circle_id, frame_id, frame_role, social_enabled, max_uses, use_count, expires_at, created_by, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11)",
+                params![
+                    id,
+                    token,
+                    clean_label,
+                    cid,
+                    fid,
+                    clean_role,
+                    if social_enabled { 1 } else { 0 },
+                    clean_uses,
+                    expires_at,
+                    created_by,
+                    now
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        self.list_invite_links()?
+            .into_iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| "Created invite missing".to_string())
+    }
+
+    pub fn list_invite_links(&self) -> Result<Vec<InviteLinkRow>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT i.id, i.token, i.label, i.circle_id, c.name AS circle_name,
+                        i.frame_id, f.name AS frame_name, i.frame_role, i.social_enabled,
+                        i.max_uses, i.use_count, i.expires_at, i.created_by, i.created_at
+                 FROM invite_links i
+                 LEFT JOIN circles c ON c.id = i.circle_id
+                 LEFT JOIN frames f ON f.id = i.frame_id
+                 ORDER BY i.created_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(InviteLinkRow {
+                    id: r.get(0)?,
+                    token: r.get(1)?,
+                    label: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    circle_id: r.get(3)?,
+                    circle_name: r.get(4)?,
+                    frame_id: r.get(5)?,
+                    frame_name: r.get(6)?,
+                    frame_role: r.get::<_, Option<String>>(7)?.unwrap_or_else(|| "editor".to_string()),
+                    social_enabled: r.get::<_, i64>(8)? != 0,
+                    max_uses: r.get(9)?,
+                    use_count: r.get(10)?,
+                    expires_at: r.get(11)?,
+                    created_by: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
+                    created_at: r.get(13)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_valid_invite_by_token(&self, token: &str) -> Result<Option<InviteLinkRow>, String> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let all = self.list_invite_links()?;
+        let now = Utc::now();
+        for inv in all {
+            if crypto::constant_time_eq(inv.token.as_bytes(), trimmed.as_bytes()) {
+                if inv.use_count >= inv.max_uses {
+                    return Ok(None);
+                }
+                if let Some(ref exp) = inv.expires_at {
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(exp) {
+                        if dt.with_timezone(&Utc) <= now {
+                            return Ok(None);
+                        }
+                    }
+                }
+                return Ok(Some(inv));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Atomically consume 1 use of an invite link and apply its Circle, Frame, and Social policy to the user.
+    pub fn consume_invite_for_user(&self, invite_id: &str, user_id: &str) -> Result<bool, String> {
+        let now = utc_now_iso();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let row: Option<(Option<String>, Option<String>, String, i64, Option<String>)> = conn
+            .query_row(
+                "SELECT circle_id, frame_id, frame_role, social_enabled, expires_at
+                 FROM invite_links WHERE id = ?1 AND use_count < max_uses",
+                params![invite_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((circle_id, frame_id, frame_role, social_enabled, expires_at)) = row else {
+            return Ok(false);
+        };
+        if let Some(ref exp) = expires_at {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(exp) {
+                if dt.with_timezone(&Utc) <= Utc::now() {
+                    return Ok(false);
+                }
+            }
+        }
+        let updated = conn
+            .execute(
+                "UPDATE invite_links SET use_count = use_count + 1 WHERE id = ?1 AND use_count < max_uses",
+                params![invite_id],
+            )
+            .map_err(|e| e.to_string())?;
+        if updated == 0 {
+            return Ok(false);
+        }
+
+        conn.execute(
+            "UPDATE users SET social_enabled = ?1 WHERE id = ?2",
+            params![social_enabled, user_id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        if let Some(cid) = circle_id {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO user_circles (user_id, circle_id, created_at) VALUES (?1, ?2, ?3)",
+                params![user_id, cid, now],
+            );
+        }
+        if let Some(fid) = frame_id {
+            let r = if frame_role == "viewer" { "viewer" } else { "editor" };
+            let _ = conn.execute(
+                "INSERT INTO frame_memberships (frame_id, user_id, role, granted_by, created_at)
+                 VALUES (?1, ?2, ?3, 'invite-link', ?4)
+                 ON CONFLICT(frame_id, user_id) DO UPDATE SET role = excluded.role",
+                params![fid, user_id, r, now],
+            );
+        }
+        Ok(true)
+    }
+
+    pub fn delete_invite_link(&self, invite_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let n = conn
+            .execute("DELETE FROM invite_links WHERE id = ?1", params![invite_id])
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
     }
 }

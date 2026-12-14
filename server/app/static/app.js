@@ -216,8 +216,24 @@ async function initAuthAndLoad() {
     applyRoleVisibility();
 
     const params = new URLSearchParams(window.location.search);
-    if (params.get("auth_error")) {
-      toast(`Sign-in error: ${params.get("auth_error")}`);
+    const banner = $("#signinBanner");
+    if (params.get("invite") === "1" && banner) {
+      banner.textContent = "You've been invited to FrameHub — click Continue with Google below to accept your invite.";
+      banner.classList.remove("hidden");
+      window.history.replaceState({}, "", "/");
+    } else if (params.get("auth_error")) {
+      const code = params.get("auth_error");
+      const msg =
+        code === "invite_required"
+          ? "FrameHub is invite-only. Ask the administrator for a personal invite link."
+          : code === "invite_invalid"
+            ? "This invite link is expired, revoked, or has already been used."
+            : `Sign-in error: ${code}`;
+      if (banner) {
+        banner.textContent = msg;
+        banner.classList.remove("hidden");
+      }
+      toast(msg);
       window.history.replaceState({}, "", "/");
     }
 
@@ -1441,6 +1457,7 @@ async function refreshAdminConsole() {
     renderAdminKpis(data.stats);
     renderAdminFleet(data.frames);
     renderAdminUsers(data.users, data.frames, data.circles || []);
+    renderAdminInvites(data.invites || [], data.circles || [], data.frames || []);
     renderAdminCircles(data.circles || []);
     renderAdminPresets(data.wifi_presets);
   } catch (err) {
@@ -1657,6 +1674,82 @@ function renderAdminUsers(users, frames, circles = []) {
   }
 }
 
+function renderAdminInvites(invites, circles, frames) {
+  const cSel = $("#invLinkCircle");
+  if (cSel) {
+    const prev = cSel.value;
+    cSel.innerHTML = `<option value="">No Circle (isolated)</option>`;
+    for (const c of circles) {
+      const o = document.createElement("option");
+      o.value = c.id;
+      o.textContent = `Circle: ${c.name}`;
+      cSel.appendChild(o);
+    }
+    if (prev) cSel.value = prev;
+  }
+  const fSel = $("#invLinkFrame");
+  if (fSel) {
+    const prev = fSel.value;
+    fSel.innerHTML = `<option value="">No preset frame (user adopts)</option>`;
+    for (const f of frames) {
+      const o = document.createElement("option");
+      o.value = f.id;
+      o.textContent = `Frame: ${f.name}`;
+      fSel.appendChild(o);
+    }
+    if (prev) fSel.value = prev;
+  }
+
+  const wrap = $("#adminInvitesList");
+  if (!wrap) return;
+  wrap.innerHTML = "";
+  if (!invites.length) {
+    wrap.innerHTML = `<p class="field-hint">No invite links yet. Generate one above to invite family or friends.</p>`;
+    return;
+  }
+  for (const inv of invites) {
+    const usedUp = inv.use_count >= inv.max_uses;
+    const expStr = inv.expires_at
+      ? `Expires ${new Date(inv.expires_at).toLocaleDateString()}`
+      : "No expiry";
+    const meta = [
+      inv.circle_name ? `Circle: ${inv.circle_name}` : "No Circle",
+      inv.frame_name ? `Frame: ${inv.frame_name}` : "Adopt own frame",
+      inv.social_enabled ? "Social ON" : "Social OFF",
+      `${inv.use_count}/${inv.max_uses} used`,
+      expStr,
+    ].join(" · ");
+
+    const card = document.createElement("div");
+    card.className = "admin-user-card";
+    card.innerHTML = `
+      <div class="admin-user-top">
+        <div>
+          <strong class="inv-lbl"></strong>
+          ${usedUp ? ` <span class="nsfw-badge" style="margin-left:6px;">Used</span>` : ""}
+          <div class="field-hint inv-meta" style="margin:3px 0 0"></div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button type="button" class="btn-secondary btn-sm inv-copy" ${usedUp ? "disabled" : ""}>Copy link</button>
+          <button type="button" class="btn-danger-ghost btn-sm inv-del">Revoke</button>
+        </div>
+      </div>
+    `;
+    card.querySelector(".inv-lbl").textContent = inv.label || "Invite Link";
+    card.querySelector(".inv-meta").textContent = meta;
+    card.querySelector(".inv-copy").addEventListener("click", () => {
+      navigator.clipboard.writeText(inv.url);
+      toast(`Copied invite link for "${inv.label || "FrameHub"}"`);
+    });
+    card.querySelector(".inv-del").addEventListener("click", async () => {
+      await api(`/api/admin/invites/${inv.id}`, { method: "DELETE" });
+      toast("Invite link revoked");
+      await refreshAdminConsole();
+    });
+    wrap.appendChild(card);
+  }
+}
+
 function renderAdminCircles(circles) {
   const wrap = $("#adminCirclesList");
   if (!wrap) return;
@@ -1759,9 +1852,37 @@ function bindEvents() {
       $$("[data-admin-tab]").forEach((b) => b.classList.toggle("active", b === btn));
       $("#adminTabFleet").classList.toggle("hidden", tab !== "fleet");
       $("#adminTabUsers").classList.toggle("hidden", tab !== "users");
+      $("#adminTabInvites").classList.toggle("hidden", tab !== "invites");
       $("#adminTabCircles").classList.toggle("hidden", tab !== "circles");
       $("#adminTabWifi").classList.toggle("hidden", tab !== "wifi");
     });
+  });
+  $("#adminInviteLinkForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api("/api/admin/invites", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          label: $("#invLinkLabel").value.trim(),
+          circle_id: $("#invLinkCircle").value || null,
+          frame_id: $("#invLinkFrame").value || null,
+          social_enabled: $("#invLinkSocial").checked,
+          max_uses: parseInt($("#invLinkUses").value, 10) || 1,
+          expires_days: parseInt($("#invLinkExpires").value, 10) || null,
+        }),
+      });
+      $("#invLinkLabel").value = "";
+      try {
+        await navigator.clipboard.writeText(res.url);
+        toast("Invite link generated & copied to clipboard!");
+      } catch (_) {
+        toast("Invite link generated!");
+      }
+      await refreshAdminConsole();
+    } catch (err) {
+      toast(err.message);
+    }
   });
   $("#adminCircleForm").addEventListener("submit", async (e) => {
     e.preventDefault();

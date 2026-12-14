@@ -352,6 +352,41 @@ pub async fn auth_status(
     }))
 }
 
+pub async fn auth_invite_landing(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    let valid = state
+        .db
+        .get_valid_invite_by_token(&token)
+        .map_err(db_err)?;
+    let Some(inv) = valid else {
+        return Ok(Redirect::temporary("/?auth_error=invite_invalid").into_response());
+    };
+    let signed = auth::sign_payload(
+        &state.cfg,
+        &json!({
+            "token": inv.token,
+            "label": inv.label,
+            "exp": auth::now_unix() + auth::INVITE_TTL_SECS,
+        }),
+    );
+    let secure = security::is_https(&headers, &state.cfg.public_base_url());
+    let mut resp = Redirect::temporary("/?invite=1").into_response();
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&auth::format_cookie(
+            auth::INVITE_COOKIE,
+            &signed,
+            auth::INVITE_TTL_SECS,
+            secure,
+        ))
+        .unwrap(),
+    );
+    Ok(resp)
+}
+
 pub async fn auth_google_start(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -359,7 +394,11 @@ pub async fn auth_google_start(
     if !state.cfg.google_enabled() {
         return Err(err(StatusCode::SERVICE_UNAVAILABLE, "Google SSO is not configured"));
     }
-    let (url, oauth_cookie) = auth::build_google_authorize_request(&headers, &state.cfg);
+    let invite_token = auth::get_cookie(&headers, auth::INVITE_COOKIE)
+        .and_then(|c| auth::verify_payload(&state.cfg, &c))
+        .and_then(|v| v.get("token").and_then(|t| t.as_str()).map(|s| s.to_string()));
+    let (url, oauth_cookie) =
+        auth::build_google_authorize_request(&headers, &state.cfg, invite_token.as_deref());
     let secure = security::is_https(&headers, &state.cfg.public_base_url());
     let mut resp = Redirect::temporary(&url).into_response();
     resp.headers_mut().append(
@@ -421,6 +460,40 @@ pub async fn auth_google_callback(
 
     let email = profile.email.unwrap_or_default().trim().to_lowercase();
     let is_admin = state.cfg.admin_emails().contains(&email);
+    let existing_user = state.db.get_user_by_email(&email).map_err(db_err)?;
+
+    // Check for a valid admin-issued invite token (from OAuth cookie or invite cookie)
+    let invite_token = cookie_data
+        .get("invite")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            auth::get_cookie(&headers, auth::INVITE_COOKIE)
+                .and_then(|c| auth::verify_payload(&state.cfg, &c))
+                .and_then(|v| v.get("token").and_then(|t| t.as_str()).map(|s| s.to_string()))
+        });
+
+    let valid_invite = match invite_token.as_deref() {
+        Some(tok) => state.db.get_valid_invite_by_token(tok).map_err(db_err)?,
+        None => None,
+    };
+
+    // Closed-door invite-only gate: reject unknown users without an admin invite or pre-invited account
+    if !is_admin && existing_user.is_none() && valid_invite.is_none() {
+        let secure = security::is_https(&headers, &state.cfg.public_base_url());
+        let mut resp = Redirect::temporary("/?auth_error=invite_required").into_response();
+        resp.headers_mut().append(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&auth::clear_cookie(auth::OAUTH_COOKIE, secure)).unwrap(),
+        );
+        resp.headers_mut().append(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&auth::clear_cookie(auth::INVITE_COOKIE, secure)).unwrap(),
+        );
+        return Ok(resp);
+    }
+
     let user = state
         .db
         .upsert_google_user(
@@ -436,12 +509,21 @@ pub async fn auth_google_callback(
         return Err(err(StatusCode::FORBIDDEN, "Account has been disabled by an administrator"));
     }
 
+    // Apply Circle, optional Frame, and Social policy from the invite link (and burn 1 use)
+    if let Some(inv) = valid_invite {
+        let _ = state.db.consume_invite_for_user(&inv.id, &user.id);
+    }
+
     let sess = auth::create_session_cookie(&state.cfg, &user.id);
     let secure = security::is_https(&headers, &state.cfg.public_base_url());
     let mut resp = Redirect::temporary("/").into_response();
     resp.headers_mut().append(
         header::SET_COOKIE,
         HeaderValue::from_str(&auth::clear_cookie(auth::OAUTH_COOKIE, secure)).unwrap(),
+    );
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&auth::clear_cookie(auth::INVITE_COOKIE, secure)).unwrap(),
     );
     resp.headers_mut().append(
         header::SET_COOKIE,
@@ -868,6 +950,19 @@ pub async fn api_admin_overview(
     let users = state.db.list_users_with_memberships().map_err(db_err)?;
     let presets = state.db.list_wifi_presets().map_err(db_err)?;
     let circles = state.db.list_circles().map_err(db_err)?;
+    let invites = state.db.list_invite_links().map_err(db_err)?;
+    let base = auth::request_base_url(&headers, &state.cfg);
+    let invites_json: Vec<Value> = invites
+        .into_iter()
+        .map(|inv| {
+            let url = format!("{base}/invite/{}", inv.token);
+            let mut v = serde_json::to_value(&inv).unwrap_or(json!({}));
+            if let Some(m) = v.as_object_mut() {
+                m.insert("url".to_string(), json!(url));
+            }
+            v
+        })
+        .collect();
     let now = Utc::now();
 
     let mut online_count = 0i64;
@@ -913,8 +1008,91 @@ pub async fn api_admin_overview(
         "frames": serialized_frames,
         "users": users,
         "circles": circles,
+        "invites": invites_json,
         "wifi_presets": presets,
     })))
+}
+
+#[derive(Deserialize)]
+pub struct InviteCreateIn {
+    #[serde(default)]
+    pub label: String,
+    pub circle_id: Option<String>,
+    pub frame_id: Option<String>,
+    #[serde(default = "default_editor")]
+    pub frame_role: String,
+    #[serde(default = "default_true")]
+    pub social_enabled: bool,
+    #[serde(default = "default_one")]
+    pub max_uses: i64,
+    pub expires_days: Option<i64>,
+}
+
+fn default_one() -> i64 {
+    1
+}
+
+pub async fn api_admin_list_invites(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let base = auth::request_base_url(&headers, &state.cfg);
+    let list: Vec<Value> = state
+        .db
+        .list_invite_links()
+        .map_err(db_err)?
+        .into_iter()
+        .map(|inv| {
+            let url = format!("{base}/invite/{}", inv.token);
+            let mut v = serde_json::to_value(&inv).unwrap_or(json!({}));
+            if let Some(m) = v.as_object_mut() {
+                m.insert("url".to_string(), json!(url));
+            }
+            v
+        })
+        .collect();
+    Ok(Json(json!({ "invites": list })))
+}
+
+pub async fn api_admin_create_invite(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<InviteCreateIn>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let inv = state
+        .db
+        .create_invite_link(
+            &body.label,
+            body.circle_id.as_deref(),
+            body.frame_id.as_deref(),
+            &body.frame_role,
+            body.social_enabled,
+            body.max_uses,
+            body.expires_days,
+            &admin.email,
+        )
+        .map_err(db_err)?;
+    let base = auth::request_base_url(&headers, &state.cfg);
+    let url = format!("{base}/invite/{}", inv.token);
+    let mut v = serde_json::to_value(&inv).unwrap_or(json!({}));
+    if let Some(m) = v.as_object_mut() {
+        m.insert("url".to_string(), json!(url));
+    }
+    Ok((StatusCode::CREATED, Json(json!({ "invite": v, "url": url }))))
+}
+
+pub async fn api_admin_delete_invite(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(invite_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if !state.db.delete_invite_link(&invite_id).map_err(db_err)? {
+        return Err(err(StatusCode::NOT_FOUND, "Invite link not found"));
+    }
+    Ok(Json(json!({ "status": "deleted" })))
 }
 
 pub async fn api_admin_list_circles(
