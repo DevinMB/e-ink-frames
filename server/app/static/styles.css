@@ -2648,7 +2648,7 @@ html, body {
   .stage-actions {
     width: 100%;
     gap: 6px;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
   }
 
   .stage-actions .segmented {
@@ -3377,8 +3377,8 @@ body.diary-active .admin-body {
 
 .home-friend-foot {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
+  align-items: stretch;
   gap: 8px;
   margin-top: auto;
 }
@@ -3501,4 +3501,274 @@ body.diary-active .admin-body {
   align-items: center;
   gap: 6px;
   margin-left: auto;
+}
+
+/* ---------- Privacy, Guest Mode, Frame Members & Temporary Friend Drops ---------- */
+
+.guest-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--bg-subtle);
+  color: var(--ink);
+  border: 1px solid var(--border-strong);
+}
+
+.btn-secondary.btn-guest-active {
+  background: var(--ink);
+  color: #fff;
+  border-color: var(--ink);
+}
+
+.btn-secondary.btn-guest-active:hover {
+  background: #1f2937;
+}
+
+.privacy-callout {
+  background: var(--bg-rail);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+  margin-bottom: 14px;
+}
+
+.privacy-callout strong {
+  color: var(--ink);
+}
+
+.pending-drops-section {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  padding: 16px;
+  margin-bottom: 20px;
+  box-shadow: var(--shadow-sm);
+}
+
+.pending-drops-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.pending-drops-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.pending-drops-sub {
+  margin: 3px 0 0;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.pending-drops-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 12px;
+}
+
+.pending-drop-card {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  background: var(--bg-rail);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px;
+}
+
+.pending-drop-thumb {
+  width: 84px;
+  height: 54px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+
+.pending-drop-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.pending-drop-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.pending-drop-caption {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pending-drop-meta {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  margin-top: 2px;
+}
+
+.pending-drop-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.photo-origin-badge {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(17, 24, 39, 0.82);
+  color: #fff;
+  backdrop-filter: blur(6px);
+  max-width: calc(100% - 16px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.photo-sensitive-tag {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  color: var(--ink-muted);
+  border: 1px solid var(--border);
+  margin-left: 6px;
+  vertical-align: middle;
+}
+
+.home-tile-pending {
+  margin-top: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 5px 9px;
+  display: inline-block;
+}
+
+.home-friend-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.home-friend-actions > button {
+  flex: 1 1 0;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+.frame-members-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0 10px;
+}
+
+.frame-member-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-surface);
+  font-size: 12.5px;
+}
+
+.frame-member-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.frame-member-name {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.frame-member-email {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.frame-member-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.member-role-pill {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: capitalize;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--ink-muted);
+}
+
+.member-add-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.member-add-row select {
+  flex: 1;
+  min-width: 0;
+}
+
+.member-add-row #addMemberRole {
+  flex: 0 0 96px;
+}
+
+@media (max-width: 600px) {
+  .pending-drop-card {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .pending-drop-thumb {
+    width: 100%;
+    height: 130px;
+  }
+
+  .member-add-row {
+    flex-wrap: wrap;
+  }
+
+  .member-add-row #addMemberRole {
+    flex: 1 1 110px;
+  }
 }

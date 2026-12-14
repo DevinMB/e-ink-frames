@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=21" />
+  <link rel="stylesheet" href="/static/styles.css?v=22" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -168,6 +168,7 @@
           <div class="stage-kicker-row">
             <span class="stage-kicker" id="frameSubtitle">Loading frame...</span>
             <span class="display-badge hidden" id="frameDisplayBadge">7.3" Spectra 6</span>
+            <span class="guest-badge hidden" id="frameGuestBadge">Guest Mode</span>
             <span class="nsfw-badge hidden" id="frameNsfwBadge">18+ NSFW</span>
           </div>
           <div class="stage-title-row" id="titleDisplayRow">
@@ -189,6 +190,9 @@
             <button class="seg-btn active" data-view="eink" type="button">E-Ink</button>
             <button class="seg-btn" data-view="original" type="button">Original</button>
           </div>
+          <button class="btn-secondary hidden" id="toggleGuestModeBtn" type="button">
+            Guest Mode
+          </button>
           <button class="btn-secondary hidden" id="toggleNsfwRevealBtn" type="button">
             Reveal NSFW
           </button>
@@ -224,6 +228,18 @@
         <button class="btn-primary-pill btn-lg" id="emptyUploadBtn" type="button">
           Upload your first photo
         </button>
+      </section>
+
+      <!-- Pending Friend Photo Drops (Approval Queue) -->
+      <section class="pending-drops-section hidden" id="pendingDropsSection">
+        <div class="pending-drops-head">
+          <div>
+            <h2 class="pending-drops-title">Waiting for your approval</h2>
+            <p class="pending-drops-sub">Temporary photos sent by friends — hidden from your e-ink frame until you approve.</p>
+          </div>
+          <span class="home-tile-count" id="pendingDropsCount">0 pending</span>
+        </div>
+        <div class="pending-drops-grid" id="pendingDropsGrid"></div>
       </section>
 
       <!-- Photo Grid -->
@@ -286,6 +302,10 @@
           <label>Send batch to frame albums</label>
           <div class="frame-checkboxes" id="batchFrameCheckboxes"></div>
         </div>
+        <label class="checkbox-inline" style="margin-top:8px;">
+          <input type="checkbox" id="batchSensitiveCheckbox" />
+          <span>Mark batch as sensitive (blur in web &amp; hide in Guest Mode)</span>
+        </label>
         <div class="batch-progress hidden" id="batchProgressWrap">
           <div class="storage-row">
             <span id="batchProgressLabel">Uploading...</span>
@@ -369,6 +389,16 @@
             <input type="text" id="captionInput" placeholder="Weekend hike in the mountains..." maxlength="140" />
           </div>
 
+          <div class="form-group hidden" id="friendDropDurationGroup">
+            <label for="friendDropDuration">Show on their frame for</label>
+            <select id="friendDropDuration">
+              <option value="24" selected>24 hours</option>
+              <option value="72">3 days</option>
+              <option value="168">7 days</option>
+            </select>
+            <p class="field-hint" id="friendDropPrivacyHint">Write-only drop — their existing photos stay completely private.</p>
+          </div>
+
           <div class="form-group" id="uploadTargetsGroup">
             <label>Send to frame albums</label>
             <div class="frame-checkboxes" id="frameCheckboxes"></div>
@@ -377,6 +407,10 @@
           <label class="checkbox-inline" id="pinImmediateLabel">
             <input type="checkbox" id="pinImmediateCheckbox" />
             <span>Pin to show first on next wakeup</span>
+          </label>
+          <label class="checkbox-inline" id="sensitivePhotoLabel">
+            <input type="checkbox" id="sensitivePhotoCheckbox" />
+            <span>Mark as sensitive (blur in web &amp; hide in Guest Mode)</span>
           </label>
         </div>
       </div>
@@ -411,6 +445,7 @@
           <button class="seg-btn" id="lbOrigBtn" type="button">Original</button>
         </div>
         <div class="lightbox-actions">
+          <button class="btn-secondary hidden" id="lbKeepBtn" type="button">Keep permanently</button>
           <button class="btn-secondary" id="lbEditBtn" type="button">Edit / Reframe</button>
           <button class="btn-secondary" id="lbPinBtn" type="button">Pin next</button>
           <button class="btn-danger" id="lbDeleteBtn" type="button">Delete</button>
@@ -494,6 +529,9 @@
       </div>
 
       <form id="settingsForm" class="drawer-body">
+        <div class="privacy-callout">
+          <strong>Private by default</strong> — Only members listed on this frame can browse its photos. Friends can never view your album.
+        </div>
         <div class="form-group">
           <label for="setFrameName">Frame name</label>
           <input type="text" id="setFrameName" required maxlength="60" />
@@ -531,13 +569,39 @@
           <span>Shuffle cached photos offline</span>
         </label>
         <label class="checkbox-inline">
+          <input type="checkbox" id="setGuestMode" />
+          <span>Guest Mode — hide sensitive photos from the e-ink display</span>
+        </label>
+        <label class="checkbox-inline">
           <input type="checkbox" id="setAllowFriendNotes" />
           <span>Allow accepted friends to post board notes on this frame</span>
         </label>
-        <label class="checkbox-inline admin-only">
+        <div class="form-group owner-only" style="margin-top:8px;">
+          <label for="setFriendPhotoMode">Friend photo drops (write-only &amp; temporary)</label>
+          <select id="setFriendPhotoMode">
+            <option value="off">Off — only frame members can add photos</option>
+            <option value="approve">Require my approval before displaying (recommended)</option>
+            <option value="auto">Auto-display briefly on frame</option>
+          </select>
+        </div>
+        <label class="checkbox-inline owner-only">
           <input type="checkbox" id="setIsNsfw" />
           <span>Tag frame as NSFW (18+) — blurs previews until revealed &amp; hides from friend lists</span>
         </label>
+
+        <div class="pairing-box owner-only" id="frameMembersBox" style="margin-top:14px;">
+          <div class="pairing-title">Frame Members (Shared Album Access)</div>
+          <p class="field-hint">Co-editors can upload and manage photos on this frame. Only people in your Privacy Circle can be added.</p>
+          <div id="frameMembersList" class="frame-members-list"></div>
+          <div class="member-add-row" id="memberAddRow">
+            <select id="addMemberSelect" aria-label="Select circle member"></select>
+            <select id="addMemberRole" aria-label="Member role">
+              <option value="editor">Editor</option>
+              <option value="viewer">Viewer</option>
+            </select>
+            <button class="btn-secondary btn-sm" id="addMemberBtn" type="button">Add</button>
+          </div>
+        </div>
 
         <hr class="divider" />
 
@@ -571,9 +635,9 @@
           <p class="field-hint">Frames auto-update safely over HTTPS with SHA-256 verification and A/B rollback when plugged in or battery ≥ 40%.</p>
         </div>
 
-        <hr class="divider admin-only" />
+        <hr class="divider owner-only" />
 
-        <div class="pairing-box admin-only" id="pairingBox">
+        <div class="pairing-box owner-only" id="pairingBox">
           <div class="pairing-title">Device Sync Credentials</div>
           <div class="form-group">
             <label>Manifest URL</label>
@@ -593,7 +657,7 @@
         </div>
 
         <div class="drawer-footer">
-          <button class="btn-danger-ghost admin-only" id="deleteFrameBtn" type="button">Delete frame</button>
+          <button class="btn-danger-ghost owner-only" id="deleteFrameBtn" type="button">Delete frame</button>
           <button class="btn-primary-pill" type="submit">Save changes</button>
         </div>
       </form>
@@ -1095,6 +1159,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=21"></script>
+  <script src="/static/app.js?v=22"></script>
 </body>
 </html>

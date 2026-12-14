@@ -73,16 +73,34 @@ fn safe_unlink(media_dir: &StdPath, rel: &str) {
     }
 }
 
-fn serialize_frame(f: &FrameRow, is_admin: bool, user_role_override: Option<&str>) -> Value {
+fn purge_expired_and_unlink(state: &AppState, frame_id: &str) {
+    if let Ok(expired) = state.db.purge_expired_photos(frame_id) {
+        for p in expired {
+            for rel in [&p.original_rel, &p.preview_rel, &p.bin_rel, &p.gz_rel] {
+                safe_unlink(&state.cfg.media_dir, rel);
+            }
+        }
+    }
+}
+
+fn serialize_frame(
+    f: &FrameRow,
+    include_admin_secrets: bool,
+    include_cover: bool,
+    user_role_override: Option<&str>,
+) -> Value {
     let prof = displays::get_profile(Some(&f.display_profile));
-    let cover_url = f
-        .cover_preview_rel
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("/media/{s}"));
+    let cover_url = if include_cover {
+        f.cover_preview_rel
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("/media/{s}"))
+    } else {
+        None
+    };
     let eff_role = user_role_override
         .or(f.user_role.as_deref())
-        .unwrap_or(if is_admin { "admin" } else { "editor" });
+        .unwrap_or(if include_admin_secrets { "admin" } else { "editor" });
 
     let mut obj = json!({
         "id": f.id,
@@ -111,6 +129,9 @@ fn serialize_frame(f: &FrameRow, is_admin: bool, user_role_override: Option<&str
         "display_height": prof.height,
         "allow_friend_notes": f.allow_friend_notes,
         "is_nsfw": f.is_nsfw,
+        "guest_mode": f.guest_mode,
+        "friend_photo_mode": f.friend_photo_mode,
+        "pending_friend_photos": f.pending_friend_photos,
         "latest_firmware_version": FIRMWARE_VERSION,
         "user_role": eff_role,
         "photo_count": f.photo_count,
@@ -124,9 +145,13 @@ fn serialize_frame(f: &FrameRow, is_admin: bool, user_role_override: Option<&str
         "created_at": f.created_at,
     });
 
-    if is_admin {
+    if eff_role == "owner" || eff_role == "admin" || include_admin_secrets {
         if let Some(m) = obj.as_object_mut() {
             m.insert("token".to_string(), json!(f.token));
+        }
+    }
+    if include_admin_secrets {
+        if let Some(m) = obj.as_object_mut() {
             m.insert("adoption_code".to_string(), json!(f.adoption_code));
         }
     }
@@ -151,6 +176,11 @@ fn serialize_photo(p: &PhotoRow) -> Value {
         "bytes_raw": p.bytes_raw,
         "bytes_gz": p.bytes_gz,
         "pinned": p.pinned,
+        "is_sensitive": p.is_sensitive,
+        "approval_status": p.approval_status,
+        "sender_user_id": p.sender_user_id,
+        "sender_name": p.sender_name,
+        "expires_at": p.expires_at,
         "created_at": p.created_at,
         "original_url": format!("/media/{}", p.original_rel),
         "preview_url": prev,
@@ -640,14 +670,14 @@ pub async fn api_list_frames(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
-    let is_admin = user.is_admin();
+    let local_mode = user.id == "local-admin";
     let frames = state
         .db
-        .list_frames(Some(&user.id), is_admin)
+        .list_frames(Some(&user.id), local_mode)
         .map_err(db_err)?;
     let serialized: Vec<Value> = frames
         .iter()
-        .map(|f| serialize_frame(f, is_admin, None))
+        .map(|f| serialize_frame(f, local_mode || user.is_admin(), true, None))
         .collect();
     Ok(Json(json!({ "frames": serialized })))
 }
@@ -689,7 +719,7 @@ pub async fn api_create_frame(
     headers: HeaderMap,
     Json(body): Json<FrameCreateIn>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
     let name = body.name.trim();
     if name.is_empty() || name.len() > 60 {
         return Err(err(StatusCode::BAD_REQUEST, "Frame name must be 1..60 chars"));
@@ -707,9 +737,17 @@ pub async fn api_create_frame(
             body.is_nsfw,
         )
         .map_err(db_err)?;
+    // If creating a personal (non-adoptable) frame, grant the creator explicit owner membership.
+    // Adoptable frames stay unowned until the recipient claims them (preserving recipient privacy).
+    let role_override = if !body.adoptable && admin.id != "local-admin" {
+        let _ = state.db.grant_frame_owner(&frame.id, &admin.id, &admin.id);
+        "owner"
+    } else {
+        "admin"
+    };
     Ok((
         StatusCode::CREATED,
-        Json(json!({ "frame": serialize_frame(&frame, true, Some("admin")) })),
+        Json(json!({ "frame": serialize_frame(&frame, true, !body.adoptable, Some(role_override)) })),
     ))
 }
 
@@ -729,9 +767,8 @@ pub async fn api_adopt_frame(
         .adopt_frame_by_code(&body.code, &user.id)
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Invalid or already claimed adoption code"))?;
-    let is_admin = user.is_admin();
     Ok(Json(json!({
-        "frame": serialize_frame(&adopted, is_admin, Some(if is_admin { "admin" } else { "editor" }))
+        "frame": serialize_frame(&adopted, user.is_admin(), true, Some("owner"))
     })))
 }
 
@@ -746,6 +783,8 @@ pub struct FrameUpdateIn {
     pub allow_friend_notes: Option<bool>,
     pub display_profile: Option<String>,
     pub is_nsfw: Option<bool>,
+    pub guest_mode: Option<bool>,
+    pub friend_photo_mode: Option<String>,
     pub firmware_channel: Option<String>,
     #[serde(default)]
     pub rotate_token: bool,
@@ -763,15 +802,50 @@ pub async fn api_update_frame(
         .get_frame(&frame_id)
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
-    let eff_role =
-        auth::require_frame_access(&user, &frame_id, "editor", &state.db).map_err(from_auth_err)?;
-    let is_admin = eff_role == "admin";
 
-    if !is_admin && (body.rotate_token || body.firmware_channel.is_some() || body.is_nsfw.is_some())
+    let member_role = auth::require_frame_access(&user, &frame_id, "editor", &state.db);
+    let (eff_role, fleet_ops_only) = match member_role {
+        Ok(r) => (r, false),
+        Err(e) => {
+            // Non-member Admins may ONLY apply fleet-ops moderation (NSFW tag or OTA channel),
+            // never mutate a user's personal frame metadata, token, or privacy settings.
+            if user.is_admin() {
+                let only_fleet_ops = (body.is_nsfw.is_some() || body.firmware_channel.is_some())
+                    && body.name.is_none()
+                    && body.subtitle.is_none()
+                    && body.orientation.is_none()
+                    && body.refresh_hours.is_none()
+                    && body.shuffle.is_none()
+                    && body.allow_open_wifi.is_none()
+                    && body.allow_friend_notes.is_none()
+                    && body.display_profile.is_none()
+                    && body.guest_mode.is_none()
+                    && body.friend_photo_mode.is_none()
+                    && !body.rotate_token;
+                if only_fleet_ops {
+                    ("admin".to_string(), true)
+                } else {
+                    return Err(from_auth_err(e));
+                }
+            } else {
+                return Err(from_auth_err(e));
+            }
+        }
+    };
+
+    let is_owner_or_local = eff_role == "owner" || eff_role == "admin";
+    if !user.is_admin() && body.firmware_channel.is_some() {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Admin privileges required for firmware OTA channel",
+        ));
+    }
+    if !is_owner_or_local
+        && (body.rotate_token || body.is_nsfw.is_some() || body.friend_photo_mode.is_some())
     {
         return Err(err(
             StatusCode::FORBIDDEN,
-            "Admin privileges required for token/firmware/NSFW controls",
+            "Frame owner privileges required for NSFW, token, or friend photo settings",
         ));
     }
     if let Some(ref n) = body.name {
@@ -785,7 +859,7 @@ pub async fn api_update_frame(
         None
     };
 
-    let updated = state
+    let mut updated = state
         .db
         .update_frame(
             &frame_id,
@@ -805,8 +879,20 @@ pub async fn api_update_frame(
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
 
+    if body.guest_mode.is_some() || body.friend_photo_mode.is_some() {
+        updated = state
+            .db
+            .update_frame_privacy(
+                &frame_id,
+                body.guest_mode,
+                body.friend_photo_mode.as_deref(),
+            )
+            .map_err(db_err)?
+            .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    }
+
     Ok(Json(json!({
-        "frame": serialize_frame(&updated, is_admin, Some(&eff_role))
+        "frame": serialize_frame(&updated, user.is_admin(), !fleet_ops_only, Some(&eff_role))
     })))
 }
 
@@ -815,12 +901,15 @@ pub async fn api_delete_frame(
     headers: HeaderMap,
     Path(frame_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
     let _existing = state
         .db
         .get_frame(&frame_id)
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    if !user.is_admin() {
+        auth::require_frame_access(&user, &frame_id, "owner", &state.db).map_err(from_auth_err)?;
+    }
     let photos = state.db.delete_frame(&frame_id).map_err(db_err)?;
     for p in photos {
         for rel in [&p.original_rel, &p.preview_rel, &p.bin_rel, &p.gz_rel] {
@@ -828,6 +917,105 @@ pub async fn api_delete_frame(
         }
     }
     Ok(Json(json!({ "status": "deleted" })))
+}
+
+// ---------- Frame Owner Member Management (Within Privacy Circle) ----------
+
+pub async fn api_list_frame_members(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(frame_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if state.db.get_frame(&frame_id).map_err(db_err)?.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
+    }
+    let eff_role =
+        auth::require_frame_access(&user, &frame_id, "viewer", &state.db).map_err(from_auth_err)?;
+    let members = state.db.list_frame_members(&frame_id).map_err(db_err)?;
+    let eligible_peers = if eff_role == "owner" || eff_role == "admin" {
+        state
+            .db
+            .list_eligible_circle_peers(&user.id, &frame_id)
+            .map_err(db_err)?
+    } else {
+        Vec::new()
+    };
+    Ok(Json(json!({
+        "members": members,
+        "eligible_peers": eligible_peers,
+        "can_manage": eff_role == "owner" || eff_role == "admin",
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct FrameMemberUpsertIn {
+    pub user_id: String,
+    #[serde(default = "default_editor")]
+    pub role: String,
+}
+
+pub async fn api_add_frame_member(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(frame_id): Path<String>,
+    Json(body): Json<FrameMemberUpsertIn>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if state.db.get_frame(&frame_id).map_err(db_err)?.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
+    }
+    auth::require_frame_access(&user, &frame_id, "owner", &state.db).map_err(from_auth_err)?;
+    let role = match body.role.as_str() {
+        "viewer" => "viewer",
+        "owner" => "owner",
+        _ => "editor",
+    };
+    let ok = state
+        .db
+        .owner_upsert_frame_member(&frame_id, &user.id, &body.user_id, role)
+        .map_err(db_err)?;
+    if !ok {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "You can only add people who share a Privacy Circle with you",
+        ));
+    }
+    let members = state.db.list_frame_members(&frame_id).map_err(db_err)?;
+    let eligible_peers = state
+        .db
+        .list_eligible_circle_peers(&user.id, &frame_id)
+        .map_err(db_err)?;
+    Ok(Json(json!({
+        "members": members,
+        "eligible_peers": eligible_peers,
+    })))
+}
+
+pub async fn api_remove_frame_member(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((frame_id, target_user_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if state.db.get_frame(&frame_id).map_err(db_err)?.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
+    }
+    auth::require_frame_access(&user, &frame_id, "owner", &state.db).map_err(from_auth_err)?;
+    match state.db.owner_remove_frame_member(&frame_id, &target_user_id) {
+        Ok(true) => {}
+        Ok(false) => return Err(err(StatusCode::NOT_FOUND, "Member not found")),
+        Err(msg) => return Err(err(StatusCode::BAD_REQUEST, msg)),
+    }
+    let members = state.db.list_frame_members(&frame_id).map_err(db_err)?;
+    let eligible_peers = state
+        .db
+        .list_eligible_circle_peers(&user.id, &frame_id)
+        .map_err(db_err)?;
+    Ok(Json(json!({
+        "members": members,
+        "eligible_peers": eligible_peers,
+    })))
 }
 
 pub async fn api_get_frame_wifi(
@@ -890,7 +1078,7 @@ pub async fn api_put_frame_wifi(
         .set_frame_wifi(&frame_id, &items, body.allow_open_wifi)
         .map_err(db_err)?;
     Ok(Json(json!({
-        "frame": serialize_frame(&updated, eff_role == "admin", Some(&eff_role)),
+        "frame": serialize_frame(&updated, user.is_admin(), true, Some(&eff_role)),
         "networks": nets,
         "allow_open_wifi": updated.allow_open_wifi,
         "wifi_version": updated.wifi_version,
@@ -993,9 +1181,10 @@ pub async fn api_admin_overview(
         }
     }
 
+    // Zero snooping: Fleet Overview shows ops metadata only (no photo cover previews).
     let serialized_frames: Vec<Value> = frames
         .iter()
-        .map(|f| serialize_frame(f, true, Some("admin")))
+        .map(|f| serialize_frame(f, true, false, Some("admin")))
         .collect();
 
     Ok(Json(json!({
@@ -1616,7 +1805,7 @@ pub async fn api_admin_toggle_adoptable(
         .set_frame_adoptable(&frame_id, body.adoptable, body.regenerate)
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
-    Ok(Json(json!({ "frame": serialize_frame(&updated, true, Some("admin")) })))
+    Ok(Json(json!({ "frame": serialize_frame(&updated, true, false, Some("admin")) })))
 }
 
 // ---------- Segregated Friends, Board Notes & Comments ----------
@@ -1916,16 +2105,23 @@ pub async fn api_list_photos(
     Path(frame_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if state.db.get_frame(&frame_id).map_err(db_err)?.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
+    }
+    let eff_role =
+        auth::require_frame_access(&user, &frame_id, "viewer", &state.db).map_err(from_auth_err)?;
+    purge_expired_and_unlink(&state, &frame_id);
     let frame = state
         .db
         .get_frame(&frame_id)
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
-    let eff_role =
-        auth::require_frame_access(&user, &frame_id, "viewer", &state.db).map_err(from_auth_err)?;
-    let photos = state.db.list_photos(&frame_id).map_err(db_err)?;
+    let mut photos = state.db.list_photos(&frame_id).map_err(db_err)?;
+    if eff_role == "viewer" {
+        photos.retain(|p| p.approval_status != "pending");
+    }
     Ok(Json(json!({
-        "frame": serialize_frame(&frame, eff_role == "admin", Some(&eff_role)),
+        "frame": serialize_frame(&frame, user.is_admin(), true, Some(&eff_role)),
         "photos": photos.iter().map(serialize_photo).collect::<Vec<_>>(),
     })))
 }
@@ -2073,6 +2269,10 @@ pub async fn api_upload_photo(
         .get("pin_immediately")
         .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
         .unwrap_or(false);
+    let is_sensitive = fields
+        .get("is_sensitive")
+        .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
+        .unwrap_or(false);
     let base_opts = parse_opts(&fields);
     let orient = if base_opts.orientation == "portrait" {
         "portrait".to_string()
@@ -2154,6 +2354,11 @@ pub async fn api_upload_photo(
             bytes_raw: proc.eink_bin.len() as i64,
             bytes_gz: proc.eink_gz.len() as i64,
             pinned: pin_immediately,
+            is_sensitive,
+            approval_status: "approved".to_string(),
+            sender_user_id: None,
+            sender_name: String::new(),
+            expires_at: None,
             created_at: now.clone(),
         };
         state.db.insert_photo(&record).map_err(db_err)?;
@@ -2205,6 +2410,7 @@ pub struct PhotoEditIn {
     pub contrast: f64,
     #[serde(default = "default_saturation")]
     pub saturation: f64,
+    pub is_sensitive: Option<bool>,
 }
 
 fn default_fill() -> String {
@@ -2327,6 +2533,13 @@ pub async fn api_edit_photo(
         )
         .map_err(db_err)?;
 
+    if let Some(sens) = body.is_sensitive {
+        state
+            .db
+            .set_photo_sensitive(&frame_id, &photo_id, sens)
+            .map_err(db_err)?;
+    }
+
     let updated = state
         .db
         .get_photo(&frame_id, &photo_id)
@@ -2334,6 +2547,238 @@ pub async fn api_edit_photo(
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Photo not found"))?;
 
     Ok(Json(json!({ "photo": serialize_photo(&updated) })))
+}
+
+#[derive(Deserialize)]
+pub struct ApprovePhotoIn {
+    #[serde(default = "default_true")]
+    pub pin_next: bool,
+}
+
+pub async fn api_approve_photo(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((frame_id, photo_id)): Path<(String, String)>,
+    body: Option<Json<ApprovePhotoIn>>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if state.db.get_frame(&frame_id).map_err(db_err)?.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
+    }
+    auth::require_frame_access(&user, &frame_id, "editor", &state.db).map_err(from_auth_err)?;
+    let pin_next = body.map(|b| b.pin_next).unwrap_or(true);
+    if !state
+        .db
+        .approve_photo(&frame_id, &photo_id, pin_next)
+        .map_err(db_err)?
+    {
+        return Err(err(StatusCode::NOT_FOUND, "Photo not found"));
+    }
+    let updated = state
+        .db
+        .get_photo(&frame_id, &photo_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Photo not found"))?;
+    Ok(Json(json!({ "photo": serialize_photo(&updated) })))
+}
+
+pub async fn api_keep_photo(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((frame_id, photo_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if state.db.get_frame(&frame_id).map_err(db_err)?.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
+    }
+    auth::require_frame_access(&user, &frame_id, "editor", &state.db).map_err(from_auth_err)?;
+    if !state
+        .db
+        .keep_photo_permanently(&frame_id, &photo_id)
+        .map_err(db_err)?
+    {
+        return Err(err(StatusCode::NOT_FOUND, "Photo not found"));
+    }
+    let updated = state
+        .db
+        .get_photo(&frame_id, &photo_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Photo not found"))?;
+    Ok(Json(json!({ "photo": serialize_photo(&updated) })))
+}
+
+/// Write-only temporary friend photo drop.
+/// Accepted friends in a shared Privacy Circle can drop a brief photo onto a friend's frame
+/// when that frame's `friend_photo_mode` is `approve` or `auto` — without ever gaining read access.
+pub async fn api_friend_drop_photo(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(frame_id): Path<String>,
+    mp: Multipart,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if !user.social_enabled {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Social features are disabled on this account",
+        ));
+    }
+    let frame = state
+        .db
+        .get_frame(&frame_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    let Some(mode) = state
+        .db
+        .can_friend_drop_photo(&frame_id, &user.id)
+        .map_err(db_err)?
+    else {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "This frame is not accepting friend photo drops from you",
+        ));
+    };
+
+    purge_expired_and_unlink(&state, &frame_id);
+
+    let max_photos_per_frame: i64 = std::env::var("MAX_PHOTOS_PER_FRAME")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(250);
+    if frame.photo_count >= max_photos_per_frame {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "This frame's album is currently full",
+        ));
+    }
+
+    let (raw, fields) = read_multipart_fields(mp).await?;
+    if raw.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "Image file is required"));
+    }
+
+    let caption: String = fields
+        .get("caption")
+        .map(|s| s.trim().chars().take(140).collect())
+        .unwrap_or_default();
+    let duration_hours: i64 = fields
+        .get("duration_hours")
+        .and_then(|s| s.parse::<i64>().ok())
+        .map(|h| match h {
+            24 | 72 | 168 => h,
+            _ => h.clamp(1, 168),
+        })
+        .unwrap_or(24);
+    let expires_at = (chrono::Utc::now() + chrono::Duration::hours(duration_hours)).to_rfc3339();
+
+    let mut opts = parse_opts(&fields);
+    opts.orientation = frame.orientation.clone();
+    opts.display_profile = frame.display_profile.clone();
+    let orient = if opts.orientation == "portrait" {
+        "portrait".to_string()
+    } else {
+        "landscape".to_string()
+    };
+
+    let in_len = raw.len();
+    let t0 = std::time::Instant::now();
+    let res = tokio::task::spawn_blocking(move || imaging::process_photo_bytes(&raw, &opts))
+        .await
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Image worker failed"))?;
+    let elapsed = t0.elapsed().as_millis() as u64;
+    let proc = match res {
+        Ok(p) => {
+            state.metrics.record_dither(elapsed, in_len, p.eink_gz.len(), true);
+            p
+        }
+        Err(m) => {
+            state.metrics.record_dither(elapsed, in_len, 0, false);
+            return Err(err(StatusCode::BAD_REQUEST, m));
+        }
+    };
+
+    let now = crate::db::utc_now_iso();
+    let photo_id = Uuid::new_v4().to_string();
+    let frame_dir = state.cfg.media_dir.join(&frame.slug);
+    fs::create_dir_all(&frame_dir).map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Storage error"))?;
+
+    let orig_rel = format!("{}/{}_orig.jpg", frame.slug, photo_id);
+    let prev_rel = format!("{}/{}_eink.png", frame.slug, photo_id);
+    let bin_rel = format!("{}/{}.bin", frame.slug, photo_id);
+    let gz_rel = format!("{}/{}.bin.gz", frame.slug, photo_id);
+
+    fs::write(state.cfg.media_dir.join(&orig_rel), &proc.original_jpeg)
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Write failed"))?;
+    fs::write(state.cfg.media_dir.join(&prev_rel), &proc.preview_png)
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Write failed"))?;
+    fs::write(state.cfg.media_dir.join(&bin_rel), &proc.eink_bin)
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Write failed"))?;
+    fs::write(state.cfg.media_dir.join(&gz_rel), &proc.eink_gz)
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Write failed"))?;
+
+    let sender_name = if !user.name.trim().is_empty() {
+        user.name.trim().to_string()
+    } else {
+        user.email.split('@').next().unwrap_or("Friend").to_string()
+    };
+    let approval_status = if mode == "auto" { "approved" } else { "pending" };
+    let pinned = mode == "auto";
+
+    let record = PhotoRow {
+        id: photo_id.clone(),
+        frame_id: frame.id.clone(),
+        caption,
+        sha256: proc.sha256.clone(),
+        orientation: orient,
+        width: proc.width as i64,
+        height: proc.height as i64,
+        original_rel: orig_rel,
+        preview_rel: prev_rel,
+        bin_rel,
+        gz_rel,
+        bytes_raw: proc.eink_bin.len() as i64,
+        bytes_gz: proc.eink_gz.len() as i64,
+        pinned,
+        is_sensitive: false,
+        approval_status: approval_status.to_string(),
+        sender_user_id: Some(user.id.clone()),
+        sender_name,
+        expires_at: Some(expires_at.clone()),
+        created_at: now,
+    };
+    state.db.insert_photo(&record).map_err(db_err)?;
+
+    if mode == "auto" {
+        let _ = state.db.update_frame(
+            &frame.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Some(photo_id.as_str())),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+    }
+
+    // Write-only confirmation: return status metadata only (never album URLs or existing photos)
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "drop": {
+                "id": photo_id,
+                "frame_id": frame.id,
+                "approval_status": approval_status,
+                "duration_hours": duration_hours,
+                "expires_at": expires_at,
+            }
+        })),
+    ))
 }
 
 pub async fn api_pin_photo(
@@ -2384,7 +2829,7 @@ pub async fn api_pin_photo(
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
 
     Ok(Json(json!({
-        "frame": serialize_frame(&updated, eff_role == "admin", Some(&eff_role)),
+        "frame": serialize_frame(&updated, user.is_admin(), true, Some(&eff_role)),
         "pinned_photo_id": new_pinned,
     })))
 }
@@ -2430,10 +2875,20 @@ pub async fn device_manifest(
 ) -> Result<Json<Value>, ApiError> {
     let frame = auth_device(&state, &slug, &headers, q.token.as_deref())?;
     state.metrics.record_device_manifest(&frame.slug);
+    purge_expired_and_unlink(&state, &frame.id);
     let _ = state
         .db
         .record_telemetry(&frame.id, None, None, None, None, None, None, None);
-    let photos = state.db.list_photos(&frame.id).map_err(db_err)?;
+    let photos: Vec<PhotoRow> = state
+        .db
+        .list_photos(&frame.id)
+        .map_err(db_err)?
+        .into_iter()
+        .filter(|p| p.approval_status == "approved" && (!frame.guest_mode || !p.is_sensitive))
+        .collect();
+    let effective_pinned = frame.pinned_photo_id.as_ref().filter(|pid| {
+        photos.iter().any(|p| &p.id == *pid)
+    }).cloned();
     let base = auth::request_base_url(&headers, &state.cfg);
     let wifi_list = state.db.list_frame_wifi(&frame.id, true).map_err(db_err)?;
     let fw_info = ota_firmware_info(&state, &frame.firmware_channel, frame.board_id.as_deref());
@@ -2483,7 +2938,7 @@ pub async fn device_manifest(
             "firmware_channel": frame.firmware_channel,
             "adoptable": frame.adoptable,
             "adoption_code": if frame.adoptable { frame.adoption_code } else { None },
-            "pinned_photo_id": frame.pinned_photo_id,
+            "pinned_photo_id": effective_pinned,
         },
         "wifi": wifi_json,
         "firmware": fw_json,
@@ -2511,6 +2966,9 @@ pub async fn device_photo_file(
         .get_photo(&frame.id, photo_id)
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Photo not found"))?;
+    if photo.approval_status != "approved" || (frame.guest_mode && photo.is_sensitive) {
+        return Err(err(StatusCode::NOT_FOUND, "Photo not available on display"));
+    }
     let rel = if is_gz { &photo.gz_rel } else { &photo.bin_rel };
     let path = safe_join(&state.cfg.media_dir, rel)?;
     let bytes = fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "Payload missing"))?;

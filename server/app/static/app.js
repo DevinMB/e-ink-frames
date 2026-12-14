@@ -19,6 +19,7 @@ const state = {
   notesTargetFrameName: "",
   notes: [],
   revealedNsfwFrames: new Set(),
+  revealedSensitivePhotos: new Set(),
   batchFiles: [],
 };
 
@@ -51,10 +52,26 @@ function isAdminUser() {
   return !state.user || state.user.role === "admin";
 }
 
+function isOwnerActiveFrame() {
+  const f = activeFrame();
+  if (!f) return isAdminUser();
+  return f.user_role === "owner" || f.user_role === "admin" || !state.user;
+}
+
 function canEditActiveFrame() {
   const f = activeFrame();
   if (!f) return isAdminUser();
-  return isAdminUser() || f.user_role === "editor";
+  return f.user_role === "owner" || f.user_role === "editor" || f.user_role === "admin" || !state.user;
+}
+
+function fmtExpiresRemaining(iso) {
+  if (!iso) return "";
+  const ms = new Date(iso).getTime() - Date.now();
+  if (ms <= 0) return "Expiring soon";
+  const hrs = Math.ceil(ms / 3600000);
+  if (hrs < 48) return `${hrs}h left`;
+  const days = Math.ceil(hrs / 24);
+  return `${days}d left`;
 }
 
 // Spectra 6 calibrated quantization + realistic pigment preview palettes
@@ -80,6 +97,7 @@ const PREVIEW_PALETTE = [
 const crop = {
   file: null,
   editingPhoto: null,
+  friendDropTarget: null,
   img: null,
   rotatedCanvas: null,
   orientation: "landscape",
@@ -481,12 +499,20 @@ function renderHomeView() {
       meta.className = "home-tile-meta";
       const bits = [];
       if (f.subtitle) bits.push(f.subtitle);
+      if (f.guest_mode) bits.push("Guest Mode");
       if (f.battery_pct != null) bits.push(`Battery ${f.battery_pct}%`);
       else if (f.last_seen_at) bits.push(fmtRelative(f.last_seen_at));
       else bits.push("Not paired yet");
       meta.textContent = bits.join(" · ");
 
       body.append(top, meta);
+
+      if ((f.pending_friend_photos || 0) > 0) {
+        const pend = document.createElement("div");
+        pend.className = "home-tile-pending";
+        pend.textContent = `${f.pending_friend_photos} friend photo${f.pending_friend_photos === 1 ? "" : "s"} awaiting approval`;
+        body.appendChild(pend);
+      }
 
       if (f.latest_note_body) {
         const noteStrip = document.createElement("div");
@@ -561,13 +587,28 @@ function renderHomeView() {
         foot.className = "home-friend-foot";
         const cnt = document.createElement("span");
         cnt.className = "home-tile-meta";
-        cnt.textContent = frame.note_count > 0 ? `${frame.note_count} note${frame.note_count === 1 ? "" : "s"}` : "Board open";
+        const footBits = [];
+        if (frame.note_count > 0) footBits.push(`${frame.note_count} note${frame.note_count === 1 ? "" : "s"}`);
+        if (frame.friend_photo_mode && frame.friend_photo_mode !== "off") footBits.push("Drops open");
+        cnt.textContent = footBits.length ? footBits.join(" · ") : "Board open";
+
+        const acts = document.createElement("div");
+        acts.className = "home-friend-actions";
+        if (frame.friend_photo_mode && frame.friend_photo_mode !== "off") {
+          const dropBtn = document.createElement("button");
+          dropBtn.type = "button";
+          dropBtn.className = "btn-primary-pill btn-sm";
+          dropBtn.textContent = "Send photo";
+          dropBtn.addEventListener("click", () => openFriendDropModal(frame, friend));
+          acts.appendChild(dropBtn);
+        }
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "btn-secondary btn-sm";
         btn.textContent = frame.note_count > 0 ? "Open notes" : "Leave note";
         btn.addEventListener("click", () => openNotesDrawer(frame.id, frame.name));
-        foot.append(cnt, btn);
+        acts.appendChild(btn);
+        foot.append(cnt, acts);
 
         card.append(head, quote, foot);
         frGrid.appendChild(card);
@@ -745,14 +786,27 @@ function renderStage() {
   dispBadge.classList.remove("hidden");
   const isNsfw = Boolean(frame.is_nsfw);
   const nsfwRevealed = state.revealedNsfwFrames.has(frame.id);
+  const guestMode = Boolean(frame.guest_mode);
+  const pendingPhotos = state.photos.filter((p) => p.approval_status === "pending");
+  const approvedPhotos = state.photos.filter((p) => p.approval_status !== "pending");
+  const hasSensitivePhotos = approvedPhotos.some((p) => p.is_sensitive);
+
   $("#frameNsfwBadge").classList.toggle("hidden", !isNsfw);
+  $("#frameGuestBadge")?.classList.toggle("hidden", !guestMode);
+  const guestBtn = $("#toggleGuestModeBtn");
+  if (guestBtn) {
+    const showGuestBtn = canEdit && (hasSensitivePhotos || guestMode);
+    guestBtn.classList.toggle("hidden", !showGuestBtn);
+    guestBtn.classList.toggle("btn-guest-active", guestMode);
+    guestBtn.textContent = guestMode ? "Guest Mode: On" : "Guest Mode";
+  }
   const revealBtn = $("#toggleNsfwRevealBtn");
   revealBtn.classList.toggle("hidden", !isNsfw);
   revealBtn.textContent = nsfwRevealed ? "Blur NSFW" : "Reveal NSFW";
   $("#emptyDisplaySpec").textContent = `${prof.width} × ${prof.height} · ${prof.short_name}`;
 
-  // Hide E-Ink/Original toggle when there are no photos yet
-  $("#galleryViewToggle")?.classList.toggle("hidden", state.photos.length === 0);
+  // Hide E-Ink/Original toggle when there are no approved photos yet
+  $("#galleryViewToggle")?.classList.toggle("hidden", approvedPhotos.length === 0);
 
   // Calm single metadata line (no redundant double-pills or decorative colored chips)
   const metaParts = [];
@@ -772,16 +826,68 @@ function renderStage() {
     metaParts.push("Not paired yet");
   }
   metaParts.push(`Every ${frame.refresh_hours}h${frame.shuffle ? " · Shuffle" : ""}`);
-  metaParts.push(`${state.photos.length} photo${state.photos.length === 1 ? "" : "s"}`);
+  metaParts.push(`${approvedPhotos.length} photo${approvedPhotos.length === 1 ? "" : "s"}`);
   const summary = document.createElement("span");
   summary.className = "meta-summary-line";
   summary.textContent = metaParts.join(" · ");
   rowEl.appendChild(summary);
 
+  // Pending Friend Photo Drops Review Banner (owners & editors only)
+  const pendSec = $("#pendingDropsSection");
+  const pendGrid = $("#pendingDropsGrid");
+  if (pendSec && pendGrid) {
+    pendGrid.textContent = "";
+    const showPending = canEdit && pendingPhotos.length > 0;
+    pendSec.classList.toggle("hidden", !showPending);
+    if (showPending) {
+      $("#pendingDropsCount").textContent = `${pendingPhotos.length} pending`;
+      for (const p of pendingPhotos) {
+        const card = document.createElement("div");
+        card.className = "pending-drop-card";
+        const bust = p.sha256 ? `?v=${encodeURIComponent(p.sha256.slice(0, 12))}` : "";
+        const thumb = document.createElement("div");
+        thumb.className = "pending-drop-thumb";
+        const img = document.createElement("img");
+        img.src = p.preview_url + bust;
+        img.alt = "";
+        thumb.appendChild(img);
+
+        const body = document.createElement("div");
+        body.className = "pending-drop-body";
+        const cap = document.createElement("div");
+        cap.className = "pending-drop-caption";
+        cap.textContent = p.caption || "Photo from a friend";
+        const pMeta = document.createElement("div");
+        pMeta.className = "pending-drop-meta";
+        const rem = fmtExpiresRemaining(p.expires_at);
+        pMeta.textContent = `From ${p.sender_name || "Friend"}${rem ? ` · ${rem}` : ""}`;
+
+        const acts = document.createElement("div");
+        acts.className = "pending-drop-actions";
+        const appBtn = document.createElement("button");
+        appBtn.type = "button";
+        appBtn.className = "btn-primary-pill btn-sm";
+        appBtn.textContent = "Approve & show next";
+        appBtn.addEventListener("click", () => approveFriendPhoto(p, true));
+
+        const decBtn = document.createElement("button");
+        decBtn.type = "button";
+        decBtn.className = "btn-ghost btn-sm";
+        decBtn.textContent = "Decline";
+        decBtn.addEventListener("click", () => deletePhoto(p));
+
+        acts.append(appBtn, decBtn);
+        body.append(cap, pMeta, acts);
+        card.append(thumb, body);
+        pendGrid.appendChild(card);
+      }
+    }
+  }
+
   const grid = $("#photoGrid");
   const empty = $("#emptyState");
 
-  if (!state.photos.length) {
+  if (!approvedPhotos.length) {
     grid.innerHTML = "";
     $("#emptyHeading").textContent = `Start filling ${frame.name}`;
     empty.classList.remove("hidden");
@@ -791,22 +897,29 @@ function renderStage() {
   empty.classList.add("hidden");
   grid.innerHTML = "";
 
-  for (const photo of state.photos) {
+  for (const photo of approvedPhotos) {
     const card = document.createElement("article");
     card.className = "photo-card";
     const bust = photo.sha256 ? `?v=${encodeURIComponent(photo.sha256.slice(0, 12))}` : "";
     const imgSrc = (state.viewMode === "eink" ? photo.preview_url : photo.original_url) + bust;
     const isPort = photo.orientation === "portrait";
-    const shielded = isNsfw && !nsfwRevealed;
+    const sensShielded = Boolean(photo.is_sensitive) && !state.revealedSensitivePhotos.has(photo.id);
+    const nsfwShielded = isNsfw && !nsfwRevealed;
+    const shielded = nsfwShielded || sensShielded;
+    const shieldTitle = nsfwShielded ? "18+ NSFW" : "Sensitive";
     const dateStr = new Date(photo.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    const isTemp = Boolean(photo.expires_at);
+    const remStr = fmtExpiresRemaining(photo.expires_at);
 
     card.innerHTML = `
       <div class="photo-mat">
         <div class="photo-frame-wrap ${isPort ? "portrait" : ""} ${shielded ? "nsfw-shielded" : ""}">
           <img src="${imgSrc}" alt="" loading="lazy" />
-          ${shielded ? `<div class="nsfw-cover"><span>18+ NSFW</span><small>Click to reveal</small></div>` : ""}
+          ${shielded ? `<div class="nsfw-cover"><span>${shieldTitle}</span><small>Click to reveal</small></div>` : ""}
           ${photo.pinned ? `<span class="pinned-badge">Next up</span>` : ""}
+          ${isTemp ? `<span class="photo-origin-badge"></span>` : ""}
           ${canEdit ? `<div class="card-hover-actions">
+            ${isTemp ? `<button class="card-action-btn keep-btn" type="button">Keep</button>` : ""}
             <button class="card-action-btn edit-btn" type="button">Edit</button>
             <button class="card-action-btn pin-btn" type="button">${photo.pinned ? "Unpin" : "Show next"}</button>
             <button class="card-action-btn del del-btn" type="button">Delete</button>
@@ -822,20 +935,66 @@ function renderStage() {
       </div>
     `;
 
-    card.querySelector(".photo-caption").textContent = photo.caption || "Untitled memory";
+    const capEl = card.querySelector(".photo-caption");
+    capEl.textContent = photo.caption || "Untitled memory";
+    if (photo.is_sensitive) {
+      const tag = document.createElement("span");
+      tag.className = "photo-sensitive-tag";
+      tag.textContent = guestMode ? "Hidden in Guest Mode" : "Sensitive";
+      capEl.appendChild(tag);
+    }
+    const originEl = card.querySelector(".photo-origin-badge");
+    if (originEl) {
+      originEl.textContent = `From ${photo.sender_name || "Friend"}${remStr ? ` · ${remStr}` : ""}`;
+    }
+
     card.querySelector(".photo-frame-wrap").addEventListener("click", (e) => {
       if (e.target.closest("button")) return;
-      if (shielded) {
+      if (nsfwShielded) {
         state.revealedNsfwFrames.add(frame.id);
+        renderStage();
+        return;
+      }
+      if (sensShielded) {
+        state.revealedSensitivePhotos.add(photo.id);
         renderStage();
         return;
       }
       openLightbox(photo);
     });
+    card.querySelector(".keep-btn")?.addEventListener("click", () => keepPhotoPermanently(photo));
     card.querySelector(".edit-btn")?.addEventListener("click", () => openEditPhotoModal(photo));
     card.querySelector(".pin-btn")?.addEventListener("click", () => togglePin(photo));
     card.querySelector(".del-btn")?.addEventListener("click", () => deletePhoto(photo));
     grid.appendChild(card);
+  }
+}
+
+async function approveFriendPhoto(photo, pinNext = true) {
+  try {
+    await api(`/api/frames/${photo.frame_id}/photos/${photo.id}/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pin_next: pinNext }),
+    });
+    toast(pinNext ? "Approved & pinned to show next" : "Approved photo");
+    await loadPhotos(state.activeFrameId);
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function keepPhotoPermanently(photo) {
+  try {
+    await api(`/api/frames/${photo.frame_id}/photos/${photo.id}/keep`, { method: "POST" });
+    toast("Saved permanently to your frame");
+    if (state.lightboxPhoto && state.lightboxPhoto.id === photo.id) {
+      state.lightboxPhoto.expires_at = null;
+      updateLightboxView();
+    }
+    await loadPhotos(state.activeFrameId);
+  } catch (err) {
+    toast(err.message);
   }
 }
 
@@ -880,12 +1039,37 @@ function updateLightboxView() {
   $("#lbOrigBtn").classList.toggle("active", state.lightboxMode === "original");
   $("#lbPinBtn").textContent = p.pinned ? "Unpin" : "Show next";
   const canEdit = canEditActiveFrame();
+  $("#lbKeepBtn")?.classList.toggle("hidden", !(canEdit && p.expires_at));
   $("#lbEditBtn")?.classList.toggle("hidden", !canEdit);
   $("#lbPinBtn")?.classList.toggle("hidden", !canEdit);
   $("#lbDeleteBtn")?.classList.toggle("hidden", !canEdit);
 }
 
 // ---------- Upload & Interactive Crop Studio ----------
+
+function openFriendDropModal(frame, friend) {
+  closeMobileSidebar();
+  resetCropStudio();
+  crop.friendDropTarget = {
+    frameId: frame.id,
+    frameName: frame.name,
+    friendName: friend.name || friend.email,
+    mode: frame.friend_photo_mode || "approve",
+  };
+  $("#uploadModalTitle").textContent = `Send photo to ${frame.name}`;
+  $("#uploadTargetsGroup")?.classList.add("hidden");
+  $("#pinImmediateLabel")?.classList.add("hidden");
+  $("#sensitivePhotoLabel")?.classList.add("hidden");
+  $("#friendDropDurationGroup")?.classList.remove("hidden");
+  const hint = $("#friendDropPrivacyHint");
+  if (hint) {
+    hint.textContent =
+      crop.friendDropTarget.mode === "auto"
+        ? `Displays briefly on ${crop.friendDropTarget.friendName}'s frame, then removes itself. Their album stays private.`
+        : `Sent to ${crop.friendDropTarget.friendName} for quick approval before appearing. Their album stays private.`;
+  }
+  $("#uploadModal").classList.remove("hidden");
+}
 
 function openUploadModal(preloadedFiles = null) {
   closeMobileSidebar();
@@ -903,6 +1087,7 @@ function openUploadModal(preloadedFiles = null) {
 function resetCropStudio() {
   crop.file = null;
   crop.editingPhoto = null;
+  crop.friendDropTarget = null;
   crop.img = null;
   crop.rotatedCanvas = null;
   state.batchFiles = [];
@@ -918,6 +1103,8 @@ function resetCropStudio() {
   $("#uploadModalTitle").textContent = "Upload & frame photo";
   $("#uploadTargetsGroup")?.classList.remove("hidden");
   $("#pinImmediateLabel")?.classList.remove("hidden");
+  $("#sensitivePhotoLabel")?.classList.remove("hidden");
+  $("#friendDropDurationGroup")?.classList.add("hidden");
   $("#changeImageBtn")?.classList.remove("hidden");
   $("#zoomSlider").value = "1";
   $("#brightnessSlider").value = "1.0";
@@ -928,6 +1115,9 @@ function resetCropStudio() {
   $("#valSaturation").textContent = "1.25";
   $("#captionInput").value = "";
   $("#pinImmediateCheckbox").checked = false;
+  if ($("#sensitivePhotoCheckbox")) $("#sensitivePhotoCheckbox").checked = false;
+  if ($("#batchSensitiveCheckbox")) $("#batchSensitiveCheckbox").checked = false;
+  if ($("#friendDropDuration")) $("#friendDropDuration").value = "24";
   $("#fileInput").value = "";
   updateFitPillsUi();
   $("#uploadDropzone").classList.remove("hidden");
@@ -1024,6 +1214,9 @@ function openEditPhotoModal(photo) {
   $("#uploadModalTitle").textContent = "Edit & reframe photo";
   $("#uploadTargetsGroup")?.classList.add("hidden");
   $("#pinImmediateLabel")?.classList.add("hidden");
+  $("#friendDropDurationGroup")?.classList.add("hidden");
+  $("#sensitivePhotoLabel")?.classList.remove("hidden");
+  if ($("#sensitivePhotoCheckbox")) $("#sensitivePhotoCheckbox").checked = Boolean(photo.is_sensitive);
   $("#changeImageBtn")?.classList.add("hidden");
   $("#captionInput").value = photo.caption || "";
   setOrientation(photo.orientation || activeFrame()?.orientation || "landscape");
@@ -1058,16 +1251,17 @@ function openEditPhotoModal(photo) {
 }
 
 function populateFrameCheckboxes() {
+  const editableFrame = (f) => f.user_role === "owner" || f.user_role === "editor" || f.user_role === "admin" || !state.user;
   const defaultTargetId =
     state.activeView === "frame" && state.activeFrameId
       ? state.activeFrameId
-      : state.frames.find((f) => isAdminUser() || f.user_role === "editor")?.id || state.frames[0]?.id;
+      : state.frames.find(editableFrame)?.id || state.frames[0]?.id;
   for (const selector of ["#frameCheckboxes", "#batchFrameCheckboxes"]) {
     const box = $(selector);
     if (!box) continue;
     box.innerHTML = "";
     for (const f of state.frames) {
-      if (!isAdminUser() && f.user_role !== "editor") continue;
+      if (!editableFrame(f)) continue;
       const lbl = document.createElement("label");
       lbl.className = "frame-check-pill";
       const checked = f.id === defaultTargetId ? "checked" : "";
@@ -1084,7 +1278,7 @@ function handleSelectedFiles(fileList) {
     toast("Please select JPG, PNG, or WebP images");
     return;
   }
-  if (imgs.length === 1) {
+  if (imgs.length === 1 || crop.friendDropTarget) {
     state.batchFiles = [];
     handleSelectedFile(imgs[0]);
     return;
@@ -1153,7 +1347,9 @@ function handleSelectedFile(file) {
       $("#uploadDropzone").classList.add("hidden");
       $("#cropStudio").classList.remove("hidden");
       $("#submitUploadBtn").disabled = false;
-      $("#submitUploadBtn").textContent = "Upload to frames";
+      $("#submitUploadBtn").textContent = crop.friendDropTarget
+        ? `Send to ${crop.friendDropTarget.frameName}`
+        : "Upload to frames";
       drawCropCanvas();
       renderEinkPreview();
     };
@@ -1366,6 +1562,7 @@ async function submitBatchUpload() {
       form.append("contrast", "1.08");
       form.append("saturation", "1.25");
       form.append("pin_immediately", "false");
+      form.append("is_sensitive", $("#batchSensitiveCheckbox")?.checked ? "true" : "false");
       await api("/api/photos/upload", { method: "POST", body: form });
       done++;
     }
@@ -1407,6 +1604,7 @@ async function submitUpload() {
           brightness: Number(crop.brightness.toFixed(2)),
           contrast: Number(crop.contrast.toFixed(2)),
           saturation: Number(crop.saturation.toFixed(2)),
+          is_sensitive: Boolean($("#sensitivePhotoCheckbox")?.checked),
         }),
       });
       closeModal("uploadModal");
@@ -1417,6 +1615,47 @@ async function submitUpload() {
     } finally {
       btn.disabled = false;
       btn.textContent = "Save changes";
+    }
+    return;
+  }
+
+  if (crop.friendDropTarget) {
+    if (!crop.file || !crop.img) return;
+    const target = crop.friendDropTarget;
+    const btn = $("#submitUploadBtn");
+    btn.disabled = true;
+    btn.textContent = "Sending photo...";
+    try {
+      const r = computeCropRect();
+      const form = new FormData();
+      form.append("file", crop.file);
+      form.append("caption", $("#captionInput").value.trim());
+      form.append("duration_hours", $("#friendDropDuration")?.value || "24");
+      form.append("orientation", crop.orientation);
+      form.append("rotate_deg", String(crop.rotateDeg));
+      form.append("fit_mode", crop.fitMode);
+      form.append("matte_color", crop.matteColor);
+      form.append("crop_x", r.x.toFixed(6));
+      form.append("crop_y", r.y.toFixed(6));
+      form.append("crop_w", r.w.toFixed(6));
+      form.append("crop_h", r.h.toFixed(6));
+      form.append("brightness", crop.brightness.toFixed(2));
+      form.append("contrast", crop.contrast.toFixed(2));
+      form.append("saturation", crop.saturation.toFixed(2));
+
+      const res = await api(`/api/frames/${target.frameId}/friend-drop`, { method: "POST", body: form });
+      closeModal("uploadModal");
+      const status = res.drop?.approval_status;
+      toast(
+        status === "approved"
+          ? `Sent to ${target.frameName} — it will display briefly!`
+          : `Sent to ${target.friendName} for approval!`
+      );
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = `Send to ${target.frameName}`;
     }
     return;
   }
@@ -1451,6 +1690,7 @@ async function submitUpload() {
     form.append("contrast", crop.contrast.toFixed(2));
     form.append("saturation", crop.saturation.toFixed(2));
     form.append("pin_immediately", $("#pinImmediateCheckbox").checked ? "true" : "false");
+    form.append("is_sensitive", $("#sensitivePhotoCheckbox")?.checked ? "true" : "false");
 
     await api("/api/photos/upload", { method: "POST", body: form });
     closeModal("uploadModal");
@@ -1679,9 +1919,93 @@ function renumberWifiRows() {
   $("#addWifiRowBtn").disabled = rows.length >= 5;
 }
 
+async function loadFrameMembersUi(frameId) {
+  const box = $("#frameMembersBox");
+  const list = $("#frameMembersList");
+  const sel = $("#addMemberSelect");
+  const addRow = $("#memberAddRow");
+  if (!box || !list || !sel) return;
+  list.textContent = "";
+  sel.textContent = "";
+  try {
+    const data = await api(`/api/frames/${frameId}/members`);
+    const members = data.members || [];
+    const peers = data.eligible_peers || [];
+    const ownerCount = members.filter((m) => m.role === "owner").length;
+
+    if (!members.length) {
+      const p = document.createElement("p");
+      p.className = "field-hint";
+      p.style.margin = "4px 0";
+      p.textContent = "Only you have access to this frame.";
+      list.appendChild(p);
+    } else {
+      for (const m of members) {
+        const row = document.createElement("div");
+        row.className = "frame-member-row";
+
+        const info = document.createElement("div");
+        info.className = "frame-member-info";
+        const nm = document.createElement("div");
+        nm.className = "frame-member-name";
+        nm.textContent = m.name || m.email;
+        const em = document.createElement("div");
+        em.className = "frame-member-email";
+        em.textContent = m.email;
+        info.append(nm, em);
+
+        const right = document.createElement("div");
+        right.className = "frame-member-right";
+        const pill = document.createElement("span");
+        pill.className = "member-role-pill";
+        pill.textContent = m.role;
+        right.appendChild(pill);
+
+        const canRemove = data.can_manage && !(m.role === "owner" && ownerCount <= 1);
+        if (canRemove) {
+          const rm = document.createElement("button");
+          rm.type = "button";
+          rm.className = "link-btn danger-link";
+          rm.textContent = "Remove";
+          rm.addEventListener("click", async () => {
+            try {
+              await api(`/api/frames/${frameId}/members/${m.user_id}`, { method: "DELETE" });
+              toast(`Removed ${m.name || m.email}`);
+              await loadFrameMembersUi(frameId);
+            } catch (err) {
+              toast(err.message);
+            }
+          });
+          right.appendChild(rm);
+        }
+
+        row.append(info, right);
+        list.appendChild(row);
+      }
+    }
+
+    if (addRow) {
+      if (!peers.length) {
+        addRow.classList.add("hidden");
+      } else {
+        addRow.classList.remove("hidden");
+        for (const peer of peers) {
+          const opt = document.createElement("option");
+          opt.value = peer.user_id;
+          opt.textContent = `${peer.name || peer.email} (${peer.email})`;
+          sel.appendChild(opt);
+        }
+      }
+    }
+  } catch (_) {}
+}
+
 async function openSettingsDrawer() {
   const f = activeFrame();
   if (!f) return;
+  const isOwner = isOwnerActiveFrame();
+  $$("#settingsDrawer .owner-only").forEach((el) => el.classList.toggle("hidden", !isOwner));
+
   $("#setFrameName").value = f.name;
   $("#setFrameSubtitle").value = f.subtitle || "";
   if ($("#setDisplayProfile")) {
@@ -1690,7 +2014,9 @@ async function openSettingsDrawer() {
   $("#setOrientation").value = f.orientation || "landscape";
   $("#setRefreshHours").value = String(f.refresh_hours || 24);
   $("#setShuffle").checked = Boolean(f.shuffle);
+  if ($("#setGuestMode")) $("#setGuestMode").checked = Boolean(f.guest_mode);
   $("#setAllowFriendNotes").checked = f.allow_friend_notes !== false;
+  if ($("#setFriendPhotoMode")) $("#setFriendPhotoMode").value = f.friend_photo_mode || "off";
   if ($("#setIsNsfw")) $("#setIsNsfw").checked = Boolean(f.is_nsfw);
   $("#setAllowOpenWifi").checked = Boolean(f.allow_open_wifi);
   $("#setFirmwareChannel").value = f.firmware_channel || "stable";
@@ -1713,6 +2039,9 @@ async function openSettingsDrawer() {
     list.appendChild(createWifiRow());
   }
   renumberWifiRows();
+  if (isOwner) {
+    loadFrameMembersUi(f.id);
+  }
   $("#settingsDrawer").classList.remove("hidden");
 }
 
@@ -1972,6 +2301,17 @@ function renderFriendsModal(data) {
         framesRow.innerHTML = `<span class="field-hint" style="margin:0">No frames accepting notes yet</span>`;
       } else {
         for (const frame of fr.frames) {
+          if (frame.friend_photo_mode && frame.friend_photo_mode !== "off") {
+            const dropBtn = document.createElement("button");
+            dropBtn.type = "button";
+            dropBtn.className = "btn-primary-pill btn-sm";
+            dropBtn.textContent = `Send photo to ${frame.name}`;
+            dropBtn.addEventListener("click", () => {
+              closeModal("friendsModal");
+              openFriendDropModal(frame, fr);
+            });
+            framesRow.appendChild(dropBtn);
+          }
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "btn-secondary btn-sm";
@@ -2913,36 +3253,33 @@ function renderAdminUsers(users, frames, circles = []) {
     }
 
     const matrix = card.querySelector(".admin-frame-matrix");
-    if (u.role === "admin") {
-      matrix.innerHTML = `<span class="field-hint" style="margin:0">Admins automatically have access to all frames.</span>`;
-    } else {
-      for (const f of frames) {
-        const curRole = assigned.get(f.id) || "none";
-        const pill = document.createElement("label");
-        pill.className = "matrix-pill";
-        const span = document.createElement("span");
-        span.textContent = f.name;
-        const sel = document.createElement("select");
-        sel.innerHTML = `
-          <option value="none" ${curRole === "none" ? "selected" : ""}>No access</option>
-          <option value="editor" ${curRole === "editor" ? "selected" : ""}>Editor</option>
-          <option value="viewer" ${curRole === "viewer" ? "selected" : ""}>Viewer</option>
-        `;
-        sel.addEventListener("change", async () => {
-          if (sel.value === "none") assigned.delete(f.id);
-          else assigned.set(f.id, sel.value);
-          const memberships = Array.from(assigned.entries()).map(([frame_id, role]) => ({ frame_id, role }));
-          await api(`/api/admin/users/${u.id}/frames`, {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ memberships }),
-          });
-          toast(`Saved frame access for ${u.email}`);
-          await refreshAdminConsole();
+    for (const f of frames) {
+      const curRole = assigned.get(f.id) || "none";
+      const pill = document.createElement("label");
+      pill.className = "matrix-pill";
+      const span = document.createElement("span");
+      span.textContent = f.name;
+      const sel = document.createElement("select");
+      sel.innerHTML = `
+        <option value="none" ${curRole === "none" ? "selected" : ""}>No access</option>
+        <option value="owner" ${curRole === "owner" ? "selected" : ""}>Owner</option>
+        <option value="editor" ${curRole === "editor" ? "selected" : ""}>Editor</option>
+        <option value="viewer" ${curRole === "viewer" ? "selected" : ""}>Viewer</option>
+      `;
+      sel.addEventListener("change", async () => {
+        if (sel.value === "none") assigned.delete(f.id);
+        else assigned.set(f.id, sel.value);
+        const memberships = Array.from(assigned.entries()).map(([frame_id, role]) => ({ frame_id, role }));
+        await api(`/api/admin/users/${u.id}/frames`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ memberships }),
         });
-        pill.append(span, sel);
-        matrix.appendChild(pill);
-      }
+        toast(`Saved frame access for ${u.email}`);
+        await refreshAdminConsole();
+      });
+      pill.append(span, sel);
+      matrix.appendChild(pill);
     }
     wrap.appendChild(card);
   }
@@ -3250,6 +3587,22 @@ function bindEvents() {
   });
   $("#openFriendsBtn").addEventListener("click", openFriendsModal);
   $("#openNotesBtn").addEventListener("click", () => openNotesDrawer());
+  $("#toggleGuestModeBtn")?.addEventListener("click", async () => {
+    const f = activeFrame();
+    if (!f) return;
+    try {
+      const next = !f.guest_mode;
+      await api(`/api/frames/${f.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guest_mode: next }),
+      });
+      toast(next ? "Guest Mode enabled — sensitive photos hidden from display" : "Guest Mode turned off");
+      await loadPhotos(f.id);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
   $("#toggleNsfwRevealBtn").addEventListener("click", () => {
     const f = activeFrame();
     if (!f) return;
@@ -3573,6 +3926,9 @@ function bindEvents() {
     state.lightboxMode = "original";
     updateLightboxView();
   });
+  $("#lbKeepBtn")?.addEventListener("click", () => {
+    if (state.lightboxPhoto) keepPhotoPermanently(state.lightboxPhoto);
+  });
   $("#lbEditBtn")?.addEventListener("click", () => {
     const p = state.lightboxPhoto;
     if (!p) return;
@@ -3596,6 +3952,24 @@ function bindEvents() {
     renumberWifiRows();
   });
 
+  $("#addMemberBtn")?.addEventListener("click", async () => {
+    const f = activeFrame();
+    const uid = $("#addMemberSelect")?.value;
+    const role = $("#addMemberRole")?.value || "editor";
+    if (!f || !uid) return;
+    try {
+      await api(`/api/frames/${f.id}/members`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user_id: uid, role }),
+      });
+      toast("Member added to frame");
+      await loadFrameMembersUi(f.id);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
   // Settings drawer form
   $("#settingsForm").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -3608,15 +3982,21 @@ function bindEvents() {
         orientation: $("#setOrientation").value,
         refresh_hours: parseInt($("#setRefreshHours").value, 10),
         shuffle: $("#setShuffle").checked,
+        guest_mode: Boolean($("#setGuestMode")?.checked),
         allow_friend_notes: $("#setAllowFriendNotes").checked,
       };
+      if (isOwnerActiveFrame()) {
+        if ($("#setFriendPhotoMode")) {
+          patchPayload.friend_photo_mode = $("#setFriendPhotoMode").value;
+        }
+        if ($("#setIsNsfw")) {
+          patchPayload.is_nsfw = $("#setIsNsfw").checked;
+        }
+      }
       if (isAdminUser()) {
         patchPayload.firmware_channel = $("#setFirmwareChannel").value;
         if ($("#setDisplayProfile")?.value) {
           patchPayload.display_profile = $("#setDisplayProfile").value;
-        }
-        if ($("#setIsNsfw")) {
-          patchPayload.is_nsfw = $("#setIsNsfw").checked;
         }
       }
       await api(`/api/frames/${f.id}`, {

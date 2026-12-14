@@ -90,6 +90,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             patch(routes::api_update_frame).delete(routes::api_delete_frame),
         )
         .route(
+            "/api/frames/:frame_id/members",
+            get(routes::api_list_frame_members).post(routes::api_add_frame_member),
+        )
+        .route(
+            "/api/frames/:frame_id/members/:user_id",
+            delete(routes::api_remove_frame_member),
+        )
+        .route(
+            "/api/frames/:frame_id/friend-drop",
+            post(routes::api_friend_drop_photo),
+        )
+        .route(
             "/api/frames/:frame_id/wifi",
             get(routes::api_get_frame_wifi).put(routes::api_put_frame_wifi),
         )
@@ -146,6 +158,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/photos/preview", post(routes::api_preview_photo))
         .route("/api/photos/upload", post(routes::api_upload_photo))
         .route("/api/frames/:frame_id/photos/:photo_id/pin", post(routes::api_pin_photo))
+        .route(
+            "/api/frames/:frame_id/photos/:photo_id/approve",
+            post(routes::api_approve_photo),
+        )
+        .route(
+            "/api/frames/:frame_id/photos/:photo_id/keep",
+            post(routes::api_keep_photo),
+        )
         .route(
             "/api/frames/:frame_id/photos/:photo_id",
             put(routes::api_edit_photo).delete(routes::api_delete_photo),
@@ -439,7 +459,21 @@ pub async fn run_self_tests() -> Result<(), String> {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // Non-admin blocked from NSFW toggle; Admin tags NSFW -> frame hidden from friend list
+    // Non-owner (Buddy2) blocked from NSFW toggle; Owner (Buddy1) blocked from Admin OTA channel;
+    // Admin fleet-ops tags NSFW -> frame hidden from friend list
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("/api/frames/{}", frame.id))
+            .header(header::COOKIE, &buddy2_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"is_nsfw":true}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
     let (st, _, _) = send(
         &app,
         Request::builder()
@@ -447,7 +481,7 @@ pub async fn run_self_tests() -> Result<(), String> {
             .uri(format!("/api/frames/{}", frame.id))
             .header(header::COOKIE, &buddy1_cookie)
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(r#"{"is_nsfw":true}"#))
+            .body(Body::from(r#"{"firmware_channel":"canary"}"#))
             .unwrap(),
     )
     .await;
@@ -696,6 +730,11 @@ pub async fn run_self_tests() -> Result<(), String> {
         bytes_raw: matted.eink_bin.len() as i64,
         bytes_gz: matted.eink_gz.len() as i64,
         pinned: false,
+        is_sensitive: false,
+        approval_status: "approved".to_string(),
+        sender_user_id: None,
+        sender_name: String::new(),
+        expires_at: None,
         created_at: db::utc_now_iso(),
     })?;
     let (st, _, edit_body) = send(
@@ -977,8 +1016,385 @@ pub async fn run_self_tests() -> Result<(), String> {
         assert_eq!(renamed.slug, "769-house-3");
     }
 
+    // 17. Zero-Snooping Admin Isolation: real SSO Admin CANNOT view Buddy1's adopted photos/media or personal frame list
+    let sso_admin = state
+        .db
+        .create_invited_user("ops-admin@example.com", "Ops Admin", "admin")?;
+    let sso_admin_cookie = format!(
+        "{}={}",
+        auth::SESSION_COOKIE,
+        auth::create_session_cookie(&cfg, &sso_admin.id)
+    );
+    let (st, _, list_b) = send(
+        &app,
+        Request::builder()
+            .uri("/api/frames")
+            .header(header::COOKIE, &sso_admin_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_personal_frames = serde_json::from_slice::<Value>(&list_b).unwrap()["frames"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        !admin_personal_frames.iter().any(|f| f["id"] == frame.id),
+        "Buddy1's adopted frame must NOT appear in Admin's personal frame list"
+    );
+
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .uri(format!("/api/frames/{}/photos", frame.id))
+            .header(header::COOKIE, &sso_admin_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "Non-member Admin must get 403 on friend's photos");
+
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .uri(format!("/media/{}/{}_eink.png", frame.slug, pid))
+            .header(header::COOKIE, &sso_admin_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "Non-member Admin must get 403 on friend's media");
+
+    let (st, _, ov_b) = send(
+        &app,
+        Request::builder()
+            .uri("/api/admin/overview")
+            .header(header::COOKIE, &sso_admin_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ov_json: Value = serde_json::from_slice(&ov_b).unwrap();
+    for f in ov_json["frames"].as_array().unwrap() {
+        assert!(
+            f["cover_preview_url"].is_null(),
+            "Admin fleet overview must never expose photo cover thumbnails"
+        );
+    }
+
+    // Non-member Admin cannot rename Buddy1's frame
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("/api/frames/{}", frame.id))
+            .header(header::COOKIE, &sso_admin_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"name":"Hijacked"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 18. Owner Sovereignty: Buddy1 controls own NSFW, Guest Mode, Friend Photo Mode, and Circle co-members
+    let (st, _, upd_b) = send(
+        &app,
+        Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("/api/frames/{}", frame.id))
+            .header(header::COOKIE, &buddy1_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"is_nsfw":false,"guest_mode":true,"friend_photo_mode":"approve"}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let upd_j: Value = serde_json::from_slice(&upd_b).unwrap();
+    assert_eq!(upd_j["frame"]["is_nsfw"], false);
+    assert_eq!(upd_j["frame"]["guest_mode"], true);
+    assert_eq!(upd_j["frame"]["friend_photo_mode"], "approve");
+
+    // Buddy1 can add Buddy2 (same Privacy Circle) as editor, but CANNOT add Parent (different circle)
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/frames/{}/members", frame.id))
+            .header(header::COOKIE, &buddy1_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"user_id": parent.id, "role": "editor"}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "Owner must not add outsider outside shared Circle");
+
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/frames/{}/members", frame.id))
+            .header(header::COOKIE, &buddy1_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"user_id": buddy2.id, "role": "editor"}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Remove Buddy2 so Buddy2 returns to pure write-only friend status for Suite #20
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/api/frames/{}/members/{}", frame.id, buddy2.id))
+            .header(header::COOKIE, &buddy1_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 19. Per-Photo Sensitive Flag + Guest Mode filtering on ESP32 Device Manifest
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/api/frames/{}/photos/{}", frame.id, pid))
+            .header(header::COOKIE, &buddy1_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "caption": "Private photo",
+                    "orientation": "landscape",
+                    "is_sensitive": true
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // With guest_mode=true, sensitive photo MUST be excluded from device manifest and download!
+    let (st, _, mb) = send(
+        &app,
+        Request::builder()
+            .uri(format!("/api/device/{}/manifest", frame.slug))
+            .header(header::AUTHORIZATION, format!("Bearer {}", frame.token))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mj: Value = serde_json::from_slice(&mb).unwrap();
+    assert!(
+        !mj["photos"].as_array().unwrap().iter().any(|p| p["id"] == pid),
+        "Guest Mode must hide sensitive photo from ESP32 manifest"
+    );
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .uri(format!("/api/device/{}/photos/{}.bin", frame.slug, pid))
+            .header(header::AUTHORIZATION, format!("Bearer {}", frame.token))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "Guest Mode must block direct device download of sensitive photo");
+
+    // Disable guest_mode -> sensitive photo returns to device manifest
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("/api/frames/{}", frame.id))
+            .header(header::COOKIE, &buddy1_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"guest_mode":false}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, mb2) = send(
+        &app,
+        Request::builder()
+            .uri(format!("/api/device/{}/manifest", frame.slug))
+            .header(header::AUTHORIZATION, format!("Bearer {}", frame.token))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mj2: Value = serde_json::from_slice(&mb2).unwrap();
+    assert!(mj2["photos"].as_array().unwrap().iter().any(|p| p["id"] == pid));
+
+    // 20. Write-Only Temporary Friend Photo Drops (approve queue -> owner approve -> keep permanently; auto mode)
+    // Confirm Buddy2 still has ZERO read access to Buddy1's album
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .uri(format!("/api/frames/{}/photos", frame.id))
+            .header(header::COOKIE, &buddy2_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "Friend must have zero read access to album");
+
+    let build_drop_mp = |boundary: &str, img: &[u8], caption: &str, hours: &str| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption}\r\n"
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"duration_hours\"\r\n\r\n{hours}\r\n"
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"drop.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(img);
+        out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        out
+    };
+
+    let bnd = "----FrameHubDropBoundary99";
+    let drop_body = build_drop_mp(bnd, &jpg, "Surprise from Buddy2!", "24");
+    let (st, _, db_resp) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/frames/{}/friend-drop", frame.id))
+            .header(header::COOKIE, &buddy2_cookie)
+            .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={bnd}"))
+            .body(Body::from(drop_body))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let drop_j: Value = serde_json::from_slice(&db_resp).unwrap();
+    assert_eq!(drop_j["drop"]["approval_status"], "pending");
+    let drop_id = drop_j["drop"]["id"].as_str().unwrap().to_string();
+
+    // Pending drop MUST NOT appear in device manifest yet
+    let (st, _, mb3) = send(
+        &app,
+        Request::builder()
+            .uri(format!("/api/device/{}/manifest", frame.slug))
+            .header(header::AUTHORIZATION, format!("Bearer {}", frame.token))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mj3: Value = serde_json::from_slice(&mb3).unwrap();
+    assert!(!mj3["photos"].as_array().unwrap().iter().any(|p| p["id"] == drop_id));
+
+    // Buddy1 approves & pins it -> now appears & pinned on device manifest!
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/frames/{}/photos/{}/approve", frame.id, drop_id))
+            .header(header::COOKIE, &buddy1_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"pin_next":true}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, mb4) = send(
+        &app,
+        Request::builder()
+            .uri(format!("/api/device/{}/manifest", frame.slug))
+            .header(header::AUTHORIZATION, format!("Bearer {}", frame.token))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mj4: Value = serde_json::from_slice(&mb4).unwrap();
+    assert!(mj4["photos"].as_array().unwrap().iter().any(|p| p["id"] == drop_id));
+    assert_eq!(mj4["frame"]["pinned_photo_id"], drop_id);
+
+    // Buddy1 clicks Keep -> expires_at becomes null
+    let (st, _, keep_b) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/frames/{}/photos/{}/keep", frame.id, drop_id))
+            .header(header::COOKIE, &buddy1_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let keep_j: Value = serde_json::from_slice(&keep_b).unwrap();
+    assert!(keep_j["photo"]["expires_at"].is_null());
+
+    // Parent (different Circle) MUST be blocked from dropping onto Buddy1's frame
+    let drop_parent = build_drop_mp(bnd, &jpg, "Nope", "24");
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/frames/{}/friend-drop", frame.id))
+            .header(header::COOKIE, &parent_cookie)
+            .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={bnd}"))
+            .body(Body::from(drop_parent))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Auto mode -> next friend drop is immediately approved & pinned
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("/api/frames/{}", frame.id))
+            .header(header::COOKIE, &buddy1_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"friend_photo_mode":"auto"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let drop_auto = build_drop_mp(bnd, &jpg, "Instant drop!", "72");
+    let (st, _, auto_b) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/frames/{}/friend-drop", frame.id))
+            .header(header::COOKIE, &buddy2_cookie)
+            .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={bnd}"))
+            .body(Body::from(drop_auto))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let auto_j: Value = serde_json::from_slice(&auto_b).unwrap();
+    assert_eq!(auto_j["drop"]["approval_status"], "approved");
+
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 16 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 20 SUITES PASSED");
     Ok(())
 }
 
