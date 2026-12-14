@@ -16,11 +16,11 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import db, spectra6
+from . import auth, db, spectra6
 
 log = logging.getLogger("framehub")
 
@@ -35,46 +35,6 @@ FIRMWARE_PARTS = [
     ("boot_app0.bin", 0xE000),
     ("firmware.bin", 0x10000),
 ]
-
-SESSION_COOKIE = "framehub_session"
-SESSION_TTL_SECONDS = 30 * 24 * 3600  # 30 days
-_FALLBACK_SECRET = secrets.token_hex(32)
-
-
-def _admin_password() -> str:
-    return os.environ.get("ADMIN_PASSWORD", "").strip()
-
-
-def _auth_secret() -> bytes:
-    return (os.environ.get("AUTH_SECRET", "").strip() or _FALLBACK_SECRET).encode("utf-8")
-
-
-def _sign_session(exp: int) -> str:
-    payload = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode("utf-8")).decode("ascii")
-    sig = hmac.new(_auth_secret(), payload.encode("ascii"), hashlib.sha256).hexdigest()
-    return f"{payload}.{sig}"
-
-
-def _verify_session(cookie_val: str | None) -> bool:
-    if not cookie_val or "." not in cookie_val:
-        return False
-    payload, sig = cookie_val.rsplit(".", 1)
-    expected = hmac.new(_auth_secret(), payload.encode("ascii"), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected):
-        return False
-    try:
-        data = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8"))
-        return int(data.get("exp", 0)) > int(time.time())
-    except Exception:
-        return False
-
-
-def require_admin(request: Request) -> None:
-    """Enforce session cookie auth when ADMIN_PASSWORD is configured."""
-    if not _admin_password():
-        return
-    if not _verify_session(request.cookies.get(SESSION_COOKIE)):
-        raise HTTPException(status_code=401, detail="Authentication required")
 
 
 def _maybe_send_low_battery_alert(frame: dict[str, Any], battery_pct: int | None) -> None:
@@ -149,6 +109,39 @@ class FrameCreate(BaseModel):
     orientation: str = Field("landscape")
     refresh_hours: int = Field(24, ge=1, le=168)
     shuffle: bool = True
+    adoptable: bool = False
+    display_profile: str = Field("spectra6_73", max_length=40)
+
+
+class AdoptFrameIn(BaseModel):
+    code: str = Field(..., min_length=6, max_length=12)
+
+
+class AdoptableToggleIn(BaseModel):
+    adoptable: bool = True
+    regenerate: bool = False
+
+
+class AdminUserCreate(BaseModel):
+    email: str = Field(..., min_length=3, max_length=120)
+    name: str = Field("", max_length=80)
+    role: str = Field("user")
+    frame_ids: list[str] = Field(default_factory=list)
+
+
+class AdminUserUpdate(BaseModel):
+    role: str | None = None
+    is_active: bool | None = None
+    name: str | None = Field(None, max_length=80)
+
+
+class FrameMembershipIn(BaseModel):
+    frame_id: str
+    role: str = Field("editor")
+
+
+class AdminUserFramesUpdate(BaseModel):
+    memberships: list[FrameMembershipIn] = Field(default_factory=list)
 
 
 class FrameUpdate(BaseModel):
@@ -233,15 +226,22 @@ def _ota_firmware_info(channel: str = "stable") -> dict[str, Any] | None:
     }
 
 
-def _serialize_frame(frame: dict[str, Any]) -> dict[str, Any]:
+def _serialize_frame(frame: dict[str, Any], *, is_admin: bool = True, user_role: str | None = None) -> dict[str, Any]:
     out = dict(frame)
     out["shuffle"] = bool(out.get("shuffle", 1))
     out["allow_open_wifi"] = bool(out.get("allow_open_wifi", 0))
+    out["adoptable"] = bool(out.get("adoptable", 0))
     out["wifi_version"] = int(out.get("wifi_version") or 0)
     out["firmware_channel"] = out.get("firmware_channel") or "stable"
+    out["display_profile"] = out.get("display_profile") or "spectra6_73"
     out["latest_firmware_version"] = FIRMWARE_VERSION
+    out["user_role"] = user_role or out.get("user_role") or ("admin" if is_admin else "editor")
     out["cover_preview_url"] = _media_url(out.pop("cover_preview_rel", None))
     out["flash_budget_bytes"] = 11_500_000
+    if not is_admin:
+        # Strict security isolation: never leak device Bearer tokens or adoption codes to non-admins
+        out.pop("token", None)
+        out.pop("adoption_code", None)
     return out
 
 
@@ -303,34 +303,101 @@ def health() -> dict[str, str]:
 
 
 @app.get("/api/auth/status")
-def auth_status(request: Request) -> dict[str, bool]:
-    required = bool(_admin_password())
-    authenticated = (not required) or _verify_session(request.cookies.get(SESSION_COOKIE))
-    return {"auth_required": required, "authenticated": authenticated}
+def auth_status(request: Request) -> dict[str, Any]:
+    req = auth.auth_required()
+    user = auth.resolve_user(request)
+    return {
+        "auth_required": req,
+        "google_enabled": auth.google_enabled(),
+        "password_enabled": bool(auth.admin_password()),
+        "authenticated": user is not None,
+        "user": user,
+    }
+
+
+@app.get("/api/auth/google/start")
+def auth_google_start(request: Request) -> RedirectResponse:
+    if not auth.google_enabled():
+        raise HTTPException(status_code=503, detail="Google SSO is not configured")
+    authorize_url, oauth_cookie = auth.build_google_authorize_request(request)
+    resp = RedirectResponse(url=authorize_url, status_code=302)
+    resp.set_cookie(
+        key=auth.OAUTH_COOKIE,
+        value=oauth_cookie,
+        max_age=auth.OAUTH_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=auth.is_https_request(request),
+    )
+    return resp
+
+
+@app.get("/api/auth/google/callback")
+def auth_google_callback(
+    request: Request,
+    code: str | None = Query(default=None),
+    state: str | None = Query(default=None),
+    error: str | None = Query(default=None),
+) -> RedirectResponse:
+    if error:
+        return RedirectResponse(url=f"/?auth_error={error}", status_code=302)
+    if not auth.google_enabled():
+        raise HTTPException(status_code=503, detail="Google SSO is not configured")
+
+    oauth_data = auth.verify_payload(request.cookies.get(auth.OAUTH_COOKIE))
+    if not oauth_data or not code or not state or not secrets.compare_digest(state, str(oauth_data.get("state", ""))):
+        raise HTTPException(status_code=400, detail="Invalid or expired Google OAuth state")
+
+    profile = auth.exchange_google_code(
+        code=code,
+        code_verifier=str(oauth_data["verifier"]),
+        redirect_uri=str(oauth_data["redirect_uri"]),
+    )
+    email = str(profile["email"]).strip().lower()
+    is_admin_email = email in auth.admin_emails()
+    user = db.upsert_google_user(
+        email=email,
+        name=str(profile.get("name") or email.split("@")[0]),
+        avatar_url=str(profile.get("picture") or ""),
+        google_sub=str(profile.get("sub") or email),
+        promote_admin=is_admin_email,
+    )
+    if not user.get("is_active", 1):
+        raise HTTPException(status_code=403, detail="Account has been disabled by an administrator")
+
+    session_val = auth.create_session_cookie(user["id"])
+    resp = RedirectResponse(url="/", status_code=302)
+    resp.delete_cookie(auth.OAUTH_COOKIE)
+    resp.set_cookie(
+        key=auth.SESSION_COOKIE,
+        value=session_val,
+        max_age=auth.SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=auth.is_https_request(request),
+    )
+    return resp
 
 
 @app.post("/api/auth/login")
 def auth_login(body: LoginIn, request: Request) -> JSONResponse:
-    expected = _admin_password()
+    expected = auth.admin_password()
     if not expected:
-        return JSONResponse({"ok": True, "auth_required": False})
+        if auth.google_enabled():
+            raise HTTPException(status_code=400, detail="Password sign-in is disabled; use Google SSO")
+        return JSONResponse({"ok": True, "auth_required": False, "user": auth.LOCAL_ADMIN_USER})
     if not secrets.compare_digest(body.password, expected):
         raise HTTPException(status_code=401, detail="Incorrect password")
 
-    exp = int(time.time()) + SESSION_TTL_SECONDS
-    token = _sign_session(exp)
-    is_https = (
-        request.url.scheme == "https"
-        or request.headers.get("x-forwarded-proto", "").lower() == "https"
-    )
-    resp = JSONResponse({"ok": True, "authenticated": True})
+    token = auth.create_session_cookie("local-admin")
+    resp = JSONResponse({"ok": True, "authenticated": True, "user": auth.LOCAL_ADMIN_USER})
     resp.set_cookie(
-        key=SESSION_COOKIE,
+        key=auth.SESSION_COOKIE,
         value=token,
-        max_age=SESSION_TTL_SECONDS,
+        max_age=auth.SESSION_TTL_SECONDS,
         httponly=True,
         samesite="lax",
-        secure=is_https,
+        secure=auth.is_https_request(request),
     )
     return resp
 
@@ -338,12 +405,19 @@ def auth_login(body: LoginIn, request: Request) -> JSONResponse:
 @app.post("/api/auth/logout")
 def auth_logout() -> JSONResponse:
     resp = JSONResponse({"ok": True})
-    resp.delete_cookie(SESSION_COOKIE)
+    resp.delete_cookie(auth.SESSION_COOKIE)
+    resp.delete_cookie(auth.OAUTH_COOKIE)
     return resp
 
 
-@app.get("/media/{rel_path:path}", dependencies=[Depends(require_admin)])
-def serve_media(rel_path: str) -> FileResponse:
+@app.get("/media/{rel_path:path}")
+def serve_media(rel_path: str, user: dict[str, Any] = Depends(auth.require_user)) -> FileResponse:
+    slug = rel_path.split("/", 1)[0]
+    frame = db.get_frame_by_slug(slug)
+    if not frame:
+        raise HTTPException(status_code=404, detail="Media not found")
+    auth.require_frame_access(user, frame["id"], "viewer")
+
     target = (db.MEDIA_DIR / rel_path).resolve()
     try:
         target.relative_to(db.MEDIA_DIR.resolve())
@@ -354,42 +428,65 @@ def serve_media(rel_path: str) -> FileResponse:
     return FileResponse(target, headers={"Cache-Control": "private, max-age=86400"})
 
 
-# ---------- Web Management API (Protected when ADMIN_PASSWORD is set) ----------
+# ---------- Web Management API (Multi-User RBAC + Adoptable Frames) ----------
 
 
-@app.get("/api/frames", dependencies=[Depends(require_admin)])
-def api_list_frames() -> dict[str, Any]:
-    return {"frames": [_serialize_frame(f) for f in db.list_frames()]}
+@app.get("/api/frames")
+def api_list_frames(user: dict[str, Any] = Depends(auth.require_user)) -> dict[str, Any]:
+    is_admin = user["role"] == "admin"
+    frames = db.list_frames(user_id=user["id"], is_admin=is_admin)
+    return {"frames": [_serialize_frame(f, is_admin=is_admin) for f in frames]}
 
 
-@app.post("/api/frames", status_code=201, dependencies=[Depends(require_admin)])
-def api_create_frame(body: FrameCreate) -> dict[str, Any]:
+@app.post("/api/frames", status_code=201)
+def api_create_frame(body: FrameCreate, user: dict[str, Any] = Depends(auth.require_admin)) -> dict[str, Any]:
     frame = db.create_frame(
         name=body.name,
         subtitle=body.subtitle,
         orientation=body.orientation,
         refresh_hours=body.refresh_hours,
         shuffle=body.shuffle,
+        adoptable=body.adoptable,
+        display_profile=body.display_profile,
     )
-    return {"frame": _serialize_frame(frame)}
+    return {"frame": _serialize_frame(frame, is_admin=True)}
 
 
-@app.patch("/api/frames/{frame_id}", dependencies=[Depends(require_admin)])
-def api_update_frame(frame_id: str, body: FrameUpdate) -> dict[str, Any]:
+@app.post("/api/frames/adopt")
+def api_adopt_frame(body: AdoptFrameIn, user: dict[str, Any] = Depends(auth.require_user)) -> dict[str, Any]:
+    adopted = db.adopt_frame_by_code(body.code, user["id"])
+    if not adopted:
+        raise HTTPException(status_code=404, detail="Invalid or already claimed adoption code")
+    is_admin = user["role"] == "admin"
+    return {"frame": _serialize_frame(adopted, is_admin=is_admin, user_role="admin" if is_admin else "editor")}
+
+
+@app.patch("/api/frames/{frame_id}")
+def api_update_frame(
+    frame_id: str,
+    body: FrameUpdate,
+    user: dict[str, Any] = Depends(auth.require_user),
+) -> dict[str, Any]:
     existing = db.get_frame(frame_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Frame not found")
+    eff_role = auth.require_frame_access(user, frame_id, "editor")
+    is_admin = eff_role == "admin"
 
     updates = body.model_dump(exclude_none=True, exclude={"rotate_token"})
-    if body.rotate_token:
+    if not is_admin:
+        # Non-admin editors cannot rotate device tokens or switch OTA release channels
+        if body.rotate_token or "firmware_channel" in updates:
+            raise HTTPException(status_code=403, detail="Admin privileges required for token/firmware controls")
+    elif body.rotate_token:
         updates["token"] = secrets.token_urlsafe(24)
 
     updated = db.update_frame(frame_id, updates)
-    return {"frame": _serialize_frame(updated)}  # type: ignore[arg-type]
+    return {"frame": _serialize_frame(updated, is_admin=is_admin, user_role=eff_role)}  # type: ignore[arg-type]
 
 
-@app.delete("/api/frames/{frame_id}", dependencies=[Depends(require_admin)])
-def api_delete_frame(frame_id: str) -> dict[str, str]:
+@app.delete("/api/frames/{frame_id}")
+def api_delete_frame(frame_id: str, _admin: dict[str, Any] = Depends(auth.require_admin)) -> dict[str, str]:
     existing = db.get_frame(frame_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Frame not found")
@@ -400,11 +497,12 @@ def api_delete_frame(frame_id: str) -> dict[str, str]:
     return {"status": "deleted"}
 
 
-@app.get("/api/frames/{frame_id}/wifi", dependencies=[Depends(require_admin)])
-def api_get_frame_wifi(frame_id: str) -> dict[str, Any]:
+@app.get("/api/frames/{frame_id}/wifi")
+def api_get_frame_wifi(frame_id: str, user: dict[str, Any] = Depends(auth.require_user)) -> dict[str, Any]:
     frame = db.get_frame(frame_id)
     if not frame:
         raise HTTPException(status_code=404, detail="Frame not found")
+    auth.require_frame_access(user, frame_id, "viewer")
     return {
         "networks": db.list_frame_wifi(frame_id, include_secrets=False),
         "allow_open_wifi": bool(frame.get("allow_open_wifi", 0)),
@@ -413,55 +511,178 @@ def api_get_frame_wifi(frame_id: str) -> dict[str, Any]:
     }
 
 
-@app.put("/api/frames/{frame_id}/wifi", dependencies=[Depends(require_admin)])
-def api_put_frame_wifi(frame_id: str, body: FrameWifiUpdate) -> dict[str, Any]:
+@app.put("/api/frames/{frame_id}/wifi")
+def api_put_frame_wifi(
+    frame_id: str,
+    body: FrameWifiUpdate,
+    user: dict[str, Any] = Depends(auth.require_user),
+) -> dict[str, Any]:
     frame = db.get_frame(frame_id)
     if not frame:
         raise HTTPException(status_code=404, detail="Frame not found")
+    eff_role = auth.require_frame_access(user, frame_id, "editor")
     res = db.set_frame_wifi(
         frame_id,
         [n.model_dump() for n in body.networks],
         allow_open_wifi=body.allow_open_wifi,
     )
     return {
-        "frame": _serialize_frame(res["frame"]),
+        "frame": _serialize_frame(res["frame"], is_admin=(eff_role == "admin"), user_role=eff_role),
         "networks": res["networks"],
         "allow_open_wifi": res["allow_open_wifi"],
         "wifi_version": res["wifi_version"],
     }
 
 
-@app.get("/api/wifi/presets", dependencies=[Depends(require_admin)])
-def api_list_wifi_presets() -> dict[str, Any]:
+@app.get("/api/wifi/presets")
+def api_list_wifi_presets(_admin: dict[str, Any] = Depends(auth.require_admin)) -> dict[str, Any]:
     return {"presets": db.list_wifi_presets()}
 
 
-@app.post("/api/wifi/presets", status_code=201, dependencies=[Depends(require_admin)])
-def api_create_wifi_preset(body: WifiPresetCreate) -> dict[str, Any]:
+@app.post("/api/wifi/presets", status_code=201)
+def api_create_wifi_preset(
+    body: WifiPresetCreate,
+    _admin: dict[str, Any] = Depends(auth.require_admin),
+) -> dict[str, Any]:
     preset = db.create_wifi_preset(label=body.label, ssid=body.ssid, password=body.password)
     return {"preset": preset}
 
 
-@app.delete("/api/wifi/presets/{preset_id}", dependencies=[Depends(require_admin)])
-def api_delete_wifi_preset(preset_id: str) -> dict[str, str]:
+@app.delete("/api/wifi/presets/{preset_id}")
+def api_delete_wifi_preset(
+    preset_id: str,
+    _admin: dict[str, Any] = Depends(auth.require_admin),
+) -> dict[str, str]:
     if not db.delete_wifi_preset(preset_id):
         raise HTTPException(status_code=404, detail="Wi-Fi preset not found")
     return {"status": "deleted"}
 
 
-@app.get("/api/frames/{frame_id}/photos", dependencies=[Depends(require_admin)])
-def api_list_photos(frame_id: str) -> dict[str, Any]:
+# ---------- Admin Console APIs (20+ Frame Fleet & User RBAC) ----------
+
+
+@app.get("/api/admin/overview")
+def api_admin_overview(_admin: dict[str, Any] = Depends(auth.require_admin)) -> dict[str, Any]:
+    frames = [_serialize_frame(f, is_admin=True) for f in db.list_frames(is_admin=True)]
+    users = db.list_users_with_memberships()
+    presets = db.list_wifi_presets()
+    threshold = int(os.environ.get("LOW_BATTERY_THRESHOLD", "20"))
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    online_count = 0
+    low_bat_count = 0
+    adoptable_count = 0
+    total_photos = 0
+    for f in frames:
+        total_photos += int(f.get("photo_count") or 0)
+        if f.get("adoptable"):
+            adoptable_count += 1
+        bp = f.get("battery_pct")
+        if bp is not None and bp <= threshold:
+            low_bat_count += 1
+        ls = f.get("last_seen_at")
+        if ls:
+            try:
+                seen = datetime.datetime.fromisoformat(str(ls).replace("Z", "+00:00"))
+                if (now - seen).total_seconds() <= max(48, int(f.get("refresh_hours") or 24) * 2) * 3600:
+                    online_count += 1
+            except Exception:
+                pass
+
+    return {
+        "stats": {
+            "total_frames": len(frames),
+            "online_frames": online_count,
+            "low_battery_frames": low_bat_count,
+            "adoptable_frames": adoptable_count,
+            "total_users": len(users),
+            "total_photos": total_photos,
+            "latest_firmware": FIRMWARE_VERSION,
+        },
+        "frames": frames,
+        "users": users,
+        "wifi_presets": presets,
+    }
+
+
+@app.get("/api/admin/users")
+def api_admin_list_users(_admin: dict[str, Any] = Depends(auth.require_admin)) -> dict[str, Any]:
+    return {"users": db.list_users_with_memberships()}
+
+
+@app.post("/api/admin/users", status_code=201)
+def api_admin_create_user(
+    body: AdminUserCreate,
+    admin: dict[str, Any] = Depends(auth.require_admin),
+) -> dict[str, Any]:
+    user = db.create_invited_user(email=body.email, name=body.name, role=body.role)
+    if body.frame_ids:
+        db.set_user_frame_memberships(
+            user["id"],
+            [{"frame_id": fid, "role": "editor"} for fid in body.frame_ids],
+            granted_by=admin["email"],
+        )
+    full = [u for u in db.list_users_with_memberships() if u["id"] == user["id"]]
+    return {"user": full[0] if full else user}
+
+
+@app.patch("/api/admin/users/{user_id}")
+def api_admin_update_user(
+    user_id: str,
+    body: AdminUserUpdate,
+    admin: dict[str, Any] = Depends(auth.require_admin),
+) -> dict[str, Any]:
+    if user_id == admin["id"] and body.is_active is False:
+        raise HTTPException(status_code=400, detail="Cannot disable your own admin account")
+    updated = db.update_user(user_id, body.model_dump(exclude_none=True))
+    if not updated:
+        raise HTTPException(status_code=404, detail="User not found")
+    full = [u for u in db.list_users_with_memberships() if u["id"] == user_id]
+    return {"user": full[0] if full else updated}
+
+
+@app.put("/api/admin/users/{user_id}/frames")
+def api_admin_set_user_frames(
+    user_id: str,
+    body: AdminUserFramesUpdate,
+    admin: dict[str, Any] = Depends(auth.require_admin),
+) -> dict[str, Any]:
+    if not db.get_user(user_id):
+        raise HTTPException(status_code=404, detail="User not found")
+    frames = db.set_user_frame_memberships(
+        user_id,
+        [m.model_dump() for m in body.memberships],
+        granted_by=admin["email"],
+    )
+    return {"frames": frames}
+
+
+@app.post("/api/admin/frames/{frame_id}/adoptable")
+def api_admin_toggle_adoptable(
+    frame_id: str,
+    body: AdoptableToggleIn,
+    _admin: dict[str, Any] = Depends(auth.require_admin),
+) -> dict[str, Any]:
+    updated = db.set_frame_adoptable(frame_id, adoptable=body.adoptable, regenerate=body.regenerate)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Frame not found")
+    return {"frame": _serialize_frame(updated, is_admin=True)}
+
+
+@app.get("/api/frames/{frame_id}/photos")
+def api_list_photos(frame_id: str, user: dict[str, Any] = Depends(auth.require_user)) -> dict[str, Any]:
     frame = db.get_frame(frame_id)
     if not frame:
         raise HTTPException(status_code=404, detail="Frame not found")
+    eff_role = auth.require_frame_access(user, frame_id, "viewer")
     photos = db.list_photos(frame_id)
     return {
-        "frame": _serialize_frame(frame),
+        "frame": _serialize_frame(frame, is_admin=(eff_role == "admin"), user_role=eff_role),
         "photos": [_serialize_photo(p) for p in photos],
     }
 
 
-@app.post("/api/photos/preview", dependencies=[Depends(require_admin)])
+@app.post("/api/photos/preview")
 async def api_preview_photo(
     file: UploadFile = File(...),
     orientation: str = Form("landscape"),
@@ -472,6 +693,7 @@ async def api_preview_photo(
     brightness: float = Form(1.0),
     contrast: float = Form(1.08),
     saturation: float = Form(1.25),
+    _user: dict[str, Any] = Depends(auth.require_user),
 ) -> Response:
     raw = await file.read()
     if not raw or len(raw) > MAX_UPLOAD_BYTES:
@@ -493,7 +715,7 @@ async def api_preview_photo(
     return Response(content=processed.preview_png, media_type="image/png")
 
 
-@app.post("/api/photos/upload", status_code=201, dependencies=[Depends(require_admin)])
+@app.post("/api/photos/upload", status_code=201)
 async def api_upload_photo(
     file: UploadFile = File(...),
     frame_ids: str = Form(...),
@@ -507,6 +729,7 @@ async def api_upload_photo(
     contrast: float = Form(1.08),
     saturation: float = Form(1.25),
     pin_immediately: bool = Form(False),
+    user: dict[str, Any] = Depends(auth.require_user),
 ) -> dict[str, Any]:
     target_ids = [fid.strip() for fid in frame_ids.split(",") if fid.strip()]
     if not target_ids:
@@ -517,6 +740,7 @@ async def api_upload_photo(
         f = db.get_frame(fid)
         if not f:
             raise HTTPException(status_code=404, detail=f"Frame {fid} not found")
+        auth.require_frame_access(user, fid, "editor")
         frames.append(f)
 
     raw = await file.read()
@@ -582,22 +806,38 @@ async def api_upload_photo(
     return {"photos": created}
 
 
-@app.post("/api/frames/{frame_id}/photos/{photo_id}/pin", dependencies=[Depends(require_admin)])
-def api_pin_photo(frame_id: str, photo_id: str) -> dict[str, Any]:
+@app.post("/api/frames/{frame_id}/photos/{photo_id}/pin")
+def api_pin_photo(
+    frame_id: str,
+    photo_id: str,
+    user: dict[str, Any] = Depends(auth.require_user),
+) -> dict[str, Any]:
     frame = db.get_frame(frame_id)
     if not frame:
         raise HTTPException(status_code=404, detail="Frame not found")
+    eff_role = auth.require_frame_access(user, frame_id, "editor")
     photo = db.get_photo(frame_id, photo_id)
     if not photo:
         raise HTTPException(status_code=404, detail="Photo not found")
 
     new_pinned = None if frame.get("pinned_photo_id") == photo_id else photo_id
     updated = db.update_frame(frame_id, {"pinned_photo_id": new_pinned})
-    return {"frame": _serialize_frame(updated), "pinned_photo_id": new_pinned}  # type: ignore[arg-type]
+    return {
+        "frame": _serialize_frame(updated, is_admin=(eff_role == "admin"), user_role=eff_role),  # type: ignore[arg-type]
+        "pinned_photo_id": new_pinned,
+    }
 
 
-@app.delete("/api/frames/{frame_id}/photos/{photo_id}", dependencies=[Depends(require_admin)])
-def api_delete_photo(frame_id: str, photo_id: str) -> dict[str, str]:
+@app.delete("/api/frames/{frame_id}/photos/{photo_id}")
+def api_delete_photo(
+    frame_id: str,
+    photo_id: str,
+    user: dict[str, Any] = Depends(auth.require_user),
+) -> dict[str, str]:
+    frame = db.get_frame(frame_id)
+    if not frame:
+        raise HTTPException(status_code=404, detail="Frame not found")
+    auth.require_frame_access(user, frame_id, "editor")
     removed = db.delete_photo(frame_id, photo_id)
     if not removed:
         raise HTTPException(status_code=404, detail="Photo not found")
@@ -635,6 +875,8 @@ def device_manifest(
             "allow_open_wifi": bool(frame.get("allow_open_wifi", 0)),
             "wifi_version": int(frame.get("wifi_version") or 0),
             "firmware_channel": fw_channel,
+            "adoptable": bool(frame.get("adoptable", 0)),
+            "adoption_code": frame.get("adoption_code") if frame.get("adoptable") else None,
             "pinned_photo_id": frame.get("pinned_photo_id"),
         },
         "wifi": [{"ssid": w["ssid"], "pass": w["pass"]} for w in wifi_list],
@@ -751,7 +993,7 @@ def device_telemetry(
 # ---------- Browser USB Flasher (ESP Web Tools) ----------
 
 
-@app.get("/api/firmware/status", dependencies=[Depends(require_admin)])
+@app.get("/api/firmware/status", dependencies=[Depends(auth.require_admin)])
 def firmware_status() -> dict[str, Any]:
     FIRMWARE_DIR.mkdir(parents=True, exist_ok=True)
     present = [name for name, _ in FIRMWARE_PARTS if (FIRMWARE_DIR / name).is_file()]
@@ -767,7 +1009,7 @@ def firmware_status() -> dict[str, Any]:
     }
 
 
-@app.get("/api/firmware/manifest.json", dependencies=[Depends(require_admin)])
+@app.get("/api/firmware/manifest.json", dependencies=[Depends(auth.require_admin)])
 def firmware_manifest() -> dict[str, Any]:
     missing = [name for name, _ in FIRMWARE_PARTS if not (FIRMWARE_DIR / name).is_file()]
     if missing:
@@ -791,7 +1033,7 @@ def firmware_manifest() -> dict[str, Any]:
     }
 
 
-@app.api_route("/api/firmware/files/{filename}", methods=["GET", "HEAD"], dependencies=[Depends(require_admin)])
+@app.api_route("/api/firmware/files/{filename}", methods=["GET", "HEAD"], dependencies=[Depends(auth.require_admin)])
 def firmware_file(filename: str) -> FileResponse:
     allowed = {name for name, _ in FIRMWARE_PARTS}
     if filename not in allowed:
