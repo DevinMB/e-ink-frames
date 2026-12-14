@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1d1e22"/>
+      <stop offset="100%" stop-color="#0f1013"/>
+    </linearGradient>
+    <linearGradient id="brassGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#e4be74"/>
+      <stop offset="45%" stop-color="#be8b3b"/>
+      <stop offset="100%" stop-color="#8b6020"/>
+    </linearGradient>
+    <linearGradient id="innerRim" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7c541b"/>
+      <stop offset="100%" stop-color="#efd090"/>
+    </linearGradient>
+    <clipPath id="artClip">
+      <rect x="110" y="130" width="292" height="252" rx="14"/>
+    </clipPath>
+  </defs>
+
+  <!-- App squircle backdrop -->
+  <rect x="0" y="0" width="512" height="512" rx="114" fill="url(#bgGrad)"/>
+
+  <!-- Subtle outer brass frame bezel -->
+  <rect x="64" y="84" width="384" height="344" rx="34" fill="url(#brassGrad)"/>
+  <rect x="76" y="96" width="360" height="320" rx="26" fill="#181716"/>
+  <rect x="82" y="102" width="348" height="308" rx="22" fill="none" stroke="url(#innerRim)" stroke-width="3" opacity="0.75"/>
+
+  <!-- Subtle filigree corner diamonds -->
+  <g fill="#f0d598" opacity="0.92">
+    <polygon points="84,104 90,98 96,104 90,110"/>
+    <polygon points="416,104 422,98 428,104 422,110"/>
+    <polygon points="84,408 90,402 96,408 90,414"/>
+    <polygon points="416,408 422,402 428,408 422,414"/>
+  </g>
+
+  <!-- Archival museum paper mat -->
+  <rect x="96" y="116" width="320" height="280" rx="18" fill="#f3efe6"/>
+
+  <!-- 6-Pigment Spectra E-Ink Miniature Landscape Artwork -->
+  <g clip-path="url(#artClip)">
+    <!-- Matte e-ink cream sky -->
+    <rect x="110" y="130" width="292" height="252" fill="#f1ede3"/>
+    <!-- Spectra Yellow Sun -->
+    <circle cx="332" cy="198" r="34" fill="#e6c229"/>
+    <!-- Spectra Blue Distant Mountain -->
+    <path d="M 102 318 L 222 204 L 330 302 L 412 246 L 412 390 L 102 390 Z" fill="#2c5aa6"/>
+    <!-- Spectra Red Peak -->
+    <path d="M 118 338 L 214 230 L 314 338 Z" fill="#c2382b"/>
+    <!-- Spectra Green Rolling Foreground -->
+    <path d="M 102 324 Q 204 286 306 324 T 414 316 L 414 392 L 102 392 Z" fill="#307e46"/>
+    <!-- Crisp ink horizon accent -->
+    <path d="M 110 374 L 402 374" stroke="#18181b" stroke-width="4" opacity="0.16"/>
+  </g>
+
+  <!-- Subtle inset mat shadow around art aperture -->
+  <rect x="110" y="130" width="292" height="252" rx="14" fill="none" stroke="#18181b" stroke-width="3" opacity="0.14"/>
+</svg>
