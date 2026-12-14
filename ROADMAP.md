@@ -35,6 +35,14 @@ Product roadmap for scaling FrameHub from a 3-frame family build into a polished
 - [x] **5. Installable Mobile PWA**
   - Web App Manifest (`/manifest.webmanifest`), custom app icons, and service worker (`/sw.js`) for full-screen install on iOS and Android ("Add to Home Screen").
   - Web Share Target integration (`/?shared_ready=1`) for 2-tap photo sharing straight from mobile photo libraries into the Crop Studio.
-- [x] **6. Circle-Segregated Mutual Friends, On-Screen E-Ink Notes & Comment Threads**
+- [x] **6. Circle-Segregated Mutual Friends, On-Screen E-Ink Notes, Comment Threads & NSFW Tagging**
   - Fail-closed **Privacy Circles** (`Family`, `Friends`, custom admin-managed circles) + zero global user directory + non-enumerating friend requests + per-user **Social** off-switch so family and friends stay completely isolated.
   - Accepted friends within a shared Circle can post notes directly onto each other's frames (rendered as a bottom museum-placard caption bar on the e-ink display) and reply in threaded in-app comments.
+  - Admin-only **NSFW (18+)** frame tagging with default blur-until-reveal shield in the gallery/sidebar and automatic exclusion from friend note frame lists.
+
+---
+
+## Phase 4 — Hardened Rust Backend & Security Architecture *(Completed)*
+- [x] **Memory-Safe Rust Server (`server-rs/` — Axum + Tokio + Bundled SQLite WAL)**
+  - Drop-in compatible with existing `/data/framehub.db`, AES-256-GCM Wi-Fi ciphertexts (`v1:` HKDF-SHA256), session cookies, and ESP32 firmware sync APIs.
+  - Defense-in-depth hardening: strict CSP / HSTS / `X-Frame-Options: DENY` / `nosniff` / `Permissions-Policy` / COOP headers, CSRF `Origin` + `Sec-Fetch-Site` validation, per-IP sliding-window rate limiting & adoption-code/login brute-force lockout, image magic-byte validation, 40 MP decompression-bomb guard, full EXIF stripping, canonical path-traversal blocking, constant-time secret comparison, and minimal non-root Debian slim container with zero Python/OpenSSL runtime bloat.

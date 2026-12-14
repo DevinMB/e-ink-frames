@@ -1,0 +1,12 @@
+.git/
+server-rs/target/
+firmware/.pio/
+server/data/
+server/.venv/
+server/.pytest_cache/
+cad/stl/
+cad/renders/
+*.env
+.env*
+*.db
+*.sqlite*

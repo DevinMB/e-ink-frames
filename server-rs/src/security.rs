@@ -1,0 +1,210 @@
+//! Defense-in-depth HTTP security middleware:
+//! 1. Strict Security Headers (CSP, HSTS, X-Frame-Options, nosniff, Referrer-Policy, Permissions-Policy, COOP)
+//! 2. Cross-Site Request Forgery (CSRF) Origin / Sec-Fetch-Site verification on mutating browser requests
+//! 3. Per-IP sliding-window / token-bucket rate limiters (login & claim-code brute-force lockout, upload, social, general API)
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::json;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::AppState;
+
+const CSP_POLICY: &str = "default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https:; connect-src 'self' https://unpkg.com; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'";
+
+#[derive(Clone)]
+pub struct RateLimiter {
+    buckets: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RateLimiter {
+    pub fn new() -> Self {
+        Self {
+            buckets: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Returns true if allowed, false if rate-limited.
+    pub fn check(&self, key: &str, max_requests: usize, window: Duration) -> bool {
+        let now = Instant::now();
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        // Bound total tracked keys against memory exhaustion DoS
+        if map.len() > 20_000 {
+            map.retain(|_, ts| {
+                ts.retain(|&t| now.duration_since(t) < window);
+                !ts.is_empty()
+            });
+        }
+        let entries = map.entry(key.to_string()).or_default();
+        entries.retain(|&t| now.duration_since(t) < window);
+        if entries.len() >= max_requests {
+            return false;
+        }
+        entries.push(now);
+        true
+    }
+}
+
+pub fn client_ip(headers: &HeaderMap) -> String {
+    if let Some(ip) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
+        let t = ip.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff.split(',').next() {
+            let t = first.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    "direct".to_string()
+}
+
+pub fn is_https(headers: &HeaderMap, public_base: &str) -> bool {
+    if public_base.to_ascii_lowercase().starts_with("https://") {
+        return true;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+}
+
+fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let stripped = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+        .unwrap_or("");
+    let origin_host = stripped.split('/').next().unwrap_or("");
+    !origin_host.is_empty() && origin_host.eq_ignore_ascii_case(host)
+}
+
+pub async fn security_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let headers = req.headers().clone();
+    let ip = client_ip(&headers);
+    let https = is_https(&headers, &state.cfg.public_base_url());
+
+    // 1. CSRF defense on state-changing browser API endpoints (device Bearer endpoints are exempt)
+    let is_mutating = matches!(method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE);
+    let is_device_api = path.starts_with("/api/device/");
+    if is_mutating && !is_device_api {
+        // Reject explicit cross-site fetch metadata headers
+        if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+            if sfs.eq_ignore_ascii_case("cross-site") {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"detail": "Cross-site request blocked"})),
+                )
+                    .into_response();
+            }
+        }
+        // When Origin is sent by browsers, enforce exact match against Host or PUBLIC_BASE_URL
+        if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+            let host = headers
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let pub_base = state.cfg.public_base_url();
+            let matches_host = !host.is_empty() && origin_matches_host(origin, host);
+            let matches_pub = !pub_base.is_empty()
+                && origin
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(pub_base.trim_end_matches('/'));
+            if !matches_host && !matches_pub {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"detail": "Origin mismatch (CSRF protection)"})),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    // 2. Per-IP Rate Limiting (strict brute-force protection on login & adoption claim codes!)
+    if !state.disable_rate_limit {
+        let limited = if path == "/api/auth/login" || path == "/api/frames/adopt" {
+            !state
+                .limiter
+                .check(&format!("sensitive:{path}:{ip}"), 8, Duration::from_secs(300))
+        } else if path == "/api/photos/upload" || path == "/api/photos/preview" {
+            !state
+                .limiter
+                .check(&format!("upload:{ip}"), 30, Duration::from_secs(60))
+        } else if path.starts_with("/api/friends") || path.contains("/notes") {
+            !state
+                .limiter
+                .check(&format!("social:{ip}"), 45, Duration::from_secs(60))
+        } else if path.starts_with("/api/") {
+            !state
+                .limiter
+                .check(&format!("api:{ip}"), 240, Duration::from_secs(60))
+        } else {
+            false
+        };
+
+        if limited {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, HeaderValue::from_static("60"))],
+                Json(json!({"detail": "Too many requests — please wait a moment and try again"})),
+            )
+                .into_response();
+        }
+    }
+
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(
+        header::HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(CSP_POLICY),
+    );
+    h.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    h.insert(
+        header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=(), usb=(self), serial=(self)"),
+    );
+    h.insert(
+        header::HeaderName::from_static("cross-origin-opener-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    if https {
+        h.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
+    resp
+}

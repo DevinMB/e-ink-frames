@@ -1,0 +1,448 @@
+pub mod auth;
+pub mod config;
+pub mod crypto;
+pub mod db;
+pub mod displays;
+pub mod imaging;
+pub mod routes;
+pub mod security;
+
+use axum::extract::DefaultBodyLimit;
+use axum::middleware;
+use axum::routing::{delete, get, head, patch, post, put};
+use axum::Router;
+use std::sync::Arc;
+
+use crate::config::{AppConfig, MAX_UPLOAD_BYTES};
+use crate::db::Database;
+use crate::security::RateLimiter;
+
+pub struct AppState {
+    pub cfg: AppConfig,
+    pub db: Database,
+    pub limiter: RateLimiter,
+    pub disable_rate_limit: bool,
+}
+
+impl AppState {
+    pub fn new(cfg: AppConfig) -> Result<Arc<Self>, String> {
+        let db = Database::open(&cfg)?;
+        Ok(Arc::new(Self {
+            cfg,
+            db,
+            limiter: RateLimiter::new(),
+            disable_rate_limit: false,
+        }))
+    }
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        // Static UI, PWA & Health
+        .route("/", get(routes::serve_index))
+        .route("/static/*path", get(routes::serve_static))
+        .route("/manifest.webmanifest", get(routes::serve_manifest))
+        .route("/sw.js", get(routes::serve_sw))
+        .route("/health", get(routes::health))
+        .route("/api/health", get(routes::health))
+        .route("/api/displays", get(routes::api_displays))
+        // Auth & Google SSO
+        .route("/api/auth/status", get(routes::auth_status))
+        .route("/api/auth/google/start", get(routes::auth_google_start))
+        .route("/api/auth/google/callback", get(routes::auth_google_callback))
+        .route("/api/auth/login", post(routes::auth_login))
+        .route("/api/auth/logout", post(routes::auth_logout))
+        // Protected Media
+        .route("/media/*rel_path", get(routes::serve_media))
+        // Frames & Encrypted Wi-Fi
+        .route("/api/frames", get(routes::api_list_frames).post(routes::api_create_frame))
+        .route("/api/frames/adopt", post(routes::api_adopt_frame))
+        .route(
+            "/api/frames/:frame_id",
+            patch(routes::api_update_frame).delete(routes::api_delete_frame),
+        )
+        .route(
+            "/api/frames/:frame_id/wifi",
+            get(routes::api_get_frame_wifi).put(routes::api_put_frame_wifi),
+        )
+        .route(
+            "/api/wifi/presets",
+            get(routes::api_list_wifi_presets).post(routes::api_create_wifi_preset),
+        )
+        .route("/api/wifi/presets/:preset_id", delete(routes::api_delete_wifi_preset))
+        // Admin Console
+        .route("/api/admin/overview", get(routes::api_admin_overview))
+        .route(
+            "/api/admin/circles",
+            get(routes::api_admin_list_circles).post(routes::api_admin_create_circle),
+        )
+        .route("/api/admin/circles/:circle_id", delete(routes::api_admin_delete_circle))
+        .route("/api/admin/users/:user_id/circles", put(routes::api_admin_set_user_circles))
+        .route(
+            "/api/admin/users",
+            get(routes::api_admin_list_users).post(routes::api_admin_create_user),
+        )
+        .route("/api/admin/users/:user_id", patch(routes::api_admin_update_user))
+        .route("/api/admin/users/:user_id/frames", put(routes::api_admin_set_user_frames))
+        .route("/api/admin/frames/:frame_id/adoptable", post(routes::api_admin_toggle_adoptable))
+        // Segregated Friends, Board Notes & Threaded Comments
+        .route("/api/friends", get(routes::api_list_friends))
+        .route("/api/friends/request", post(routes::api_request_friend))
+        .route("/api/friends/:friendship_id/respond", post(routes::api_respond_friend))
+        .route("/api/friends/:friendship_id", delete(routes::api_delete_friend))
+        .route(
+            "/api/frames/:frame_id/notes",
+            get(routes::api_list_frame_notes).post(routes::api_create_frame_note),
+        )
+        .route("/api/frames/:frame_id/notes/:note_id", delete(routes::api_delete_frame_note))
+        .route("/api/notes/:note_id/comments", post(routes::api_add_note_comment))
+        // Photos Studio
+        .route("/api/frames/:frame_id/photos", get(routes::api_list_photos))
+        .route("/api/photos/preview", post(routes::api_preview_photo))
+        .route("/api/photos/upload", post(routes::api_upload_photo))
+        .route("/api/frames/:frame_id/photos/:photo_id/pin", post(routes::api_pin_photo))
+        .route("/api/frames/:frame_id/photos/:photo_id", delete(routes::api_delete_photo))
+        // ESP32 Device Sync API
+        .route("/api/device/:slug/manifest", get(routes::device_manifest))
+        .route("/api/device/:slug/photos/:file_name", get(routes::device_photo_file))
+        .route("/api/device/:slug/firmware.bin", get(routes::device_firmware_ota))
+        .route("/api/device/:slug/telemetry", post(routes::device_telemetry))
+        // Browser USB Flasher
+        .route("/api/firmware/status", get(routes::firmware_status))
+        .route("/api/firmware/manifest.json", get(routes::firmware_manifest))
+        .route(
+            "/api/firmware/files/:filename",
+            get(routes::firmware_file).route_layer(axum::middleware::from_fn(noop_layer)),
+        )
+        .route("/api/firmware/files/:filename", head(routes::firmware_file))
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES + 256 * 1024))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security::security_middleware,
+        ))
+        .with_state(state)
+}
+
+async fn noop_layer(
+    req: axum::http::Request<axum::body::Body>,
+    next: middleware::Next,
+) -> axum::response::Response {
+    next.run(req).await
+}
+
+/// Offline self-test suite runnable via `framehub --self-test` (used in Docker CI with `--network none`).
+pub async fn run_self_tests() -> Result<(), String> {
+    use axum::body::Body;
+    use axum::http::{header, Method, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{ColorType, Rgb, RgbImage};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    let tmp_root = std::env::temp_dir().join(format!("framehub_selftest_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp_root);
+
+    let env_cfg = AppConfig::from_env();
+    let mut cfg = AppConfig::for_test(tmp_root.clone(), env_cfg.static_dir, env_cfg.firmware_dir);
+    cfg.admin_password_override = Some("SuperSecretAdmin!99".to_string());
+    let state = AppState::new(cfg.clone())?;
+    let app = build_router(state.clone());
+
+    let send = |app: &Router, req: Request<Body>| {
+        let app = app.clone();
+        async move {
+            let resp = app.oneshot(req).await.expect("oneshot failed");
+            let status = resp.status();
+            let hdrs = resp.headers().clone();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+            (status, hdrs, bytes)
+        }
+    };
+
+    // 1. Health & Security Headers
+    let (st, hdrs, body) = send(
+        &app,
+        Request::builder().uri("/api/health").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "health status");
+    assert!(hdrs.contains_key("content-security-policy"), "CSP header missing");
+    assert_eq!(hdrs.get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(hdrs.get("x-content-type-options").unwrap(), "nosniff");
+    let hjson: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(hjson["engine"], "rust-axum");
+
+    // 2. Unauthenticated blocked + CSRF cross-site blocked
+    let (st, _, _) = send(&app, Request::builder().uri("/api/frames").body(Body::empty()).unwrap()).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/login")
+            .header(header::HOST, "frames.example.com")
+            .header(header::ORIGIN, "https://evil.attacker.example")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"password":"SuperSecretAdmin!99"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "Cross-origin CSRF must be rejected");
+
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/login")
+            .header("sec-fetch-site", "cross-site")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"password":"SuperSecretAdmin!99"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "Sec-Fetch-Site cross-site must be rejected");
+
+    // 3. Login with valid password -> HttpOnly session cookie
+    let (st, hdrs, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/login")
+            .header(header::HOST, "frames.example.com")
+            .header(header::ORIGIN, "https://frames.example.com")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"password":"SuperSecretAdmin!99"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_cookie = hdrs
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 4. Path traversal defense on /static and /media
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .uri("/static/..%2F..%2Fetc%2Fpasswd")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert!(st == StatusCode::FORBIDDEN || st == StatusCode::NOT_FOUND);
+
+    // 5. Disguised SVG/HTML upload & Decompression bomb rejected BEFORE decoding
+    let svg_payload = b"<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'></svg>";
+    assert!(imaging::process_photo_bytes(svg_payload, &imaging::ProcessOptions::default()).is_err());
+
+    // Craft minimal PNG header claiming 15000x15000 (225 MP decompression bomb)
+    let mut bomb_png = Vec::new();
+    bomb_png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    bomb_png.extend_from_slice(&13u32.to_be_bytes());
+    bomb_png.extend_from_slice(b"IHDR");
+    bomb_png.extend_from_slice(&15000u32.to_be_bytes());
+    bomb_png.extend_from_slice(&15000u32.to_be_bytes());
+    bomb_png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    let bomb_err = imaging::process_photo_bytes(&bomb_png, &imaging::ProcessOptions::default())
+        .err()
+        .unwrap_or_default();
+    assert!(
+        bomb_err.contains("safety limits") || bomb_err.contains("unreadable"),
+        "Decompression bomb must be rejected: {bomb_err}"
+    );
+
+    // 6. Multi-display 1bpp mono + 4bpp Spectra 6 + placard rendering
+    let mut sample = RgbImage::new(640, 400);
+    for (x, y, px) in sample.enumerate_pixels_mut() {
+        *px = Rgb([(x % 255) as u8, (y % 255) as u8, 120]);
+    }
+    let mut jpg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpg, 90)
+        .encode(sample.as_raw(), 640, 400, ColorType::Rgb8.into())
+        .unwrap();
+
+    let s6 = imaging::process_photo_bytes(&jpg, &imaging::ProcessOptions::default())?;
+    assert_eq!(s6.eink_bin.len(), 800 * 480 / 2);
+
+    let mono_opts = imaging::ProcessOptions {
+        display_profile: "mono_75".to_string(),
+        note_text: "Hello from Rust - Devin".to_string(),
+        ..Default::default()
+    };
+    let mono = imaging::process_photo_bytes(&jpg, &mono_opts)?;
+    assert_eq!(mono.eink_bin.len(), 800 * 480 / 8);
+
+    // 7. AES-256-GCM Wi-Fi encryption round-trip + OTA manifest
+    let enc = crypto::encrypt_secret("VanHotspotSecret!2026", &cfg)?;
+    assert!(enc.starts_with("v1:"));
+    assert!(!enc.contains("VanHotspotSecret"));
+    assert_eq!(crypto::decrypt_secret(&enc, &cfg)?, "VanHotspotSecret!2026");
+
+    // 8. RBAC + Privacy Circles + NSFW Tagging + SQLi resilience
+    let circles = state.db.list_circles()?;
+    let fam_id = circles.iter().find(|c| c.name == "Family").unwrap().id.clone();
+    let fr_id = circles.iter().find(|c| c.name == "Friends").unwrap().id.clone();
+
+    let parent = state.db.create_invited_user("parent@example.com", "Parent", "user")?;
+    let buddy1 = state.db.create_invited_user("buddy1@example.com", "Buddy1", "user")?;
+    let buddy2 = state.db.create_invited_user("buddy2@example.com", "Buddy2", "user")?;
+    state.db.set_user_circles(&parent.id, &[fam_id])?;
+    state.db.set_user_circles(&buddy1.id, &[fr_id.clone()])?;
+    state.db.set_user_circles(&buddy2.id, &[fr_id])?;
+
+    let frame = state
+        .db
+        .create_frame("Buddy1 Frame'; DROP TABLE frames;--", "", "landscape", 24, true, true, "spectra6_73", false)?;
+    let code = frame.adoption_code.clone().unwrap();
+
+    let buddy1_cookie = format!("{}={}", auth::SESSION_COOKIE, auth::create_session_cookie(&cfg, &buddy1.id));
+    let buddy2_cookie = format!("{}={}", auth::SESSION_COOKIE, auth::create_session_cookie(&cfg, &buddy2.id));
+    let parent_cookie = format!("{}={}", auth::SESSION_COOKIE, auth::create_session_cookie(&cfg, &parent.id));
+
+    // Buddy1 adopts frame; code burns immediately
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/frames/adopt")
+            .header(header::COOKIE, &buddy1_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"code": code}).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Parent CANNOT friend Buddy1 (separate circles) & CANNOT view notes
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/friends/request")
+            .header(header::COOKIE, &parent_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"email":"buddy1@example.com"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK); // non-enumerating
+    assert!(state.db.list_friendships_for_user(&buddy1.id)?.incoming.is_empty());
+
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .uri(format!("/api/frames/{}/notes", frame.id))
+            .header(header::COOKIE, &parent_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Buddy2 & Buddy1 (same circle) become friends, post note + comment
+    state.db.create_friend_request(&buddy2.id, "buddy1@example.com")?;
+    let inc = state.db.list_friendships_for_user(&buddy1.id)?.incoming;
+    assert_eq!(inc.len(), 1);
+    state.db.respond_friend_request(&inc[0].friendship_id, &buddy1.id, "accept")?;
+
+    let (st, _, nbody) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/frames/{}/notes", frame.id))
+            .header(header::COOKIE, &buddy2_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"body":"Rust backend rocks!","show_on_screen":true}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let note_id = serde_json::from_slice::<Value>(&nbody).unwrap()["note"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Parent blocked from commenting on Buddy2's note
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/notes/{note_id}/comments"))
+            .header(header::COOKIE, &parent_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"body":"Sneak"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Non-admin blocked from NSFW toggle; Admin tags NSFW -> frame hidden from friend list
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("/api/frames/{}", frame.id))
+            .header(header::COOKIE, &buddy1_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"is_nsfw":true}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("/api/frames/{}", frame.id))
+            .header(header::COOKIE, &admin_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"is_nsfw":true}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let b2_acc = state.db.list_friendships_for_user(&buddy2.id)?.accepted;
+    assert!(b2_acc[0].frames.as_ref().unwrap().is_empty());
+
+    // 9. Brute-force rate limiter lockout on /api/frames/adopt (after 8 attempts -> 429!)
+    let mut got_429 = false;
+    for _ in 0..10 {
+        let (st, _, _) = send(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/frames/adopt")
+                .header("cf-connecting-ip", "203.0.113.42")
+                .header(header::COOKIE, &buddy2_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"code":"AAA-BBB"}"#))
+                .unwrap(),
+        )
+        .await;
+        if st == StatusCode::TOO_MANY_REQUESTS {
+            got_429 = true;
+            break;
+        }
+    }
+    assert!(got_429, "Adoption code brute-force limiter must trigger 429");
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    println!("FrameHub Rust self-test & security suite: ALL 9 SUITES PASSED");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn full_functional_and_security_suite() {
+        crate::run_self_tests().await.expect("self tests failed");
+    }
+}

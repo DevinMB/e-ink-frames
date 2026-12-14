@@ -1,0 +1,2295 @@
+//! Parameterized SQLite WAL database layer (100% drop-in compatible with existing FrameHub DBs).
+
+use chrono::Utc;
+use rand::Rng;
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+use crate::config::AppConfig;
+use crate::crypto;
+
+pub const MAX_WIFI_NETWORKS: usize = 5;
+const ADOPTION_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+    cfg: AppConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FrameRow {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub subtitle: String,
+    pub token: String,
+    pub orientation: String,
+    pub refresh_hours: i64,
+    pub shuffle: bool,
+    pub pinned_photo_id: Option<String>,
+    pub last_seen_at: Option<String>,
+    pub battery_pct: Option<i64>,
+    pub battery_mv: Option<i64>,
+    pub rssi: Option<i64>,
+    pub cached_count: i64,
+    pub current_photo_id: Option<String>,
+    pub low_battery_alerted_at: Option<String>,
+    pub allow_open_wifi: bool,
+    pub wifi_version: i64,
+    pub firmware_channel: String,
+    pub firmware_version: Option<String>,
+    pub board_id: Option<String>,
+    pub adoptable: bool,
+    pub adoption_code: Option<String>,
+    pub adopted_by_user_id: Option<String>,
+    pub adopted_at: Option<String>,
+    pub display_profile: String,
+    pub allow_friend_notes: bool,
+    pub is_nsfw: bool,
+    pub created_at: String,
+    pub photo_count: i64,
+    pub total_gz_bytes: i64,
+    pub cover_preview_rel: Option<String>,
+    pub member_count: i64,
+    pub user_role: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PhotoRow {
+    pub id: String,
+    pub frame_id: String,
+    pub caption: String,
+    pub sha256: String,
+    pub orientation: String,
+    pub width: i64,
+    pub height: i64,
+    pub original_rel: String,
+    pub preview_rel: String,
+    pub bin_rel: String,
+    pub gz_rel: String,
+    pub bytes_raw: i64,
+    pub bytes_gz: i64,
+    pub pinned: bool,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserRow {
+    pub id: String,
+    pub email: String,
+    pub name: String,
+    pub avatar_url: String,
+    pub google_sub: Option<String>,
+    pub role: String,
+    pub is_active: bool,
+    pub social_enabled: bool,
+    pub created_at: String,
+    pub last_login_at: Option<String>,
+    #[serde(default)]
+    pub frames: Vec<UserFrameMembership>,
+    #[serde(default)]
+    pub circles: Vec<CircleBrief>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserFrameMembership {
+    pub frame_id: String,
+    pub frame_name: String,
+    pub frame_slug: String,
+    pub role: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CircleBrief {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CircleRow {
+    pub id: String,
+    pub name: String,
+    pub created_at: String,
+    pub member_count: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WifiNetworkRow {
+    pub id: String,
+    pub ssid: String,
+    pub priority: i64,
+    pub preset_id: Option<String>,
+    pub has_password: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WifiPresetRow {
+    pub id: String,
+    pub label: String,
+    pub ssid: String,
+    pub has_password: bool,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FriendFrameBrief {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FriendPeer {
+    pub friendship_id: String,
+    pub user_id: String,
+    pub name: String,
+    pub email: String,
+    pub avatar_url: String,
+    pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frames: Option<Vec<FriendFrameBrief>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FriendshipsList {
+    pub accepted: Vec<FriendPeer>,
+    pub incoming: Vec<FriendPeer>,
+    pub outgoing: Vec<FriendPeer>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NoteCommentRow {
+    pub id: String,
+    pub note_id: String,
+    pub author_user_id: String,
+    pub author_name: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FrameNoteRow {
+    pub id: String,
+    pub frame_id: String,
+    pub photo_id: Option<String>,
+    pub author_user_id: String,
+    pub author_name: String,
+    pub body: String,
+    pub show_on_screen: bool,
+    pub created_at: String,
+    pub comments: Vec<NoteCommentRow>,
+}
+
+pub fn utc_now_iso() -> String {
+    Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+pub fn slugify(value: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in value.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "frame".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+pub fn generate_adoption_code() -> String {
+    let mut rng = rand::rngs::OsRng;
+    let chars: String = (0..6)
+        .map(|_| ADOPTION_ALPHABET[rng.gen_range(0..ADOPTION_ALPHABET.len())] as char)
+        .collect();
+    format!("{}-{}", &chars[0..3], &chars[3..6])
+}
+
+pub fn normalize_adoption_code(code: &str) -> String {
+    let clean: String = code
+        .to_uppercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if clean.len() == 6 {
+        format!("{}-{}", &clean[0..3], &clean[3..6])
+    } else {
+        String::new()
+    }
+}
+
+fn map_frame_row(row: &Row<'_>, with_stats: bool) -> rusqlite::Result<FrameRow> {
+    Ok(FrameRow {
+        id: row.get("id")?,
+        slug: row.get("slug")?,
+        name: row.get("name")?,
+        subtitle: row.get::<_, Option<String>>("subtitle")?.unwrap_or_default(),
+        token: row.get("token")?,
+        orientation: row
+            .get::<_, Option<String>>("orientation")?
+            .unwrap_or_else(|| "landscape".to_string()),
+        refresh_hours: row.get::<_, Option<i64>>("refresh_hours")?.unwrap_or(24),
+        shuffle: row.get::<_, Option<i64>>("shuffle")?.unwrap_or(1) != 0,
+        pinned_photo_id: row.get("pinned_photo_id")?,
+        last_seen_at: row.get("last_seen_at")?,
+        battery_pct: row.get("battery_pct")?,
+        battery_mv: row.get("battery_mv")?,
+        rssi: row.get("rssi")?,
+        cached_count: row.get::<_, Option<i64>>("cached_count")?.unwrap_or(0),
+        current_photo_id: row.get("current_photo_id")?,
+        low_battery_alerted_at: row.get("low_battery_alerted_at")?,
+        allow_open_wifi: row.get::<_, Option<i64>>("allow_open_wifi")?.unwrap_or(0) != 0,
+        wifi_version: row.get::<_, Option<i64>>("wifi_version")?.unwrap_or(0),
+        firmware_channel: row
+            .get::<_, Option<String>>("firmware_channel")?
+            .unwrap_or_else(|| "stable".to_string()),
+        firmware_version: row.get("firmware_version")?,
+        board_id: row.get("board_id")?,
+        adoptable: row.get::<_, Option<i64>>("adoptable")?.unwrap_or(0) != 0,
+        adoption_code: row.get("adoption_code")?,
+        adopted_by_user_id: row.get("adopted_by_user_id")?,
+        adopted_at: row.get("adopted_at")?,
+        display_profile: row
+            .get::<_, Option<String>>("display_profile")?
+            .unwrap_or_else(|| "spectra6_73".to_string()),
+        allow_friend_notes: row.get::<_, Option<i64>>("allow_friend_notes")?.unwrap_or(1) != 0,
+        is_nsfw: row.get::<_, Option<i64>>("is_nsfw")?.unwrap_or(0) != 0,
+        created_at: row.get("created_at")?,
+        photo_count: if with_stats {
+            row.get::<_, Option<i64>>("photo_count")?.unwrap_or(0)
+        } else {
+            0
+        },
+        total_gz_bytes: if with_stats {
+            row.get::<_, Option<i64>>("total_gz_bytes")?.unwrap_or(0)
+        } else {
+            0
+        },
+        cover_preview_rel: if with_stats {
+            row.get("cover_preview_rel")?
+        } else {
+            None
+        },
+        member_count: if with_stats {
+            row.get::<_, Option<i64>>("member_count")?.unwrap_or(0)
+        } else {
+            0
+        },
+        user_role: if with_stats {
+            row.get("user_role").ok().flatten()
+        } else {
+            None
+        },
+    })
+}
+
+fn map_user_row(row: &Row<'_>) -> rusqlite::Result<UserRow> {
+    Ok(UserRow {
+        id: row.get("id")?,
+        email: row.get("email")?,
+        name: row.get::<_, Option<String>>("name")?.unwrap_or_default(),
+        avatar_url: row.get::<_, Option<String>>("avatar_url")?.unwrap_or_default(),
+        google_sub: row.get("google_sub")?,
+        role: row.get::<_, Option<String>>("role")?.unwrap_or_else(|| "user".to_string()),
+        is_active: row.get::<_, Option<i64>>("is_active")?.unwrap_or(1) != 0,
+        social_enabled: row.get::<_, Option<i64>>("social_enabled")?.unwrap_or(1) != 0,
+        created_at: row.get("created_at")?,
+        last_login_at: row.get("last_login_at")?,
+        frames: Vec::new(),
+        circles: Vec::new(),
+    })
+}
+
+impl Database {
+    pub fn open(cfg: &AppConfig) -> Result<Self, String> {
+        fs::create_dir_all(&cfg.media_dir).map_err(|e| format!("Create media dir: {e}"))?;
+        let conn = Connection::open(&cfg.db_path).map_err(|e| format!("Open sqlite: {e}"))?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(|e| format!("Pragma error: {e}"))?;
+
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            cfg: cfg.clone(),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn init_schema(&self) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS frames (
+                id TEXT PRIMARY KEY,
+                slug TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                subtitle TEXT DEFAULT '',
+                token TEXT NOT NULL,
+                orientation TEXT DEFAULT 'landscape',
+                refresh_hours INTEGER DEFAULT 24,
+                shuffle INTEGER DEFAULT 1,
+                pinned_photo_id TEXT,
+                last_seen_at TEXT,
+                battery_pct INTEGER,
+                battery_mv INTEGER,
+                rssi INTEGER,
+                cached_count INTEGER DEFAULT 0,
+                current_photo_id TEXT,
+                low_battery_alerted_at TEXT,
+                allow_open_wifi INTEGER NOT NULL DEFAULT 0,
+                wifi_version INTEGER NOT NULL DEFAULT 0,
+                firmware_channel TEXT NOT NULL DEFAULT 'stable',
+                firmware_version TEXT,
+                board_id TEXT,
+                adoptable INTEGER NOT NULL DEFAULT 0,
+                adoption_code TEXT,
+                adopted_by_user_id TEXT,
+                adopted_at TEXT,
+                display_profile TEXT NOT NULL DEFAULT 'spectra6_73',
+                allow_friend_notes INTEGER NOT NULL DEFAULT 1,
+                is_nsfw INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS photos (
+                id TEXT PRIMARY KEY,
+                frame_id TEXT NOT NULL REFERENCES frames(id) ON DELETE CASCADE,
+                caption TEXT DEFAULT '',
+                sha256 TEXT NOT NULL,
+                orientation TEXT DEFAULT 'landscape',
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                original_rel TEXT NOT NULL,
+                preview_rel TEXT NOT NULL,
+                bin_rel TEXT NOT NULL,
+                gz_rel TEXT NOT NULL,
+                bytes_raw INTEGER NOT NULL,
+                bytes_gz INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_photos_frame_created
+                ON photos(frame_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS wifi_presets (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                ssid TEXT NOT NULL,
+                password_enc TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS frame_wifi_networks (
+                id TEXT PRIMARY KEY,
+                frame_id TEXT NOT NULL REFERENCES frames(id) ON DELETE CASCADE,
+                ssid TEXT NOT NULL,
+                password_enc TEXT NOT NULL DEFAULT '',
+                priority INTEGER NOT NULL DEFAULT 0,
+                preset_id TEXT REFERENCES wifi_presets(id) ON DELETE SET NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_frame_wifi_priority
+                ON frame_wifi_networks(frame_id, priority ASC);
+
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                email TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                avatar_url TEXT DEFAULT '',
+                google_sub TEXT UNIQUE,
+                role TEXT NOT NULL DEFAULT 'user',
+                is_active INTEGER NOT NULL DEFAULT 1,
+                social_enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                last_login_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS frame_memberships (
+                frame_id TEXT NOT NULL REFERENCES frames(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                role TEXT NOT NULL DEFAULT 'editor',
+                granted_by TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (frame_id, user_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_memberships_user
+                ON frame_memberships(user_id);
+
+            CREATE TABLE IF NOT EXISTS circles (
+                id TEXT PRIMARY KEY,
+                name TEXT UNIQUE NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS user_circles (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                circle_id TEXT NOT NULL REFERENCES circles(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, circle_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS friendships (
+                id TEXT PRIMARY KEY,
+                requester_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                addressee_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE (requester_id, addressee_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS frame_notes (
+                id TEXT PRIMARY KEY,
+                frame_id TEXT NOT NULL REFERENCES frames(id) ON DELETE CASCADE,
+                photo_id TEXT REFERENCES photos(id) ON DELETE SET NULL,
+                author_user_id TEXT NOT NULL,
+                author_name TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL,
+                show_on_screen INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_notes_frame_created
+                ON frame_notes(frame_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS note_comments (
+                id TEXT PRIMARY KEY,
+                note_id TEXT NOT NULL REFERENCES frame_notes(id) ON DELETE CASCADE,
+                author_user_id TEXT NOT NULL,
+                author_name TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_comments_note_created
+                ON note_comments(note_id, created_at ASC);
+            "#,
+        )
+        .map_err(|e| format!("Schema init error: {e}"))?;
+
+        // Lightweight migrations for older DBs
+        let mut frame_cols = HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(frames)")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?;
+            for c in rows.flatten() {
+                frame_cols.insert(c);
+            }
+        }
+        let migrations = [
+            ("low_battery_alerted_at", "ALTER TABLE frames ADD COLUMN low_battery_alerted_at TEXT"),
+            ("allow_open_wifi", "ALTER TABLE frames ADD COLUMN allow_open_wifi INTEGER NOT NULL DEFAULT 0"),
+            ("wifi_version", "ALTER TABLE frames ADD COLUMN wifi_version INTEGER NOT NULL DEFAULT 0"),
+            ("firmware_channel", "ALTER TABLE frames ADD COLUMN firmware_channel TEXT NOT NULL DEFAULT 'stable'"),
+            ("firmware_version", "ALTER TABLE frames ADD COLUMN firmware_version TEXT"),
+            ("board_id", "ALTER TABLE frames ADD COLUMN board_id TEXT"),
+            ("adoptable", "ALTER TABLE frames ADD COLUMN adoptable INTEGER NOT NULL DEFAULT 0"),
+            ("adoption_code", "ALTER TABLE frames ADD COLUMN adoption_code TEXT"),
+            ("adopted_by_user_id", "ALTER TABLE frames ADD COLUMN adopted_by_user_id TEXT"),
+            ("adopted_at", "ALTER TABLE frames ADD COLUMN adopted_at TEXT"),
+            ("display_profile", "ALTER TABLE frames ADD COLUMN display_profile TEXT NOT NULL DEFAULT 'spectra6_73'"),
+            ("allow_friend_notes", "ALTER TABLE frames ADD COLUMN allow_friend_notes INTEGER NOT NULL DEFAULT 1"),
+            ("is_nsfw", "ALTER TABLE frames ADD COLUMN is_nsfw INTEGER NOT NULL DEFAULT 0"),
+        ];
+        for (col, ddl) in migrations {
+            if !frame_cols.contains(col) {
+                conn.execute(ddl, []).map_err(|e| e.to_string())?;
+            }
+        }
+
+        let mut user_cols = HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(users)")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?;
+            for c in rows.flatten() {
+                user_cols.insert(c);
+            }
+        }
+        if !user_cols.contains("social_enabled") {
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN social_enabled INTEGER NOT NULL DEFAULT 1",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        // Seed Family & Friends circles on first boot
+        let c_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM circles", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if c_count == 0 {
+            let now = utc_now_iso();
+            for name in ["Family", "Friends"] {
+                conn.execute(
+                    "INSERT INTO circles (id, name, created_at) VALUES (?1, ?2, ?3)",
+                    params![Uuid::new_v4().to_string(), name, now],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        // Seed 3 starter frames on first boot
+        let f_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM frames", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if f_count == 0 {
+            let now = utc_now_iso();
+            let starters = [
+                ("travel-frame", "Travel Frame", "On the road • offline-cached"),
+                ("living-room", "Living Room", "Main gallery display"),
+                ("kitchen", "Kitchen", "Family highlights"),
+            ];
+            for (slug, name, sub) in starters {
+                conn.execute(
+                    "INSERT INTO frames (id, slug, name, subtitle, token, orientation, refresh_hours, shuffle, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'landscape', 24, 1, ?6)",
+                    params![
+                        Uuid::new_v4().to_string(),
+                        slug,
+                        name,
+                        sub,
+                        crypto::random_token_urlsafe(24),
+                        now
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn list_frames(&self, user_id: Option<&str>, is_admin: bool) -> Result<Vec<FrameRow>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        if is_admin {
+            let mut stmt = conn
+                .prepare(
+                    r#"
+                    SELECT f.*,
+                           COALESCE(s.photo_count, 0) AS photo_count,
+                           COALESCE(s.total_gz_bytes, 0) AS total_gz_bytes,
+                           (SELECT p.preview_rel FROM photos p WHERE p.frame_id = f.id ORDER BY p.created_at DESC LIMIT 1) AS cover_preview_rel,
+                           (SELECT COUNT(*) FROM frame_memberships fm WHERE fm.frame_id = f.id) AS member_count,
+                           'admin' AS user_role
+                    FROM frames f
+                    LEFT JOIN (
+                        SELECT frame_id, COUNT(*) AS photo_count, SUM(bytes_gz) AS total_gz_bytes
+                        FROM photos GROUP BY frame_id
+                    ) s ON s.frame_id = f.id
+                    ORDER BY f.created_at ASC
+                    "#,
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| map_frame_row(r, true))
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+        } else if let Some(uid) = user_id {
+            let mut stmt = conn
+                .prepare(
+                    r#"
+                    SELECT f.*,
+                           COALESCE(s.photo_count, 0) AS photo_count,
+                           COALESCE(s.total_gz_bytes, 0) AS total_gz_bytes,
+                           (SELECT p.preview_rel FROM photos p WHERE p.frame_id = f.id ORDER BY p.created_at DESC LIMIT 1) AS cover_preview_rel,
+                           (SELECT COUNT(*) FROM frame_memberships fm2 WHERE fm2.frame_id = f.id) AS member_count,
+                           fm.role AS user_role
+                    FROM frames f
+                    INNER JOIN frame_memberships fm ON fm.frame_id = f.id AND fm.user_id = ?1
+                    LEFT JOIN (
+                        SELECT frame_id, COUNT(*) AS photo_count, SUM(bytes_gz) AS total_gz_bytes
+                        FROM photos GROUP BY frame_id
+                    ) s ON s.frame_id = f.id
+                    ORDER BY f.created_at ASC
+                    "#,
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![uid], |r| map_frame_row(r, true))
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_frame(&self, frame_id: &str) -> Result<Option<FrameRow>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            r#"
+            SELECT f.*,
+                   COALESCE((SELECT COUNT(*) FROM photos p WHERE p.frame_id = f.id), 0) AS photo_count,
+                   COALESCE((SELECT SUM(p.bytes_gz) FROM photos p WHERE p.frame_id = f.id), 0) AS total_gz_bytes,
+                   (SELECT p.preview_rel FROM photos p WHERE p.frame_id = f.id ORDER BY p.created_at DESC LIMIT 1) AS cover_preview_rel,
+                   (SELECT COUNT(*) FROM frame_memberships fm WHERE fm.frame_id = f.id) AS member_count,
+                   NULL AS user_role
+            FROM frames f WHERE f.id = ?1
+            "#,
+            params![frame_id],
+            |r| map_frame_row(r, true),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn get_frame_by_slug(&self, slug: &str) -> Result<Option<FrameRow>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT * FROM frames WHERE slug = ?1",
+            params![slug],
+            |r| map_frame_row(r, false),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    fn unique_adoption_code(conn: &Connection) -> Result<String, String> {
+        for _ in 0..30 {
+            let code = generate_adoption_code();
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM frames WHERE adoption_code = ?1",
+                    params![code],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if exists.is_none() {
+                return Ok(code);
+            }
+        }
+        Err("Unable to generate unique adoption code".to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_frame(
+        &self,
+        name: &str,
+        subtitle: &str,
+        orientation: &str,
+        refresh_hours: i64,
+        shuffle: bool,
+        adoptable: bool,
+        display_profile: &str,
+        is_nsfw: bool,
+    ) -> Result<FrameRow, String> {
+        let frame_id = Uuid::new_v4().to_string();
+        let base_slug = slugify(name);
+        let mut slug = base_slug.clone();
+        let now = utc_now_iso();
+        let token = crypto::random_token_urlsafe(24);
+        let orient = if orientation == "portrait" {
+            "portrait"
+        } else {
+            "landscape"
+        };
+        let rhours = refresh_hours.clamp(1, 168);
+        let dprof = if display_profile.trim().is_empty() {
+            "spectra6_73"
+        } else {
+            display_profile.trim()
+        };
+
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut suffix = 2u32;
+            while conn
+                .query_row("SELECT 1 FROM frames WHERE slug = ?1", params![slug], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .optional()
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                slug = format!("{base_slug}-{suffix}");
+                suffix += 1;
+            }
+            let code = if adoptable {
+                Some(Self::unique_adoption_code(&conn)?)
+            } else {
+                None
+            };
+            conn.execute(
+                "INSERT INTO frames (id, slug, name, subtitle, token, orientation, refresh_hours, shuffle, adoptable, adoption_code, display_profile, is_nsfw, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    frame_id,
+                    slug,
+                    name.trim(),
+                    subtitle.trim(),
+                    token,
+                    orient,
+                    rhours,
+                    if shuffle { 1 } else { 0 },
+                    if adoptable { 1 } else { 0 },
+                    code,
+                    dprof,
+                    if is_nsfw { 1 } else { 0 },
+                    now
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        self.get_frame(&frame_id)?
+            .ok_or_else(|| "Created frame missing".to_string())
+    }
+
+    pub fn set_frame_adoptable(
+        &self,
+        frame_id: &str,
+        adoptable: bool,
+        regenerate: bool,
+    ) -> Result<Option<FrameRow>, String> {
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let existing: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT adoption_code FROM frames WHERE id = ?1",
+                    params![frame_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(cur_code) = existing else {
+                return Ok(None);
+            };
+            if adoptable {
+                let code = match cur_code {
+                    Some(c) if !c.is_empty() && !regenerate => c,
+                    _ => Self::unique_adoption_code(&conn)?,
+                };
+                conn.execute(
+                    "UPDATE frames SET adoptable = 1, adoption_code = ?1 WHERE id = ?2",
+                    params![code, frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                conn.execute(
+                    "UPDATE frames SET adoptable = 0, adoption_code = NULL WHERE id = ?1",
+                    params![frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        self.get_frame(frame_id)
+    }
+
+    pub fn adopt_frame_by_code(&self, code: &str, user_id: &str) -> Result<Option<FrameRow>, String> {
+        let norm = normalize_adoption_code(code);
+        if norm.is_empty() {
+            return Ok(None);
+        }
+        let now = utc_now_iso();
+        let frame_id: Option<String> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let found: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM frames WHERE adoptable = 1 AND adoption_code = ?1",
+                    params![norm],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(fid) = found else {
+                return Ok(None);
+            };
+            conn.execute(
+                "UPDATE frames SET adoptable = 0, adoption_code = NULL, adopted_by_user_id = ?1, adopted_at = ?2 WHERE id = ?3 AND adoptable = 1",
+                params![user_id, now, fid],
+            )
+            .map_err(|e| e.to_string())?;
+            if user_id != "local-admin" {
+                conn.execute(
+                    "INSERT INTO frame_memberships (frame_id, user_id, role, granted_by, created_at)
+                     VALUES (?1, ?2, 'editor', 'self-adoption', ?3)
+                     ON CONFLICT(frame_id, user_id) DO UPDATE SET role = 'editor'",
+                    params![fid, user_id, now],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Some(fid)
+        };
+        match frame_id {
+            Some(fid) => self.get_frame(&fid),
+            None => Ok(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_frame(
+        &self,
+        frame_id: &str,
+        name: Option<&str>,
+        subtitle: Option<&str>,
+        orientation: Option<&str>,
+        refresh_hours: Option<i64>,
+        shuffle: Option<bool>,
+        pinned_photo_id: Option<Option<&str>>,
+        token: Option<&str>,
+        allow_open_wifi: Option<bool>,
+        firmware_channel: Option<&str>,
+        display_profile: Option<&str>,
+        allow_friend_notes: Option<bool>,
+        is_nsfw: Option<bool>,
+    ) -> Result<Option<FrameRow>, String> {
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(v) = name {
+                conn.execute("UPDATE frames SET name = ?1 WHERE id = ?2", params![v.trim(), frame_id])
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = subtitle {
+                conn.execute("UPDATE frames SET subtitle = ?1 WHERE id = ?2", params![v.trim(), frame_id])
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = orientation {
+                let o = if v == "portrait" { "portrait" } else { "landscape" };
+                conn.execute("UPDATE frames SET orientation = ?1 WHERE id = ?2", params![o, frame_id])
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = refresh_hours {
+                conn.execute(
+                    "UPDATE frames SET refresh_hours = ?1 WHERE id = ?2",
+                    params![v.clamp(1, 168), frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = shuffle {
+                conn.execute(
+                    "UPDATE frames SET shuffle = ?1 WHERE id = ?2",
+                    params![if v { 1 } else { 0 }, frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = pinned_photo_id {
+                conn.execute(
+                    "UPDATE frames SET pinned_photo_id = ?1 WHERE id = ?2",
+                    params![v, frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = token {
+                conn.execute("UPDATE frames SET token = ?1 WHERE id = ?2", params![v, frame_id])
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = allow_open_wifi {
+                conn.execute(
+                    "UPDATE frames SET allow_open_wifi = ?1, wifi_version = COALESCE(wifi_version, 0) + 1 WHERE id = ?2",
+                    params![if v { 1 } else { 0 }, frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = firmware_channel {
+                let ch = if v == "canary" { "canary" } else { "stable" };
+                conn.execute(
+                    "UPDATE frames SET firmware_channel = ?1 WHERE id = ?2",
+                    params![ch, frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = display_profile {
+                conn.execute(
+                    "UPDATE frames SET display_profile = ?1 WHERE id = ?2",
+                    params![v.trim(), frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = allow_friend_notes {
+                conn.execute(
+                    "UPDATE frames SET allow_friend_notes = ?1 WHERE id = ?2",
+                    params![if v { 1 } else { 0 }, frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = is_nsfw {
+                conn.execute(
+                    "UPDATE frames SET is_nsfw = ?1 WHERE id = ?2",
+                    params![if v { 1 } else { 0 }, frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        self.get_frame(frame_id)
+    }
+
+    pub fn delete_frame(&self, frame_id: &str) -> Result<Vec<PhotoRow>, String> {
+        let photos = self.list_photos(frame_id)?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM frames WHERE id = ?1", params![frame_id])
+            .map_err(|e| e.to_string())?;
+        Ok(photos)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_telemetry(
+        &self,
+        frame_id: &str,
+        battery_pct: Option<i64>,
+        battery_mv: Option<i64>,
+        rssi: Option<i64>,
+        cached_count: Option<i64>,
+        current_photo_id: Option<&str>,
+        firmware_version: Option<&str>,
+        board_id: Option<&str>,
+    ) -> Result<Option<FrameRow>, String> {
+        let now = utc_now_iso();
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute(
+                "UPDATE frames SET last_seen_at = ?1 WHERE id = ?2",
+                params![now, frame_id],
+            )
+            .map_err(|e| e.to_string())?;
+            if let Some(v) = battery_pct {
+                conn.execute(
+                    "UPDATE frames SET battery_pct = ?1 WHERE id = ?2",
+                    params![v.clamp(0, 100), frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = battery_mv {
+                conn.execute("UPDATE frames SET battery_mv = ?1 WHERE id = ?2", params![v, frame_id])
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = rssi {
+                conn.execute("UPDATE frames SET rssi = ?1 WHERE id = ?2", params![v, frame_id])
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = cached_count {
+                conn.execute(
+                    "UPDATE frames SET cached_count = ?1 WHERE id = ?2",
+                    params![v.max(0), frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = current_photo_id {
+                conn.execute(
+                    "UPDATE frames SET current_photo_id = ?1 WHERE id = ?2",
+                    params![v, frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = firmware_version {
+                conn.execute(
+                    "UPDATE frames SET firmware_version = ?1 WHERE id = ?2",
+                    params![v.trim().chars().take(32).collect::<String>(), frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = board_id {
+                conn.execute(
+                    "UPDATE frames SET board_id = ?1 WHERE id = ?2",
+                    params![v.trim().chars().take(64).collect::<String>(), frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        self.get_frame(frame_id)
+    }
+
+    pub fn set_low_battery_alerted(&self, frame_id: &str, alerted_at: Option<&str>) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE frames SET low_battery_alerted_at = ?1 WHERE id = ?2",
+            params![alerted_at, frame_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ---------- Photos ----------
+
+    pub fn list_photos(&self, frame_id: &str) -> Result<Vec<PhotoRow>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let pinned_id: Option<String> = conn
+            .query_row(
+                "SELECT pinned_photo_id FROM frames WHERE id = ?1",
+                params![frame_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .flatten();
+
+        let mut stmt = conn
+            .prepare("SELECT * FROM photos WHERE frame_id = ?1 ORDER BY created_at DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![frame_id], |r| {
+                let id: String = r.get("id")?;
+                let pinned = pinned_id.as_deref() == Some(id.as_str());
+                Ok(PhotoRow {
+                    id,
+                    frame_id: r.get("frame_id")?,
+                    caption: r.get::<_, Option<String>>("caption")?.unwrap_or_default(),
+                    sha256: r.get("sha256")?,
+                    orientation: r
+                        .get::<_, Option<String>>("orientation")?
+                        .unwrap_or_else(|| "landscape".to_string()),
+                    width: r.get("width")?,
+                    height: r.get("height")?,
+                    original_rel: r.get("original_rel")?,
+                    preview_rel: r.get("preview_rel")?,
+                    bin_rel: r.get("bin_rel")?,
+                    gz_rel: r.get("gz_rel")?,
+                    bytes_raw: r.get("bytes_raw")?,
+                    bytes_gz: r.get("bytes_gz")?,
+                    pinned,
+                    created_at: r.get("created_at")?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_photo(&self, frame_id: &str, photo_id: &str) -> Result<Option<PhotoRow>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let pinned_id: Option<String> = conn
+            .query_row(
+                "SELECT pinned_photo_id FROM frames WHERE id = ?1",
+                params![frame_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .flatten();
+        conn.query_row(
+            "SELECT * FROM photos WHERE frame_id = ?1 AND id = ?2",
+            params![frame_id, photo_id],
+            |r| {
+                let id: String = r.get("id")?;
+                Ok(PhotoRow {
+                    pinned: pinned_id.as_deref() == Some(id.as_str()),
+                    id,
+                    frame_id: r.get("frame_id")?,
+                    caption: r.get::<_, Option<String>>("caption")?.unwrap_or_default(),
+                    sha256: r.get("sha256")?,
+                    orientation: r
+                        .get::<_, Option<String>>("orientation")?
+                        .unwrap_or_else(|| "landscape".to_string()),
+                    width: r.get("width")?,
+                    height: r.get("height")?,
+                    original_rel: r.get("original_rel")?,
+                    preview_rel: r.get("preview_rel")?,
+                    bin_rel: r.get("bin_rel")?,
+                    gz_rel: r.get("gz_rel")?,
+                    bytes_raw: r.get("bytes_raw")?,
+                    bytes_gz: r.get("bytes_gz")?,
+                    created_at: r.get("created_at")?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn insert_photo(&self, p: &PhotoRow) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO photos (id, frame_id, caption, sha256, orientation, width, height, original_rel, preview_rel, bin_rel, gz_rel, bytes_raw, bytes_gz, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                p.id,
+                p.frame_id,
+                p.caption,
+                p.sha256,
+                p.orientation,
+                p.width,
+                p.height,
+                p.original_rel,
+                p.preview_rel,
+                p.bin_rel,
+                p.gz_rel,
+                p.bytes_raw,
+                p.bytes_gz,
+                p.created_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_photo_rendered(
+        &self,
+        photo_id: &str,
+        sha256: &str,
+        bytes_raw: i64,
+        bytes_gz: i64,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE photos SET sha256 = ?1, bytes_raw = ?2, bytes_gz = ?3 WHERE id = ?4",
+            params![sha256, bytes_raw, bytes_gz, photo_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_photo(&self, frame_id: &str, photo_id: &str) -> Result<Option<PhotoRow>, String> {
+        let existing = self.get_photo(frame_id, photo_id)?;
+        let Some(p) = existing else {
+            return Ok(None);
+        };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM photos WHERE frame_id = ?1 AND id = ?2",
+            params![frame_id, photo_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE frames SET pinned_photo_id = NULL WHERE id = ?1 AND pinned_photo_id = ?2",
+            params![frame_id, photo_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Some(p))
+    }
+
+    // ---------- Users & RBAC ----------
+
+    pub fn get_user(&self, user_id: &str) -> Result<Option<UserRow>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row("SELECT * FROM users WHERE id = ?1", params![user_id], map_user_row)
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_user_by_email(&self, email: &str) -> Result<Option<UserRow>, String> {
+        let norm = email.trim().to_lowercase();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT * FROM users WHERE lower(email) = ?1",
+            params![norm],
+            map_user_row,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn upsert_google_user(
+        &self,
+        email: &str,
+        name: &str,
+        avatar_url: &str,
+        google_sub: &str,
+        promote_admin: bool,
+    ) -> Result<UserRow, String> {
+        let norm_email = email.trim().to_lowercase();
+        let now = utc_now_iso();
+        let display = if name.trim().is_empty() {
+            norm_email.split('@').next().unwrap_or("User").to_string()
+        } else {
+            name.trim().to_string()
+        };
+        let uid: String = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let existing: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT id, role FROM users WHERE google_sub = ?1 OR lower(email) = ?2",
+                    params![google_sub, norm_email],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+
+            if let Some((eid, erole)) = existing {
+                let role = if promote_admin { "admin" } else { erole.as_str() };
+                conn.execute(
+                    "UPDATE users SET email = ?1, name = ?2, avatar_url = ?3, google_sub = ?4, role = ?5, last_login_at = ?6 WHERE id = ?7",
+                    params![norm_email, display, avatar_url, google_sub, role, now, eid],
+                )
+                .map_err(|e| e.to_string())?;
+                eid
+            } else {
+                let nid = Uuid::new_v4().to_string();
+                let role = if promote_admin { "admin" } else { "user" };
+                conn.execute(
+                    "INSERT INTO users (id, email, name, avatar_url, google_sub, role, is_active, social_enabled, created_at, last_login_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 1, ?7, ?8)",
+                    params![nid, norm_email, display, avatar_url, google_sub, role, now, now],
+                )
+                .map_err(|e| e.to_string())?;
+                nid
+            }
+        };
+        self.get_user(&uid)?
+            .ok_or_else(|| "Upserted user missing".to_string())
+    }
+
+    pub fn create_invited_user(&self, email: &str, name: &str, role: &str) -> Result<UserRow, String> {
+        let norm_email = email.trim().to_lowercase();
+        let now = utc_now_iso();
+        let clean_role = if role == "admin" { "admin" } else { "user" };
+        let uid: String = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM users WHERE lower(email) = ?1",
+                    params![norm_email],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(eid) = existing {
+                conn.execute(
+                    "UPDATE users SET name = CASE WHEN ?1 != '' THEN ?1 ELSE name END, role = ?2, is_active = 1 WHERE id = ?3",
+                    params![name.trim(), clean_role, eid],
+                )
+                .map_err(|e| e.to_string())?;
+                eid
+            } else {
+                let nid = Uuid::new_v4().to_string();
+                let disp = if name.trim().is_empty() {
+                    norm_email.split('@').next().unwrap_or("Member").to_string()
+                } else {
+                    name.trim().to_string()
+                };
+                conn.execute(
+                    "INSERT INTO users (id, email, name, avatar_url, google_sub, role, is_active, social_enabled, created_at)
+                     VALUES (?1, ?2, ?3, '', NULL, ?4, 1, 1, ?5)",
+                    params![nid, norm_email, disp, clean_role, now],
+                )
+                .map_err(|e| e.to_string())?;
+                nid
+            }
+        };
+        self.get_user(&uid)?
+            .ok_or_else(|| "Invited user missing".to_string())
+    }
+
+    pub fn update_user(
+        &self,
+        user_id: &str,
+        role: Option<&str>,
+        is_active: Option<bool>,
+        social_enabled: Option<bool>,
+        name: Option<&str>,
+    ) -> Result<Option<UserRow>, String> {
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(r) = role {
+                if r == "admin" || r == "user" {
+                    conn.execute("UPDATE users SET role = ?1 WHERE id = ?2", params![r, user_id])
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            if let Some(v) = is_active {
+                conn.execute(
+                    "UPDATE users SET is_active = ?1 WHERE id = ?2",
+                    params![if v { 1 } else { 0 }, user_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = social_enabled {
+                conn.execute(
+                    "UPDATE users SET social_enabled = ?1 WHERE id = ?2",
+                    params![if v { 1 } else { 0 }, user_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = name {
+                conn.execute("UPDATE users SET name = ?1 WHERE id = ?2", params![v.trim(), user_id])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        self.get_user(user_id)
+    }
+
+    pub fn list_users_with_memberships(&self) -> Result<Vec<UserRow>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut users = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT * FROM users ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, created_at ASC")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([], map_user_row).map_err(|e| e.to_string())?;
+            for r in rows {
+                users.push(r.map_err(|e| e.to_string())?);
+            }
+        }
+
+        let mut mems_by_user: HashMap<String, Vec<UserFrameMembership>> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT fm.user_id, fm.frame_id, fm.role, f.name, f.slug
+                     FROM frame_memberships fm
+                     INNER JOIN frames f ON f.id = fm.frame_id
+                     ORDER BY f.name ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        UserFrameMembership {
+                            frame_id: r.get(1)?,
+                            role: r.get(2)?,
+                            frame_name: r.get(3)?,
+                            frame_slug: r.get(4)?,
+                        },
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows.flatten() {
+                mems_by_user.entry(r.0).or_default().push(r.1);
+            }
+        }
+
+        let mut circles_by_user: HashMap<String, Vec<CircleBrief>> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT uc.user_id, c.id, c.name
+                     FROM user_circles uc
+                     INNER JOIN circles c ON c.id = uc.circle_id
+                     ORDER BY c.name ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        CircleBrief {
+                            id: r.get(1)?,
+                            name: r.get(2)?,
+                        },
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows.flatten() {
+                circles_by_user.entry(r.0).or_default().push(r.1);
+            }
+        }
+
+        for u in &mut users {
+            u.frames = mems_by_user.remove(&u.id).unwrap_or_default();
+            u.circles = circles_by_user.remove(&u.id).unwrap_or_default();
+        }
+        Ok(users)
+    }
+
+    pub fn get_membership_role(&self, frame_id: &str, user_id: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT role FROM frame_memberships WHERE frame_id = ?1 AND user_id = ?2",
+            params![frame_id, user_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn set_user_frame_memberships(
+        &self,
+        user_id: &str,
+        memberships: &[(String, String)],
+        granted_by: &str,
+    ) -> Result<Vec<UserFrameMembership>, String> {
+        let now = utc_now_iso();
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut valid = HashSet::new();
+            {
+                let mut stmt = conn.prepare("SELECT id FROM frames").map_err(|e| e.to_string())?;
+                for id in stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?
+                    .flatten()
+                {
+                    valid.insert(id);
+                }
+            }
+            conn.execute(
+                "DELETE FROM frame_memberships WHERE user_id = ?1",
+                params![user_id],
+            )
+            .map_err(|e| e.to_string())?;
+            let mut seen = HashSet::new();
+            for (fid, role) in memberships {
+                if !valid.contains(fid) || !seen.insert(fid.clone()) {
+                    continue;
+                }
+                let r = if role == "viewer" { "viewer" } else { "editor" };
+                conn.execute(
+                    "INSERT INTO frame_memberships (frame_id, user_id, role, granted_by, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![fid, user_id, r, granted_by, now],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        let all = self.list_users_with_memberships()?;
+        Ok(all
+            .into_iter()
+            .find(|u| u.id == user_id)
+            .map(|u| u.frames)
+            .unwrap_or_default())
+    }
+
+    // ---------- Encrypted Wi-Fi Networks & Presets ----------
+
+    pub fn list_frame_wifi(
+        &self,
+        frame_id: &str,
+        include_secrets: bool,
+    ) -> Result<Vec<WifiNetworkRow>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, ssid, password_enc, priority, preset_id, created_at
+                 FROM frame_wifi_networks WHERE frame_id = ?1 ORDER BY priority ASC, created_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![frame_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, ssid, pwd_enc, priority, preset_id, created_at) =
+                row.map_err(|e| e.to_string())?;
+            let pass = if include_secrets {
+                let dec = if pwd_enc.is_empty() {
+                    String::new()
+                } else {
+                    crypto::decrypt_secret(&pwd_enc, &self.cfg).unwrap_or_default()
+                };
+                Some(dec)
+            } else {
+                None
+            };
+            out.push(WifiNetworkRow {
+                id,
+                ssid,
+                priority,
+                preset_id,
+                has_password: !pwd_enc.is_empty(),
+                pass,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn set_frame_wifi(
+        &self,
+        frame_id: &str,
+        networks: &[(Option<String>, Option<String>, String, Option<String>)],
+        allow_open_wifi: Option<bool>,
+    ) -> Result<(FrameRow, Vec<WifiNetworkRow>), String> {
+        let now = utc_now_iso();
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut existing_by_id: HashMap<String, String> = HashMap::new();
+            let mut existing_by_ssid: HashMap<String, String> = HashMap::new();
+            {
+                let mut stmt = conn
+                    .prepare("SELECT id, ssid, password_enc FROM frame_wifi_networks WHERE frame_id = ?1")
+                    .map_err(|e| e.to_string())?;
+                for row in stmt
+                    .query_map(params![frame_id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?
+                    .flatten()
+                {
+                    existing_by_id.insert(row.0, row.2.clone());
+                    existing_by_ssid.insert(row.1, row.2);
+                }
+            }
+
+            let mut presets: HashMap<String, (String, String)> = HashMap::new();
+            {
+                let mut stmt = conn
+                    .prepare("SELECT id, ssid, password_enc FROM wifi_presets")
+                    .map_err(|e| e.to_string())?;
+                for row in stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?
+                    .flatten()
+                {
+                    presets.insert(row.0, (row.1, row.2));
+                }
+            }
+
+            conn.execute(
+                "DELETE FROM frame_wifi_networks WHERE frame_id = ?1",
+                params![frame_id],
+            )
+            .map_err(|e| e.to_string())?;
+
+            let mut seen_ssids = HashSet::new();
+            let mut priority = 0i64;
+            for (opt_id, opt_preset, raw_ssid, opt_pass) in networks.iter().take(MAX_WIFI_NETWORKS) {
+                let mut ssid = raw_ssid.trim().chars().take(64).collect::<String>();
+                let mut pwd_enc = String::new();
+
+                if let Some(pid) = opt_preset {
+                    if let Some((pssid, ppwd)) = presets.get(pid) {
+                        if ssid.is_empty() {
+                            ssid = pssid.clone();
+                        }
+                        pwd_enc = ppwd.clone();
+                    }
+                }
+                if ssid.is_empty() || !seen_ssids.insert(ssid.clone()) {
+                    continue;
+                }
+
+                if let Some(plain) = opt_pass {
+                    pwd_enc = if plain.is_empty() {
+                        String::new()
+                    } else {
+                        crypto::encrypt_secret(plain, &self.cfg)?
+                    };
+                } else if pwd_enc.is_empty() {
+                    if let Some(eid) = opt_id {
+                        if let Some(prev) = existing_by_id.get(eid) {
+                            pwd_enc = prev.clone();
+                        }
+                    }
+                    if pwd_enc.is_empty() {
+                        if let Some(prev) = existing_by_ssid.get(&ssid) {
+                            pwd_enc = prev.clone();
+                        }
+                    }
+                }
+
+                let row_id = opt_id
+                    .as_ref()
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+                conn.execute(
+                    "INSERT INTO frame_wifi_networks (id, frame_id, ssid, password_enc, priority, preset_id, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![row_id, frame_id, ssid, pwd_enc, priority, opt_preset, now],
+                )
+                .map_err(|e| e.to_string())?;
+                priority += 1;
+            }
+
+            if let Some(open_wifi) = allow_open_wifi {
+                conn.execute(
+                    "UPDATE frames SET allow_open_wifi = ?1, wifi_version = COALESCE(wifi_version, 0) + 1 WHERE id = ?2",
+                    params![if open_wifi { 1 } else { 0 }, frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                conn.execute(
+                    "UPDATE frames SET wifi_version = COALESCE(wifi_version, 0) + 1 WHERE id = ?1",
+                    params![frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        let frame = self
+            .get_frame(frame_id)?
+            .ok_or_else(|| "Frame not found".to_string())?;
+        let nets = self.list_frame_wifi(frame_id, false)?;
+        Ok((frame, nets))
+    }
+
+    pub fn list_wifi_presets(&self) -> Result<Vec<WifiPresetRow>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare("SELECT id, label, ssid, password_enc, created_at FROM wifi_presets ORDER BY created_at DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                let enc: String = r.get(3)?;
+                Ok(WifiPresetRow {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    ssid: r.get(2)?,
+                    has_password: !enc.is_empty(),
+                    created_at: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_wifi_preset(
+        &self,
+        label: &str,
+        ssid: &str,
+        password: &str,
+    ) -> Result<WifiPresetRow, String> {
+        let pid = Uuid::new_v4().to_string();
+        let now = utc_now_iso();
+        let enc = if password.is_empty() {
+            String::new()
+        } else {
+            crypto::encrypt_secret(password, &self.cfg)?
+        };
+        let clean_label: String = label.trim().chars().take(60).collect();
+        let clean_ssid: String = ssid.trim().chars().take(64).collect();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO wifi_presets (id, label, ssid, password_enc, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![pid, clean_label, clean_ssid, enc, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(WifiPresetRow {
+            id: pid,
+            label: clean_label,
+            ssid: clean_ssid,
+            has_password: !enc.is_empty(),
+            created_at: now,
+        })
+    }
+
+    pub fn delete_wifi_preset(&self, preset_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let n = conn
+            .execute("DELETE FROM wifi_presets WHERE id = ?1", params![preset_id])
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    // ---------- Privacy Circles, Segregated Friends, Board Notes & Comments ----------
+
+    pub fn list_circles(&self) -> Result<Vec<CircleRow>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.id, c.name, c.created_at,
+                        (SELECT COUNT(*) FROM user_circles uc WHERE uc.circle_id = c.id) AS member_count
+                 FROM circles c ORDER BY c.name ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(CircleRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    created_at: r.get(2)?,
+                    member_count: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_circle(&self, name: &str) -> Result<CircleRow, String> {
+        let clean: String = name.trim().chars().take(50).collect();
+        let now = utc_now_iso();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = conn
+            .query_row(
+                "SELECT id, name, created_at FROM circles WHERE lower(name) = lower(?1)",
+                params![clean],
+                |r| {
+                    Ok(CircleRow {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        created_at: r.get(2)?,
+                        member_count: 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(existing);
+        }
+        let cid = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO circles (id, name, created_at) VALUES (?1, ?2, ?3)",
+            params![cid, clean, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(CircleRow {
+            id: cid,
+            name: clean,
+            created_at: now,
+            member_count: 0,
+        })
+    }
+
+    pub fn delete_circle(&self, circle_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let n = conn
+            .execute("DELETE FROM circles WHERE id = ?1", params![circle_id])
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    pub fn set_user_circles(&self, user_id: &str, circle_ids: &[String]) -> Result<Vec<CircleBrief>, String> {
+        let now = utc_now_iso();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut valid = HashSet::new();
+        {
+            let mut stmt = conn.prepare("SELECT id FROM circles").map_err(|e| e.to_string())?;
+            for id in stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .flatten()
+            {
+                valid.insert(id);
+            }
+        }
+        conn.execute("DELETE FROM user_circles WHERE user_id = ?1", params![user_id])
+            .map_err(|e| e.to_string())?;
+        let mut seen = HashSet::new();
+        for cid in circle_ids {
+            if valid.contains(cid) && seen.insert(cid.clone()) {
+                conn.execute(
+                    "INSERT INTO user_circles (user_id, circle_id, created_at) VALUES (?1, ?2, ?3)",
+                    params![user_id, cid, now],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.id, c.name FROM user_circles uc
+                 INNER JOIN circles c ON c.id = uc.circle_id
+                 WHERE uc.user_id = ?1 ORDER BY c.name ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let out = stmt
+            .query_map(params![user_id], |r| {
+                Ok(CircleBrief {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        Ok(out)
+    }
+
+    fn users_share_circle_conn(conn: &Connection, user_a: &str, user_b: &str) -> bool {
+        if user_a == user_b {
+            return true;
+        }
+        if user_a == "local-admin" || user_b == "local-admin" {
+            return true;
+        }
+        let ua: Option<(String, i64, i64)> = conn
+            .query_row(
+                "SELECT role, is_active, social_enabled FROM users WHERE id = ?1",
+                params![user_a],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let ub: Option<(String, i64, i64)> = conn
+            .query_row(
+                "SELECT role, is_active, social_enabled FROM users WHERE id = ?1",
+                params![user_b],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (Some(a), Some(b)) = (ua, ub) else {
+            return false;
+        };
+        if a.1 == 0 || b.1 == 0 || a.2 == 0 || b.2 == 0 {
+            return false;
+        }
+        if a.0 == "admin" || b.0 == "admin" {
+            return true;
+        }
+        conn.query_row(
+            "SELECT 1 FROM user_circles a INNER JOIN user_circles b ON a.circle_id = b.circle_id WHERE a.user_id = ?1 AND b.user_id = ?2 LIMIT 1",
+            params![user_a, user_b],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
+    pub fn create_friend_request(&self, requester_id: &str, target_email: &str) -> Result<bool, String> {
+        let Some(target) = self.get_user_by_email(target_email)? else {
+            return Ok(false);
+        };
+        if target.id == requester_id {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if !Self::users_share_circle_conn(&conn, requester_id, &target.id) {
+            return Ok(false);
+        }
+        let now = utc_now_iso();
+        let existing: Option<(String, String)> = conn
+            .query_row(
+                "SELECT id, status FROM friendships
+                 WHERE (requester_id = ?1 AND addressee_id = ?2) OR (requester_id = ?2 AND addressee_id = ?1)",
+                params![requester_id, target.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        if let Some((fid, status)) = existing {
+            if status == "declined" {
+                conn.execute(
+                    "UPDATE friendships SET requester_id = ?1, addressee_id = ?2, status = 'pending', updated_at = ?3 WHERE id = ?4",
+                    params![requester_id, target.id, now, fid],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            return Ok(true);
+        }
+
+        conn.execute(
+            "INSERT INTO friendships (id, requester_id, addressee_id, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'pending', ?4, ?5)",
+            params![Uuid::new_v4().to_string(), requester_id, target.id, now, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    pub fn respond_friend_request(
+        &self,
+        friendship_id: &str,
+        user_id: &str,
+        action: &str,
+    ) -> Result<Option<String>, String> {
+        let now = utc_now_iso();
+        let new_status = if action == "accept" { "accepted" } else { "declined" };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT requester_id, addressee_id FROM friendships WHERE id = ?1 AND addressee_id = ?2",
+                params![friendship_id, user_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((req_id, add_id)) = row else {
+            return Ok(None);
+        };
+        if new_status == "accepted" && !Self::users_share_circle_conn(&conn, &req_id, &add_id) {
+            return Ok(None);
+        }
+        conn.execute(
+            "UPDATE friendships SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![new_status, now, friendship_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Some(new_status.to_string()))
+    }
+
+    pub fn delete_friendship(&self, friendship_id: &str, user_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let n = conn
+            .execute(
+                "DELETE FROM friendships WHERE id = ?1 AND (requester_id = ?2 OR addressee_id = ?2)",
+                params![friendship_id, user_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    pub fn list_friendships_for_user(&self, user_id: &str) -> Result<FriendshipsList, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT f.id, f.requester_id, f.addressee_id, f.status, f.created_at,
+                        u_req.name, u_req.email, u_req.avatar_url,
+                        u_add.name, u_add.email, u_add.avatar_url
+                 FROM friendships f
+                 INNER JOIN users u_req ON u_req.id = f.requester_id
+                 INNER JOIN users u_add ON u_add.id = f.addressee_id
+                 WHERE (f.requester_id = ?1 OR f.addressee_id = ?1) AND f.status != 'declined'
+                 ORDER BY f.updated_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let raw_rows: Vec<(String, String, String, String, String, String, String, String, String, String, String)> = stmt
+            .query_map(params![user_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    r.get(6)?,
+                    r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                    r.get(9)?,
+                    r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+
+        let mut accepted = Vec::new();
+        let mut incoming = Vec::new();
+        let mut outgoing = Vec::new();
+
+        for (fid, req_id, add_id, status, created_at, rn, re, ra, an, ae, aa) in raw_rows {
+            let is_req = req_id == user_id;
+            let other_id = if is_req { add_id } else { req_id };
+            if !Self::users_share_circle_conn(&conn, user_id, &other_id) {
+                continue;
+            }
+            let mut peer = FriendPeer {
+                friendship_id: fid,
+                user_id: other_id.clone(),
+                name: if is_req { an } else { rn },
+                email: if is_req { ae } else { re },
+                avatar_url: if is_req { aa } else { ra },
+                created_at,
+                frames: None,
+            };
+            if status == "accepted" {
+                let mut fstmt = conn
+                    .prepare(
+                        "SELECT fr.id, fr.name, fr.slug
+                         FROM frame_memberships fm
+                         INNER JOIN frames fr ON fr.id = fm.frame_id
+                         WHERE fm.user_id = ?1 AND fm.role = 'editor' AND fr.allow_friend_notes = 1 AND fr.is_nsfw = 0
+                         ORDER BY fr.name ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let frames: Vec<FriendFrameBrief> = fstmt
+                    .query_map(params![other_id], |r| {
+                        Ok(FriendFrameBrief {
+                            id: r.get(0)?,
+                            name: r.get(1)?,
+                            slug: r.get(2)?,
+                        })
+                    })
+                    .map_err(|e| e.to_string())?
+                    .flatten()
+                    .collect();
+                peer.frames = Some(frames);
+                accepted.push(peer);
+            } else if !is_req {
+                incoming.push(peer);
+            } else {
+                outgoing.push(peer);
+            }
+        }
+
+        Ok(FriendshipsList {
+            accepted,
+            incoming,
+            outgoing,
+        })
+    }
+
+    pub fn is_friend_of_frame_editor(&self, frame_id: &str, user_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let allow: Option<i64> = conn
+            .query_row(
+                "SELECT allow_friend_notes FROM frames WHERE id = ?1",
+                params![frame_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if allow.unwrap_or(0) == 0 {
+            return Ok(false);
+        }
+        let mut stmt = conn
+            .prepare("SELECT user_id FROM frame_memberships WHERE frame_id = ?1 AND role = 'editor'")
+            .map_err(|e| e.to_string())?;
+        let editors: Vec<String> = stmt
+            .query_map(params![frame_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+
+        for ed in editors {
+            if !Self::users_share_circle_conn(&conn, user_id, &ed) {
+                continue;
+            }
+            let accepted: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM friendships
+                     WHERE status = 'accepted'
+                       AND ((requester_id = ?1 AND addressee_id = ?2) OR (requester_id = ?2 AND addressee_id = ?1))
+                     LIMIT 1",
+                    params![user_id, ed],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if accepted.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn create_frame_note(
+        &self,
+        frame_id: &str,
+        photo_id: Option<&str>,
+        author_user_id: &str,
+        author_name: &str,
+        body: &str,
+        show_on_screen: bool,
+    ) -> Result<FrameNoteRow, String> {
+        let nid = Uuid::new_v4().to_string();
+        let now = utc_now_iso();
+        let clean: String = body
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(180)
+            .collect();
+        let auth_name = if author_name.trim().is_empty() {
+            "Friend"
+        } else {
+            author_name.trim()
+        };
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            if show_on_screen {
+                conn.execute(
+                    "UPDATE frame_notes SET show_on_screen = 0 WHERE frame_id = ?1",
+                    params![frame_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            conn.execute(
+                "INSERT INTO frame_notes (id, frame_id, photo_id, author_user_id, author_name, body, show_on_screen, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    nid,
+                    frame_id,
+                    photo_id,
+                    author_user_id,
+                    auth_name,
+                    clean,
+                    if show_on_screen { 1 } else { 0 },
+                    now
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        self.get_frame_note(&nid)?
+            .ok_or_else(|| "Created note missing".to_string())
+    }
+
+    pub fn get_frame_note(&self, note_id: &str) -> Result<Option<FrameNoteRow>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let note: Option<FrameNoteRow> = conn
+            .query_row(
+                "SELECT id, frame_id, photo_id, author_user_id, author_name, body, show_on_screen, created_at
+                 FROM frame_notes WHERE id = ?1",
+                params![note_id],
+                |r| {
+                    Ok(FrameNoteRow {
+                        id: r.get(0)?,
+                        frame_id: r.get(1)?,
+                        photo_id: r.get(2)?,
+                        author_user_id: r.get(3)?,
+                        author_name: r.get(4)?,
+                        body: r.get(5)?,
+                        show_on_screen: r.get::<_, i64>(6)? != 0,
+                        created_at: r.get(7)?,
+                        comments: Vec::new(),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let Some(mut n) = note else {
+            return Ok(None);
+        };
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, note_id, author_user_id, author_name, body, created_at
+                 FROM note_comments WHERE note_id = ?1 ORDER BY created_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        n.comments = stmt
+            .query_map(params![note_id], |r| {
+                Ok(NoteCommentRow {
+                    id: r.get(0)?,
+                    note_id: r.get(1)?,
+                    author_user_id: r.get(2)?,
+                    author_name: r.get(3)?,
+                    body: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        Ok(Some(n))
+    }
+
+    pub fn list_frame_notes(&self, frame_id: &str) -> Result<Vec<FrameNoteRow>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, frame_id, photo_id, author_user_id, author_name, body, show_on_screen, created_at
+                 FROM frame_notes WHERE frame_id = ?1 ORDER BY created_at DESC LIMIT 40",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut notes: Vec<FrameNoteRow> = stmt
+            .query_map(params![frame_id], |r| {
+                Ok(FrameNoteRow {
+                    id: r.get(0)?,
+                    frame_id: r.get(1)?,
+                    photo_id: r.get(2)?,
+                    author_user_id: r.get(3)?,
+                    author_name: r.get(4)?,
+                    body: r.get(5)?,
+                    show_on_screen: r.get::<_, i64>(6)? != 0,
+                    created_at: r.get(7)?,
+                    comments: Vec::new(),
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+
+        for n in &mut notes {
+            let mut cstmt = conn
+                .prepare(
+                    "SELECT id, note_id, author_user_id, author_name, body, created_at
+                     FROM note_comments WHERE note_id = ?1 ORDER BY created_at ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            n.comments = cstmt
+                .query_map(params![n.id], |r| {
+                    Ok(NoteCommentRow {
+                        id: r.get(0)?,
+                        note_id: r.get(1)?,
+                        author_user_id: r.get(2)?,
+                        author_name: r.get(3)?,
+                        body: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+        }
+        Ok(notes)
+    }
+
+    pub fn delete_frame_note(&self, note_id: &str) -> Result<Option<FrameNoteRow>, String> {
+        let existing = self.get_frame_note(note_id)?;
+        if existing.is_none() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM frame_notes WHERE id = ?1", params![note_id])
+            .map_err(|e| e.to_string())?;
+        Ok(existing)
+    }
+
+    pub fn add_note_comment(
+        &self,
+        note_id: &str,
+        author_user_id: &str,
+        author_name: &str,
+        body: &str,
+    ) -> Result<NoteCommentRow, String> {
+        let cid = Uuid::new_v4().to_string();
+        let now = utc_now_iso();
+        let clean: String = body
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(280)
+            .collect();
+        let auth_name = if author_name.trim().is_empty() {
+            "Member"
+        } else {
+            author_name.trim()
+        };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO note_comments (id, note_id, author_user_id, author_name, body, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![cid, note_id, author_user_id, auth_name, clean, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(NoteCommentRow {
+            id: cid,
+            note_id: note_id.to_string(),
+            author_user_id: author_user_id.to_string(),
+            author_name: auth_name.to_string(),
+            body: clean,
+            created_at: now,
+        })
+    }
+}

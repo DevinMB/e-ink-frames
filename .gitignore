@@ -19,5 +19,8 @@ __pycache__/
 firmware/.pio/
 firmware/.vscode/
 
+# Rust build artifacts
+server-rs/target/
+
 # OS
 .DS_Store
