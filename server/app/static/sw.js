@@ -1,5 +1,5 @@
 /* FrameHub PWA Service Worker — app-shell cache + Web Share Target handoff */
-const CACHE_NAME = "framehub-shell-v16";
+const CACHE_NAME = "framehub-shell-v17";
 const SHELL_URLS = [
   "/manifest.webmanifest",
   "/static/icons/icon.svg",
@@ -25,6 +25,11 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
+
+  // Never intercept cross-origin requests (e.g. Google profile avatars, fonts, CDN scripts)
+  if (url.origin !== self.location.origin) {
+    return;
+  }
 
   // Intercept Android Web Share Target POST and stash shared image for the app page
   if (event.request.method === "POST" && url.searchParams.get("shared") === "1") {
