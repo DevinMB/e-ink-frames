@@ -532,7 +532,7 @@ function updateLightboxView() {
   $("#lightboxImg").src = (state.lightboxMode === "eink" ? p.preview_url : p.original_url) + bust;
   $("#lbEinkBtn").classList.toggle("active", state.lightboxMode === "eink");
   $("#lbOrigBtn").classList.toggle("active", state.lightboxMode === "original");
-  $("#lbPinBtn").textContent = p.pinned ? "Unpin" : "Pin to show next";
+  $("#lbPinBtn").textContent = p.pinned ? "Unpin" : "Show next";
   const canEdit = canEditActiveFrame();
   $("#lbEditBtn")?.classList.toggle("hidden", !canEdit);
   $("#lbPinBtn")?.classList.toggle("hidden", !canEdit);
@@ -1972,6 +1972,7 @@ function renderObservabilityDashboard(data) {
     const tr = document.createElement("tr");
 
     const tdName = document.createElement("td");
+    tdName.className = "cell-primary";
     const st = document.createElement("strong");
     st.textContent = f.name;
     const sub = document.createElement("div");
@@ -1981,6 +1982,9 @@ function renderObservabilityDashboard(data) {
     tdName.append(st, sub);
 
     const tdStatus = document.createElement("td");
+    tdStatus.dataset.label = "Status";
+    const stWrap = document.createElement("div");
+    stWrap.className = "cell-val-stack";
     const badge = document.createElement("span");
     badge.className = `obs-status-badge ${f.status}`;
     badge.textContent = f.status;
@@ -1988,9 +1992,11 @@ function renderObservabilityDashboard(data) {
     seen.className = "field-hint";
     seen.style.margin = "3px 0 0";
     seen.textContent = fmtRelative(f.last_seen_at);
-    tdStatus.append(badge, seen);
+    stWrap.append(badge, seen);
+    tdStatus.appendChild(stWrap);
 
     const tdBatt = document.createElement("td");
+    tdBatt.dataset.label = "Battery";
     const bWrap = document.createElement("div");
     bWrap.className = "obs-batt-cell";
     const bTxt = document.createElement("span");
@@ -1999,6 +2005,7 @@ function renderObservabilityDashboard(data) {
     tdBatt.appendChild(bWrap);
 
     const tdRssi = document.createElement("td");
+    tdRssi.dataset.label = "Wi-Fi RSSI";
     if (f.rssi != null) {
       const qual = f.rssi >= -60 ? "Strong" : f.rssi >= -72 ? "Good" : f.rssi >= -82 ? "Fair" : "Weak";
       tdRssi.textContent = `${f.rssi} dBm (${qual})`;
@@ -2007,6 +2014,7 @@ function renderObservabilityDashboard(data) {
     }
 
     const tdFw = document.createElement("td");
+    tdFw.dataset.label = "Firmware & Cache";
     tdFw.textContent = `${f.firmware_version ? `v${f.firmware_version}` : "Unreported"} · ${f.photo_count} photos (${fmtBytes(f.total_gz_bytes)})`;
 
     tr.append(tdName, tdStatus, tdBatt, tdRssi, tdFw);
@@ -2110,11 +2118,11 @@ function renderAdminFleet(frames) {
     const batt = f.battery_pct != null ? `${f.battery_pct}%` : "—";
     const fw = f.firmware_version ? `v${f.firmware_version}` : "Unreported";
     tr.innerHTML = `
-      <td><strong></strong>${f.is_nsfw ? ` <span class="nsfw-badge" style="margin-left:5px;">18+ NSFW</span>` : ""}<div class="field-hint" style="margin:2px 0 0"><span class="f-meta"></span> · <button type="button" class="link-btn f-nsfw-btn" style="padding:0;font-size:11.5px;"></button></div></td>
-      <td class="f-batt"></td>
-      <td><span class="f-seen"></span><div class="field-hint f-fw" style="margin:2px 0 0"></div></td>
-      <td class="f-mems"></td>
-      <td class="adopt-cell"></td>
+      <td class="cell-primary"><strong></strong>${f.is_nsfw ? ` <span class="nsfw-badge" style="margin-left:5px;">18+ NSFW</span>` : ""}<div class="field-hint" style="margin:2px 0 0"><span class="f-meta"></span> · <button type="button" class="link-btn f-nsfw-btn" style="padding:0;font-size:11.5px;"></button></div></td>
+      <td class="f-batt" data-label="Battery"></td>
+      <td data-label="Sync & Firmware"><div class="cell-val-stack"><span class="f-seen"></span><div class="field-hint f-fw" style="margin:2px 0 0"></div></div></td>
+      <td class="f-mems" data-label="Members"></td>
+      <td class="adopt-cell" data-label="Adoption"></td>
     `;
     tr.querySelector("strong").textContent = f.name;
     tr.querySelector(".f-meta").textContent = `${f.slug} · ${f.display_name || "7.3\" Spectra 6"}`;
