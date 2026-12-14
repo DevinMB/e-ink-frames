@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::AppState;
 
-const CSP_POLICY: &str = "default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https:; connect-src 'self' https://unpkg.com; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'";
+const CSP_POLICY: &str = "default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://*.googleusercontent.com; connect-src 'self' https://unpkg.com; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'";
 
 #[derive(Clone)]
 pub struct RateLimiter {
@@ -58,18 +58,12 @@ impl RateLimiter {
 }
 
 pub fn client_ip(headers: &HeaderMap) -> String {
+    // Only trust Cloudflare's authoritative edge header (cannot be spoofed externally).
+    // Never trust arbitrary client-supplied X-Forwarded-For headers.
     if let Some(ip) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
         let t = ip.trim();
-        if !t.is_empty() {
+        if !t.is_empty() && t.len() <= 64 {
             return t.to_string();
-        }
-    }
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff.split(',').next() {
-            let t = first.trim();
-            if !t.is_empty() {
-                return t.to_string();
-            }
         }
     }
     "direct".to_string()
@@ -142,12 +136,17 @@ pub async fn security_middleware(
         }
     }
 
-    // 2. Per-IP Rate Limiting (strict brute-force protection on login & adoption claim codes!)
+    // 2. Per-IP Rate Limiting (strict brute-force protection on login, claim codes & invite links!)
     if !state.disable_rate_limit {
-        let limited = if path == "/api/auth/login" || path == "/api/frames/adopt" || path.starts_with("/invite/") {
+        let limited = if path == "/api/auth/login" || path == "/api/frames/adopt" {
             !state
                 .limiter
                 .check(&format!("sensitive:{path}:{ip}"), 8, Duration::from_secs(300))
+        } else if path.starts_with("/invite/") {
+            // Single shared bucket per IP across ALL /invite/* guesses (prevents per-token bucket bypass)
+            !state
+                .limiter
+                .check(&format!("sensitive:/invite:{ip}"), 8, Duration::from_secs(300))
         } else if path == "/api/photos/upload" || path == "/api/photos/preview" {
             !state
                 .limiter

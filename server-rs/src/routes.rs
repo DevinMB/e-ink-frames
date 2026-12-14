@@ -1591,6 +1591,12 @@ pub async fn api_add_note_comment(
     if body.body.trim().is_empty() || body.body.chars().count() > 280 {
         return Err(err(StatusCode::BAD_REQUEST, "Comment must be 1..280 characters"));
     }
+    if note.comments.len() >= 50 {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Comment limit reached on this note (max 50)",
+        ));
+    }
     let author_name = if !user.name.trim().is_empty() {
         user.name.trim().to_string()
     } else {
@@ -1719,13 +1725,27 @@ pub async fn api_upload_photo(
     }
 
     let mut frames = Vec::new();
+    let max_photos_per_frame: i64 = std::env::var("MAX_PHOTOS_PER_FRAME")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(250);
     for fid in &target_ids {
         let f = state
             .db
             .get_frame(fid)
             .map_err(db_err)?
             .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("Frame {fid} not found")))?;
-        auth::require_frame_access(&user, fid, "editor", &state.db).map_err(from_auth_err)?;
+        let eff_role =
+            auth::require_frame_access(&user, fid, "editor", &state.db).map_err(from_auth_err)?;
+        if eff_role != "admin" && f.photo_count >= max_photos_per_frame {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Photo limit reached for '{}' (max {} photos per frame)",
+                    f.name, max_photos_per_frame
+                ),
+            ));
+        }
         frames.push(f);
     }
 
@@ -2070,6 +2090,18 @@ pub async fn device_telemetry(
     Json(body): Json<TelemetryIn>,
 ) -> Result<Json<Value>, ApiError> {
     let frame = auth_device(&state, &slug, &headers, q.token.as_deref())?;
+    let clean_ident = |opt: Option<&str>, max_len: usize| -> Option<String> {
+        opt.map(|s| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                .take(max_len)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+    };
+    let clean_fw = clean_ident(body.firmware_version.as_deref(), 32);
+    let clean_board = clean_ident(body.board_id.as_deref(), 64);
+
     let updated = state
         .db
         .record_telemetry(
@@ -2079,8 +2111,8 @@ pub async fn device_telemetry(
             body.rssi,
             body.cached_count,
             body.current_photo_id.as_deref(),
-            body.firmware_version.as_deref(),
-            body.board_id.as_deref(),
+            clean_fw.as_deref(),
+            clean_board.as_deref(),
         )
         .map_err(db_err)?;
 
