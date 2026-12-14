@@ -117,6 +117,9 @@ fn serialize_frame(f: &FrameRow, is_admin: bool, user_role_override: Option<&str
         "total_gz_bytes": f.total_gz_bytes,
         "cover_preview_url": cover_url,
         "member_count": f.member_count,
+        "note_count": f.note_count,
+        "latest_note_body": f.latest_note_body,
+        "latest_note_author": f.latest_note_author,
         "flash_budget_bytes": 11_500_000i64,
         "created_at": f.created_at,
     });

@@ -3,6 +3,8 @@
 const state = {
   frames: [],
   activeFrameId: null,
+  activeView: "home", // "home" | "frame"
+  initialNavDone: false,
   photos: [],
   displays: [],
   viewMode: "eink", // "eink" | "original"
@@ -266,8 +268,8 @@ async function initAuthAndLoad() {
       return;
     }
     await loadDisplays();
+    if (isSocialEnabled()) await refreshFriendsBadge();
     await loadFrames(false);
-    if (isSocialEnabled()) refreshFriendsBadge();
     if (isAdminUser()) initAdminUsageDiary();
     await consumeSharedPwaPhoto();
   } catch (err) {
@@ -275,7 +277,304 @@ async function initAuthAndLoad() {
   }
 }
 
-// ---------- Data Loading & Rendering ----------
+// ---------- Adaptive Home Hub & Data Loading ----------
+
+function shouldOfferHome() {
+  const inc = (state.friendsData?.incoming || []).length;
+  const acc = (state.friendsData?.accepted || []).length;
+  return state.frames.length !== 1 || inc > 0 || acc > 0;
+}
+
+function hasAnyEditableFrame() {
+  return state.frames.some((f) => isAdminUser() || f.user_role === "editor");
+}
+
+let homeRefreshSeq = 0;
+
+function openHomeView(skipRefresh = false) {
+  state.activeView = "home";
+  closeMobileSidebar();
+  $("#homeView").classList.remove("hidden");
+  $("#frameView").classList.add("hidden");
+  $("#mobileFrameTitle").textContent = "FrameHub";
+  const canUp = hasAnyEditableFrame();
+  $("#openUploadBtn").classList.toggle("hidden", !canUp);
+  $("#mobileUploadBtn").classList.toggle("hidden", !canUp);
+  renderSidebar();
+  renderHomeView();
+  diaryTrackScreenChange();
+
+  if (!skipRefresh) {
+    const seq = ++homeRefreshSeq;
+    Promise.all([
+      api("/api/frames").then((d) => { state.frames = d.frames || []; }).catch(() => {}),
+      isSocialEnabled() ? refreshFriendsBadge() : Promise.resolve(),
+    ]).then(() => {
+      if (seq === homeRefreshSeq && state.activeView === "home") {
+        renderSidebar();
+        renderHomeView();
+      }
+    });
+  }
+}
+
+async function openFrameView(frameId) {
+  state.activeFrameId = frameId;
+  state.activeView = "frame";
+  closeMobileSidebar();
+  $("#homeView").classList.add("hidden");
+  $("#frameView").classList.remove("hidden");
+  $("#backToHomeBtn")?.classList.toggle("hidden", !shouldOfferHome());
+  await loadPhotos(frameId);
+  diaryTrackScreenChange();
+}
+
+function makeAvatarEl(name, email, avatarUrl) {
+  const av = document.createElement("div");
+  av.className = "user-avatar";
+  const initial = (name || email || "U")[0].toUpperCase();
+  if (avatarUrl && avatarUrl.startsWith("https://")) {
+    const img = document.createElement("img");
+    img.src = avatarUrl;
+    img.alt = "";
+    img.referrerPolicy = "no-referrer";
+    img.addEventListener("error", () => {
+      av.textContent = initial;
+    });
+    av.appendChild(img);
+  } else {
+    av.textContent = initial;
+  }
+  return av;
+}
+
+function renderHomeView() {
+  const fCount = state.frames.length;
+  const accepted = state.friendsData?.accepted || [];
+  const incoming = state.friendsData?.incoming || [];
+  const friendBoards = [];
+  for (const fr of accepted) {
+    for (const bf of fr.frames || []) {
+      friendBoards.push({ friend: fr, frame: bf });
+    }
+  }
+
+  const subParts = [`${fCount} frame${fCount === 1 ? "" : "s"}`];
+  if (isSocialEnabled() && friendBoards.length > 0) {
+    subParts.push(`${friendBoards.length} friend board${friendBoards.length === 1 ? "" : "s"}`);
+  }
+  if (isSocialEnabled() && incoming.length > 0) {
+    subParts.push(`${incoming.length} pending request${incoming.length === 1 ? "" : "s"}`);
+  }
+  $("#homeSummarySub").textContent = subParts.join(" · ");
+
+  // 1. Inline Incoming Friend Requests Banner
+  const reqSec = $("#homeRequestsSection");
+  const reqList = $("#homeRequestsList");
+  reqList.textContent = "";
+  const showReqs = isSocialEnabled() && incoming.length > 0;
+  reqSec.classList.toggle("hidden", !showReqs);
+  if (showReqs) {
+    for (const req of incoming) {
+      const card = document.createElement("div");
+      card.className = "home-request-card";
+
+      const person = document.createElement("div");
+      person.className = "home-request-person";
+      const meta = document.createElement("div");
+      const strong = document.createElement("strong");
+      strong.textContent = `${req.name || req.email} wants to connect`;
+      const em = document.createElement("div");
+      em.className = "field-hint";
+      em.style.margin = "2px 0 0";
+      em.textContent = req.email;
+      meta.append(strong, em);
+      person.append(makeAvatarEl(req.name, req.email, req.avatar_url), meta);
+
+      const acts = document.createElement("div");
+      acts.className = "home-request-actions";
+      const accBtn = document.createElement("button");
+      accBtn.type = "button";
+      accBtn.className = "btn-primary-pill btn-sm";
+      accBtn.textContent = "Accept";
+      accBtn.addEventListener("click", async () => {
+        try {
+          await api(`/api/friends/${req.friendship_id}/respond`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "accept" }),
+          });
+          toast(`Connected with ${req.name || req.email}`);
+          await refreshFriendsBadge();
+          renderHomeView();
+        } catch (err) {
+          toast(err.message);
+        }
+      });
+      const decBtn = document.createElement("button");
+      decBtn.type = "button";
+      decBtn.className = "btn-ghost btn-sm";
+      decBtn.textContent = "Decline";
+      decBtn.addEventListener("click", async () => {
+        try {
+          await api(`/api/friends/${req.friendship_id}/respond`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "decline" }),
+          });
+          await refreshFriendsBadge();
+          renderHomeView();
+        } catch (err) {
+          toast(err.message);
+        }
+      });
+      acts.append(accBtn, decBtn);
+      card.append(person, acts);
+      reqList.appendChild(card);
+    }
+  }
+
+  // 2. Your Frames Tile Grid
+  const grid = $("#homeFramesGrid");
+  const emptyBox = $("#homeEmptyFrames");
+  grid.textContent = "";
+  if (!fCount) {
+    emptyBox.classList.remove("hidden");
+    $("#homeEmptyHeading").textContent = isAdminUser() ? "No frames yet" : "Adopt your first frame";
+    $("#homeEmptyActionBtn").textContent = isAdminUser() ? "+ Create a frame" : "Adopt a frame";
+  } else {
+    emptyBox.classList.add("hidden");
+    for (const f of state.frames) {
+      const tile = document.createElement("article");
+      tile.className = "home-frame-tile";
+      tile.tabIndex = 0;
+
+      const coverWrap = document.createElement("div");
+      coverWrap.className = "home-tile-cover-wrap";
+      const cover = document.createElement("div");
+      cover.className = `home-tile-cover${f.is_nsfw ? " nsfw-blur" : ""}`;
+      if (f.cover_preview_url) {
+        const img = document.createElement("img");
+        img.src = f.cover_preview_url;
+        img.alt = "";
+        img.loading = "lazy";
+        cover.appendChild(img);
+      } else {
+        cover.textContent = "No photos yet";
+      }
+      coverWrap.appendChild(cover);
+
+      const body = document.createElement("div");
+      body.className = "home-tile-body";
+
+      const top = document.createElement("div");
+      top.className = "home-tile-top";
+      const nameEl = document.createElement("div");
+      nameEl.className = "home-tile-name";
+      nameEl.textContent = f.name;
+      const countEl = document.createElement("span");
+      countEl.className = "home-tile-count";
+      countEl.textContent = `${f.photo_count || 0} photo${f.photo_count === 1 ? "" : "s"}`;
+      top.append(nameEl, countEl);
+
+      const meta = document.createElement("div");
+      meta.className = "home-tile-meta";
+      const bits = [];
+      if (f.subtitle) bits.push(f.subtitle);
+      if (f.battery_pct != null) bits.push(`Battery ${f.battery_pct}%`);
+      else if (f.last_seen_at) bits.push(fmtRelative(f.last_seen_at));
+      else bits.push("Not paired yet");
+      meta.textContent = bits.join(" · ");
+
+      body.append(top, meta);
+
+      if (f.latest_note_body) {
+        const noteStrip = document.createElement("div");
+        noteStrip.className = "home-tile-note";
+        const noteTxt = document.createElement("span");
+        noteTxt.className = "home-tile-note-text";
+        const who = f.latest_note_author ? ` — ${f.latest_note_author}` : "";
+        noteTxt.textContent = `"${f.latest_note_body}"${who}`;
+        const noteCnt = document.createElement("span");
+        noteCnt.className = "home-tile-count";
+        noteCnt.textContent = f.note_count > 1 ? `${f.note_count} notes` : "Note";
+        noteStrip.append(noteTxt, noteCnt);
+        noteStrip.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openNotesDrawer(f.id, f.name);
+        });
+        body.appendChild(noteStrip);
+      }
+
+      tile.append(coverWrap, body);
+      tile.addEventListener("click", () => openFrameView(f.id));
+      tile.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openFrameView(f.id);
+        }
+      });
+      grid.appendChild(tile);
+    }
+  }
+
+  // 3. Friends' Boards Section (1-tap Board Notes right on Home!)
+  const frSec = $("#homeFriendsSection");
+  const frGrid = $("#homeFriendsGrid");
+  frGrid.textContent = "";
+  const showFriends = isSocialEnabled() && accepted.length > 0;
+  frSec.classList.toggle("hidden", !showFriends);
+  if (showFriends) {
+    if (!friendBoards.length) {
+      const p = document.createElement("p");
+      p.className = "field-hint";
+      p.textContent = "Your friends haven't opened any frames for notes yet.";
+      frGrid.appendChild(p);
+    } else {
+      for (const { friend, frame } of friendBoards) {
+        const card = document.createElement("article");
+        card.className = "home-friend-card";
+
+        const head = document.createElement("div");
+        head.className = "home-friend-head";
+        const titleBox = document.createElement("div");
+        titleBox.className = "home-friend-title";
+        const fName = document.createElement("div");
+        fName.className = "home-friend-frame";
+        fName.textContent = frame.name;
+        const owner = document.createElement("div");
+        owner.className = "home-friend-owner";
+        owner.textContent = friend.name || friend.email;
+        titleBox.append(fName, owner);
+        head.append(makeAvatarEl(friend.name, friend.email, friend.avatar_url), titleBox);
+
+        const quote = document.createElement("p");
+        quote.className = "home-friend-quote";
+        if (frame.latest_note_body) {
+          const who = frame.latest_note_author ? ` — ${frame.latest_note_author}` : "";
+          quote.textContent = `"${frame.latest_note_body}"${who}`;
+        } else {
+          quote.textContent = "No notes yet — say hello on their board.";
+        }
+
+        const foot = document.createElement("div");
+        foot.className = "home-friend-foot";
+        const cnt = document.createElement("span");
+        cnt.className = "home-tile-meta";
+        cnt.textContent = frame.note_count > 0 ? `${frame.note_count} note${frame.note_count === 1 ? "" : "s"}` : "Board open";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn-secondary btn-sm";
+        btn.textContent = frame.note_count > 0 ? "Open notes" : "Leave note";
+        btn.addEventListener("click", () => openNotesDrawer(frame.id, frame.name));
+        foot.append(cnt, btn);
+
+        card.append(head, quote, foot);
+        frGrid.appendChild(card);
+      }
+    }
+  }
+}
 
 async function loadFrames(preserveSelection = true) {
   const data = await api("/api/frames");
@@ -283,6 +582,25 @@ async function loadFrames(preserveSelection = true) {
   if (!preserveSelection || !state.frames.some((f) => f.id === state.activeFrameId)) {
     state.activeFrameId = state.frames[0]?.id || null;
   }
+
+  // Adaptive initial landing: multi-frame or social users start on Home; 1-frame solo users jump straight in!
+  if (!state.initialNavDone) {
+    state.initialNavDone = true;
+    if (shouldOfferHome()) {
+      openHomeView(true);
+      return;
+    }
+    state.activeView = "frame";
+  }
+
+  if (state.activeView === "home") {
+    openHomeView(true);
+    return;
+  }
+
+  $("#homeView").classList.add("hidden");
+  $("#frameView").classList.remove("hidden");
+  $("#backToHomeBtn")?.classList.toggle("hidden", !shouldOfferHome());
   renderSidebar();
   if (state.activeFrameId) {
     await loadPhotos(state.activeFrameId);
@@ -310,6 +628,8 @@ function renderSidebar() {
   const nav = $("#frameNav");
   nav.innerHTML = "";
   $("#frameSearchInput").classList.toggle("hidden", state.frames.length < 5);
+  $("#navHomeBtn")?.classList.toggle("active", state.activeView === "home");
+  $("#navHomeBtn")?.classList.toggle("hidden", !shouldOfferHome());
 
   const q = state.frameFilter.trim().toLowerCase();
   const visibleFrames = q
@@ -319,7 +639,7 @@ function renderSidebar() {
   for (const frame of visibleFrames) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = `frame-nav-item ${frame.id === state.activeFrameId ? "active" : ""}`;
+    btn.className = `frame-nav-item ${state.activeView === "frame" && frame.id === state.activeFrameId ? "active" : ""}`;
     const battText = frame.battery_pct != null ? `${frame.battery_pct}% bat` : frame.adoptable ? "Adoptable" : "Unpaired";
 
     btn.innerHTML = `
@@ -333,11 +653,7 @@ function renderSidebar() {
       <span class="count-pill">${frame.photo_count || 0}</span>
     `;
     btn.querySelector(".frame-nav-name").textContent = frame.name;
-    btn.addEventListener("click", () => {
-      state.activeFrameId = frame.id;
-      closeMobileSidebar();
-      loadPhotos(frame.id);
-    });
+    btn.addEventListener("click", () => openFrameView(frame.id));
     nav.appendChild(btn);
   }
 
@@ -742,14 +1058,19 @@ function openEditPhotoModal(photo) {
 }
 
 function populateFrameCheckboxes() {
+  const defaultTargetId =
+    state.activeView === "frame" && state.activeFrameId
+      ? state.activeFrameId
+      : state.frames.find((f) => isAdminUser() || f.user_role === "editor")?.id || state.frames[0]?.id;
   for (const selector of ["#frameCheckboxes", "#batchFrameCheckboxes"]) {
     const box = $(selector);
     if (!box) continue;
     box.innerHTML = "";
     for (const f of state.frames) {
+      if (!isAdminUser() && f.user_role !== "editor") continue;
       const lbl = document.createElement("label");
       lbl.className = "frame-check-pill";
-      const checked = f.id === state.activeFrameId ? "checked" : "";
+      const checked = f.id === defaultTargetId ? "checked" : "";
       lbl.innerHTML = `<input type="checkbox" value="${f.id}" ${checked} /><span></span>`;
       lbl.querySelector("span").textContent = f.name;
       box.appendChild(lbl);
@@ -1497,7 +1818,10 @@ function renderNotesList() {
           await api(`/api/frames/${state.notesTargetFrameId}/notes/${note.id}`, { method: "DELETE" });
           toast("Note removed");
           await refreshNotesDrawer();
-          if (state.notesTargetFrameId === state.activeFrameId) {
+          if (state.activeView === "home") {
+            await loadFrames(true);
+            if (isSocialEnabled()) { await refreshFriendsBadge(); renderHomeView(); }
+          } else if (state.notesTargetFrameId === state.activeFrameId) {
             await loadPhotos(state.activeFrameId);
           }
         } catch (err) {
@@ -2155,6 +2479,7 @@ function diaryCurrentPage() {
   if (!$("#flashModal")?.classList.contains("hidden")) return "modal:flash-usb";
   if (!$("#adoptModal")?.classList.contains("hidden")) return "modal:adopt";
   if (!$("#newFrameModal")?.classList.contains("hidden")) return "modal:new-frame";
+  if (state.activeView === "home") return "home";
   const f = activeFrame();
   return f ? `gallery:${f.slug}` : "gallery:empty";
 }
@@ -2781,6 +3106,28 @@ function bindEvents() {
     $("#adoptModal").classList.remove("hidden");
     setTimeout(() => $("#adoptCodeInput")?.focus(), 50);
   });
+  $("#navHomeBtn")?.addEventListener("click", () => openHomeView(false));
+  $("#backToHomeBtn")?.addEventListener("click", () => openHomeView(false));
+  $("#homeManageFriendsBtn")?.addEventListener("click", openFriendsModal);
+  $("#homeAdoptBtn")?.addEventListener("click", () => {
+    $("#adoptCodeInput").value = "";
+    $("#adoptModal").classList.remove("hidden");
+    setTimeout(() => $("#adoptCodeInput").focus(), 60);
+  });
+  $("#homeNewFrameBtn")?.addEventListener("click", () => {
+    $("#newFrameForm").reset();
+    $("#newFrameModal").classList.remove("hidden");
+  });
+  $("#homeEmptyActionBtn")?.addEventListener("click", () => {
+    if (isAdminUser()) {
+      $("#newFrameForm").reset();
+      $("#newFrameModal").classList.remove("hidden");
+    } else {
+      $("#adoptCodeInput").value = "";
+      $("#adoptModal").classList.remove("hidden");
+      setTimeout(() => $("#adoptCodeInput").focus(), 60);
+    }
+  });
   $("#openAdminBtn").addEventListener("click", () => openAdminConsole("fleet"));
   $("#obsRefreshBtn")?.addEventListener("click", () => refreshObservabilityMetrics(false));
   $("#obsAutoRefresh")?.addEventListener("change", syncMetricsAutoRefresh);
@@ -2993,7 +3340,10 @@ function bindEvents() {
       $("#noteBodyInput").value = "";
       toast(showOnScreen ? "Note posted & rendered onto e-ink screen!" : "Board note posted");
       await refreshNotesDrawer();
-      if (state.notesTargetFrameId === state.activeFrameId) {
+      if (state.activeView === "home") {
+        await loadFrames(true);
+        if (isSocialEnabled()) { await refreshFriendsBadge(); renderHomeView(); }
+      } else if (state.notesTargetFrameId === state.activeFrameId) {
         await loadPhotos(state.activeFrameId);
       }
     } catch (err) {
@@ -3011,6 +3361,7 @@ function bindEvents() {
         body: JSON.stringify({ code: $("#adoptCodeInput").value.trim() }),
       });
       state.activeFrameId = res.frame.id;
+      state.activeView = "frame";
       closeModal("adoptModal");
       toast(`Adopted "${res.frame.name}"!`);
       await loadFrames(true);
@@ -3353,6 +3704,7 @@ function bindEvents() {
         }),
       });
       state.activeFrameId = res.frame.id;
+      state.activeView = "frame";
       closeModal("newFrameModal");
       toast(
         res.frame.adoption_code
