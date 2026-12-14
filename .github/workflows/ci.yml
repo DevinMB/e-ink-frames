@@ -63,7 +63,7 @@ jobs:
 
       - name: Tests (inside the image)
         env:
-          TEST_COMMAND: "python -m pytest -q"
+          TEST_COMMAND: "/app/framehub --self-test"
         run: docker run --rm --network none --entrypoint sh app:ci -c "$TEST_COMMAND"
 
       - name: Smoke (healthcheck)

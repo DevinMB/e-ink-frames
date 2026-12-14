@@ -1,0 +1,2003 @@
+//! Axum HTTP handlers for FrameHub (Web UI, Auth/SSO, RBAC, Social Circles, Photos, ESP32 Sync, USB Flasher).
+
+use axum::body::Body;
+use axum::extract::{Multipart, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::Json;
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Component, Path as StdPath, PathBuf};
+use std::sync::Arc;
+use uuid::Uuid;
+
+use crate::auth::{self, SessionUser};
+use crate::config::{FIRMWARE_BOARD_ID, FIRMWARE_PARTS, FIRMWARE_VERSION, MAX_UPLOAD_BYTES};
+use crate::crypto;
+use crate::db::{FrameRow, PhotoRow};
+use crate::displays;
+use crate::imaging::{self, ProcessOptions};
+use crate::security;
+use crate::AppState;
+
+pub type ApiError = (StatusCode, Json<Value>);
+
+fn err(code: StatusCode, msg: impl Into<String>) -> ApiError {
+    (code, Json(json!({ "detail": msg.into() })))
+}
+
+fn from_auth_err(e: (StatusCode, String)) -> ApiError {
+    err(e.0, e.1)
+}
+
+fn db_err(_e: String) -> ApiError {
+    // Never leak raw SQLite internal details to untrusted clients
+    err(StatusCode::INTERNAL_SERVER_ERROR, "Internal storage error")
+}
+
+/// Strictly reject any path traversal components (`..`, root `/`, prefixes, backslashes, NULs).
+fn safe_join(base: &StdPath, rel: &str) -> Result<PathBuf, ApiError> {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
+        return Err(err(StatusCode::FORBIDDEN, "Invalid path"));
+    }
+    let rel_path = StdPath::new(rel);
+    let mut clean = PathBuf::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            _ => return Err(err(StatusCode::FORBIDDEN, "Path traversal blocked")),
+        }
+    }
+    let joined = base.join(&clean);
+    let canon_base = base
+        .canonicalize()
+        .map_err(|_| err(StatusCode::NOT_FOUND, "Resource directory unavailable"))?;
+    let canon_target = joined
+        .canonicalize()
+        .map_err(|_| err(StatusCode::NOT_FOUND, "Not found"))?;
+    if !canon_target.starts_with(&canon_base) || !canon_target.is_file() {
+        return Err(err(StatusCode::FORBIDDEN, "Forbidden"));
+    }
+    Ok(canon_target)
+}
+
+fn safe_unlink(media_dir: &StdPath, rel: &str) {
+    if let Ok(path) = safe_join(media_dir, rel) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn serialize_frame(f: &FrameRow, is_admin: bool, user_role_override: Option<&str>) -> Value {
+    let prof = displays::get_profile(Some(&f.display_profile));
+    let cover_url = f
+        .cover_preview_rel
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("/media/{s}"));
+    let eff_role = user_role_override
+        .or(f.user_role.as_deref())
+        .unwrap_or(if is_admin { "admin" } else { "editor" });
+
+    let mut obj = json!({
+        "id": f.id,
+        "slug": f.slug,
+        "name": f.name,
+        "subtitle": f.subtitle,
+        "orientation": f.orientation,
+        "refresh_hours": f.refresh_hours,
+        "shuffle": f.shuffle,
+        "pinned_photo_id": f.pinned_photo_id,
+        "last_seen_at": f.last_seen_at,
+        "battery_pct": f.battery_pct,
+        "battery_mv": f.battery_mv,
+        "rssi": f.rssi,
+        "cached_count": f.cached_count,
+        "current_photo_id": f.current_photo_id,
+        "allow_open_wifi": f.allow_open_wifi,
+        "wifi_version": f.wifi_version,
+        "firmware_channel": f.firmware_channel,
+        "firmware_version": f.firmware_version,
+        "board_id": f.board_id,
+        "adoptable": f.adoptable,
+        "display_profile": prof.id,
+        "display_name": prof.short_name,
+        "display_width": prof.width,
+        "display_height": prof.height,
+        "allow_friend_notes": f.allow_friend_notes,
+        "is_nsfw": f.is_nsfw,
+        "latest_firmware_version": FIRMWARE_VERSION,
+        "user_role": eff_role,
+        "photo_count": f.photo_count,
+        "total_gz_bytes": f.total_gz_bytes,
+        "cover_preview_url": cover_url,
+        "member_count": f.member_count,
+        "flash_budget_bytes": 11_500_000i64,
+        "created_at": f.created_at,
+    });
+
+    if is_admin {
+        if let Some(m) = obj.as_object_mut() {
+            m.insert("token".to_string(), json!(f.token));
+            m.insert("adoption_code".to_string(), json!(f.adoption_code));
+        }
+    }
+    obj
+}
+
+fn serialize_photo(p: &PhotoRow) -> Value {
+    let ver: String = p.sha256.chars().take(8).collect();
+    let prev = if ver.is_empty() {
+        format!("/media/{}", p.preview_rel)
+    } else {
+        format!("/media/{}?v={ver}", p.preview_rel)
+    };
+    json!({
+        "id": p.id,
+        "frame_id": p.frame_id,
+        "caption": p.caption,
+        "sha256": p.sha256,
+        "orientation": p.orientation,
+        "width": p.width,
+        "height": p.height,
+        "bytes_raw": p.bytes_raw,
+        "bytes_gz": p.bytes_gz,
+        "pinned": p.pinned,
+        "created_at": p.created_at,
+        "original_url": format!("/media/{}", p.original_rel),
+        "preview_url": prev,
+    })
+}
+
+fn ota_firmware_info(state: &AppState, channel: &str) -> Option<(PathBuf, String, String, String, usize, String)> {
+    let chan = if channel == "canary" { "canary" } else { "stable" };
+    let ota_dir = state.cfg.data_dir.join("ota");
+    let staged_bin = ota_dir.join(format!("{chan}.bin"));
+    let staged_meta = ota_dir.join(format!("{chan}.json"));
+    if staged_bin.is_file() && staged_meta.is_file() {
+        if let (Ok(meta_txt), Ok(raw)) = (fs::read_to_string(&staged_meta), fs::read(&staged_bin)) {
+            if let Ok(meta) = serde_json::from_str::<Value>(&meta_txt) {
+                let ver = meta
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(FIRMWARE_VERSION)
+                    .to_string();
+                let board = meta
+                    .get("board")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(FIRMWARE_BOARD_ID)
+                    .to_string();
+                let sha = hex::encode(Sha256::digest(&raw));
+                return Some((staged_bin, ver, board, chan.to_string(), raw.len(), sha));
+            }
+        }
+    }
+    let fw_path = state.cfg.firmware_dir.join("firmware.bin");
+    let raw = fs::read(&fw_path).ok()?;
+    let sha = hex::encode(Sha256::digest(&raw));
+    Some((
+        fw_path,
+        FIRMWARE_VERSION.to_string(),
+        FIRMWARE_BOARD_ID.to_string(),
+        chan.to_string(),
+        raw.len(),
+        sha,
+    ))
+}
+
+fn auth_device(
+    state: &AppState,
+    slug: &str,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<FrameRow, ApiError> {
+    let frame = state
+        .db
+        .get_frame_by_slug(slug)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+
+    let mut presented = String::new();
+    if let Some(auth_hdr) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(rest) = auth_hdr.strip_prefix("Bearer ").or_else(|| auth_hdr.strip_prefix("bearer ")) {
+            presented = rest.trim().to_string();
+        }
+    } else if let Some(qt) = query_token {
+        presented = qt.trim().to_string();
+    }
+
+    if presented.is_empty() || !crypto::constant_time_eq(presented.as_bytes(), frame.token.as_bytes()) {
+        return Err(err(StatusCode::UNAUTHORIZED, "Invalid frame token"));
+    }
+    Ok(frame)
+}
+
+fn rerender_photo_with_note(state: &AppState, frame: &FrameRow, photo: &PhotoRow, note_text: &str) {
+    let Ok(orig_path) = safe_join(&state.cfg.media_dir, &photo.original_rel) else {
+        return;
+    };
+    let Ok(raw_orig) = fs::read(&orig_path) else {
+        return;
+    };
+    let opts = ProcessOptions {
+        orientation: photo.orientation.clone(),
+        display_profile: frame.display_profile.clone(),
+        note_text: note_text.to_string(),
+        ..Default::default()
+    };
+    let Ok(processed) = imaging::process_photo_bytes(&raw_orig, &opts) else {
+        return;
+    };
+    let _ = fs::write(state.cfg.media_dir.join(&photo.preview_rel), &processed.preview_png);
+    let _ = fs::write(state.cfg.media_dir.join(&photo.bin_rel), &processed.eink_bin);
+    let _ = fs::write(state.cfg.media_dir.join(&photo.gz_rel), &processed.eink_gz);
+    let _ = state.db.update_photo_rendered(
+        &photo.id,
+        &processed.sha256,
+        processed.eink_bin.len() as i64,
+        processed.eink_gz.len() as i64,
+    );
+}
+
+// ---------- Static, PWA & Health ----------
+
+pub async fn serve_index(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
+    let path = safe_join(&state.cfg.static_dir, "index.html")?;
+    let body = fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "UI missing"))?;
+    Ok((
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        body,
+    )
+        .into_response())
+}
+
+pub async fn serve_static(
+    State(state): State<Arc<AppState>>,
+    Path(rel): Path<String>,
+) -> Result<Response, ApiError> {
+    let path = safe_join(&state.cfg.static_dir, &rel)?;
+    let bytes = fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "Not found"))?;
+    let mime = mime_guess::from_path(&path).first_or_octet_stream();
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime.as_ref().to_string()),
+            (header::CACHE_CONTROL, "public, max-age=3600".to_string()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+pub async fn serve_manifest(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
+    let path = safe_join(&state.cfg.static_dir, "manifest.webmanifest")?;
+    let bytes = fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "Manifest missing"))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/manifest+json"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+pub async fn serve_sw(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
+    let path = safe_join(&state.cfg.static_dir, "sw.js")?;
+    let bytes = fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "Service worker missing"))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+pub async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "service": "framehub",
+        "engine": "rust-axum",
+        "firmware_version": FIRMWARE_VERSION,
+        "commit": state.cfg.app_commit,
+    }))
+}
+
+pub async fn api_displays() -> Json<Value> {
+    Json(json!({ "displays": displays::list_profiles() }))
+}
+
+// ---------- Auth & Google SSO ----------
+
+pub async fn auth_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    let user = auth::resolve_user(&headers, &state.cfg, &state.db);
+    Json(json!({
+        "auth_required": state.cfg.auth_required(),
+        "google_enabled": state.cfg.google_enabled(),
+        "password_enabled": !state.cfg.admin_password().is_empty(),
+        "authenticated": user.is_some(),
+        "user": user,
+    }))
+}
+
+pub async fn auth_google_start(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if !state.cfg.google_enabled() {
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "Google SSO is not configured"));
+    }
+    let (url, oauth_cookie) = auth::build_google_authorize_request(&headers, &state.cfg);
+    let secure = security::is_https(&headers, &state.cfg.public_base_url());
+    let mut resp = Redirect::temporary(&url).into_response();
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&auth::format_cookie(
+            auth::OAUTH_COOKIE,
+            &oauth_cookie,
+            auth::OAUTH_TTL_SECS,
+            secure,
+        ))
+        .unwrap(),
+    );
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+pub struct GoogleCallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+}
+
+pub async fn auth_google_callback(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<GoogleCallbackQuery>,
+) -> Result<Response, ApiError> {
+    if !state.cfg.google_enabled() {
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "Google SSO is not configured"));
+    }
+    if let Some(e) = q.error {
+        return Ok(Redirect::temporary(&format!("/?auth_error={}", urlencoding::encode(&e))).into_response());
+    }
+    let code = q.code.unwrap_or_default();
+    let st = q.state.unwrap_or_default();
+    if code.is_empty() || st.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "Missing OAuth code or state"));
+    }
+    let cookie_raw = auth::get_cookie(&headers, auth::OAUTH_COOKIE)
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "OAuth session expired — please try signing in again"))?;
+    let cookie_data = auth::verify_payload(&state.cfg, &cookie_raw)
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Invalid OAuth state"))?;
+    let expected_state = cookie_data.get("state").and_then(|v| v.as_str()).unwrap_or("");
+    if !crypto::constant_time_eq(expected_state.as_bytes(), st.as_bytes()) {
+        return Err(err(StatusCode::BAD_REQUEST, "OAuth state mismatch"));
+    }
+    let verifier = cookie_data
+        .get("verifier")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let redirect_uri = cookie_data
+        .get("redirect_uri")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    let profile = auth::exchange_google_code(&state.cfg, &code, verifier, redirect_uri)
+        .await
+        .map_err(from_auth_err)?;
+
+    let email = profile.email.unwrap_or_default().trim().to_lowercase();
+    let is_admin = state.cfg.admin_emails().contains(&email);
+    let user = state
+        .db
+        .upsert_google_user(
+            &email,
+            profile.name.as_deref().unwrap_or(""),
+            profile.picture.as_deref().unwrap_or(""),
+            profile.sub.as_deref().unwrap_or(&email),
+            is_admin,
+        )
+        .map_err(db_err)?;
+
+    if !user.is_active {
+        return Err(err(StatusCode::FORBIDDEN, "Account has been disabled by an administrator"));
+    }
+
+    let sess = auth::create_session_cookie(&state.cfg, &user.id);
+    let secure = security::is_https(&headers, &state.cfg.public_base_url());
+    let mut resp = Redirect::temporary("/").into_response();
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&auth::clear_cookie(auth::OAUTH_COOKIE, secure)).unwrap(),
+    );
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&auth::format_cookie(
+            auth::SESSION_COOKIE,
+            &sess,
+            auth::SESSION_TTL_SECS,
+            secure,
+        ))
+        .unwrap(),
+    );
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+pub struct LoginIn {
+    pub password: String,
+}
+
+pub async fn auth_login(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<LoginIn>,
+) -> Result<Response, ApiError> {
+    let expected = state.cfg.admin_password();
+    if expected.is_empty() {
+        if state.cfg.google_enabled() {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "Password sign-in is disabled; use Google SSO",
+            ));
+        }
+        return Ok(Json(json!({
+            "ok": true,
+            "auth_required": false,
+            "user": SessionUser::local_admin()
+        }))
+        .into_response());
+    }
+    if !crypto::constant_time_eq(body.password.as_bytes(), expected.as_bytes()) {
+        return Err(err(StatusCode::UNAUTHORIZED, "Incorrect password"));
+    }
+    let tok = auth::create_session_cookie(&state.cfg, "local-admin");
+    let secure = security::is_https(&headers, &state.cfg.public_base_url());
+    let mut resp = Json(json!({
+        "ok": true,
+        "authenticated": true,
+        "user": SessionUser::local_admin()
+    }))
+    .into_response();
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&auth::format_cookie(
+            auth::SESSION_COOKIE,
+            &tok,
+            auth::SESSION_TTL_SECS,
+            secure,
+        ))
+        .unwrap(),
+    );
+    Ok(resp)
+}
+
+pub async fn auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let secure = security::is_https(&headers, &state.cfg.public_base_url());
+    let mut resp = Json(json!({ "ok": true })).into_response();
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&auth::clear_cookie(auth::SESSION_COOKIE, secure)).unwrap(),
+    );
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&auth::clear_cookie(auth::OAUTH_COOKIE, secure)).unwrap(),
+    );
+    resp
+}
+
+// ---------- Protected Media ----------
+
+pub async fn serve_media(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(rel_path): Path<String>,
+) -> Result<Response, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let slug = rel_path.split('/').next().unwrap_or("");
+    let frame = state
+        .db
+        .get_frame_by_slug(slug)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Media not found"))?;
+    auth::require_frame_access(&user, &frame.id, "viewer", &state.db).map_err(from_auth_err)?;
+
+    let target = safe_join(&state.cfg.media_dir, &rel_path)?;
+    let bytes = fs::read(&target).map_err(|_| err(StatusCode::NOT_FOUND, "Media not found"))?;
+    let mime = mime_guess::from_path(&target).first_or_octet_stream();
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime.as_ref().to_string()),
+            (header::CACHE_CONTROL, "private, max-age=86400".to_string()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+// ---------- Frames CRUD, Adoption & Encrypted Wi-Fi ----------
+
+pub async fn api_list_frames(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let is_admin = user.is_admin();
+    let frames = state
+        .db
+        .list_frames(Some(&user.id), is_admin)
+        .map_err(db_err)?;
+    let serialized: Vec<Value> = frames
+        .iter()
+        .map(|f| serialize_frame(f, is_admin, None))
+        .collect();
+    Ok(Json(json!({ "frames": serialized })))
+}
+
+#[derive(Deserialize)]
+pub struct FrameCreateIn {
+    pub name: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default = "default_landscape")]
+    pub orientation: String,
+    #[serde(default = "default_refresh")]
+    pub refresh_hours: i64,
+    #[serde(default = "default_true")]
+    pub shuffle: bool,
+    #[serde(default)]
+    pub adoptable: bool,
+    #[serde(default = "default_profile")]
+    pub display_profile: String,
+    #[serde(default)]
+    pub is_nsfw: bool,
+}
+
+fn default_landscape() -> String {
+    "landscape".to_string()
+}
+fn default_refresh() -> i64 {
+    24
+}
+fn default_true() -> bool {
+    true
+}
+fn default_profile() -> String {
+    "spectra6_73".to_string()
+}
+
+pub async fn api_create_frame(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<FrameCreateIn>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let name = body.name.trim();
+    if name.is_empty() || name.len() > 60 {
+        return Err(err(StatusCode::BAD_REQUEST, "Frame name must be 1..60 chars"));
+    }
+    let frame = state
+        .db
+        .create_frame(
+            name,
+            &body.subtitle,
+            &body.orientation,
+            body.refresh_hours,
+            body.shuffle,
+            body.adoptable,
+            &body.display_profile,
+            body.is_nsfw,
+        )
+        .map_err(db_err)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "frame": serialize_frame(&frame, true, Some("admin")) })),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct AdoptFrameIn {
+    pub code: String,
+}
+
+pub async fn api_adopt_frame(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<AdoptFrameIn>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let adopted = state
+        .db
+        .adopt_frame_by_code(&body.code, &user.id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Invalid or already claimed adoption code"))?;
+    let is_admin = user.is_admin();
+    Ok(Json(json!({
+        "frame": serialize_frame(&adopted, is_admin, Some(if is_admin { "admin" } else { "editor" }))
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct FrameUpdateIn {
+    pub name: Option<String>,
+    pub subtitle: Option<String>,
+    pub orientation: Option<String>,
+    pub refresh_hours: Option<i64>,
+    pub shuffle: Option<bool>,
+    pub allow_open_wifi: Option<bool>,
+    pub allow_friend_notes: Option<bool>,
+    pub display_profile: Option<String>,
+    pub is_nsfw: Option<bool>,
+    pub firmware_channel: Option<String>,
+    #[serde(default)]
+    pub rotate_token: bool,
+}
+
+pub async fn api_update_frame(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(frame_id): Path<String>,
+    Json(body): Json<FrameUpdateIn>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let _existing = state
+        .db
+        .get_frame(&frame_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    let eff_role =
+        auth::require_frame_access(&user, &frame_id, "editor", &state.db).map_err(from_auth_err)?;
+    let is_admin = eff_role == "admin";
+
+    if !is_admin && (body.rotate_token || body.firmware_channel.is_some() || body.is_nsfw.is_some())
+    {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Admin privileges required for token/firmware/NSFW controls",
+        ));
+    }
+    if let Some(ref n) = body.name {
+        if n.trim().is_empty() || n.trim().len() > 60 {
+            return Err(err(StatusCode::BAD_REQUEST, "Frame name must be 1..60 chars"));
+        }
+    }
+    let new_token = if body.rotate_token {
+        Some(crypto::random_token_urlsafe(24))
+    } else {
+        None
+    };
+
+    let updated = state
+        .db
+        .update_frame(
+            &frame_id,
+            body.name.as_deref(),
+            body.subtitle.as_deref(),
+            body.orientation.as_deref(),
+            body.refresh_hours,
+            body.shuffle,
+            None,
+            new_token.as_deref(),
+            body.allow_open_wifi,
+            body.firmware_channel.as_deref(),
+            body.display_profile.as_deref(),
+            body.allow_friend_notes,
+            body.is_nsfw,
+        )
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+
+    Ok(Json(json!({
+        "frame": serialize_frame(&updated, is_admin, Some(&eff_role))
+    })))
+}
+
+pub async fn api_delete_frame(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(frame_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let _existing = state
+        .db
+        .get_frame(&frame_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    let photos = state.db.delete_frame(&frame_id).map_err(db_err)?;
+    for p in photos {
+        for rel in [&p.original_rel, &p.preview_rel, &p.bin_rel, &p.gz_rel] {
+            safe_unlink(&state.cfg.media_dir, rel);
+        }
+    }
+    Ok(Json(json!({ "status": "deleted" })))
+}
+
+pub async fn api_get_frame_wifi(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(frame_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let frame = state
+        .db
+        .get_frame(&frame_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    auth::require_frame_access(&user, &frame_id, "viewer", &state.db).map_err(from_auth_err)?;
+    let nets = state.db.list_frame_wifi(&frame_id, false).map_err(db_err)?;
+    Ok(Json(json!({
+        "networks": nets,
+        "allow_open_wifi": frame.allow_open_wifi,
+        "wifi_version": frame.wifi_version,
+        "max_networks": crate::db::MAX_WIFI_NETWORKS,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct WifiNetworkIn {
+    pub id: Option<String>,
+    pub preset_id: Option<String>,
+    pub ssid: String,
+    pub password: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct FrameWifiUpdateIn {
+    #[serde(default)]
+    pub networks: Vec<WifiNetworkIn>,
+    pub allow_open_wifi: Option<bool>,
+}
+
+pub async fn api_put_frame_wifi(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(frame_id): Path<String>,
+    Json(body): Json<FrameWifiUpdateIn>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let _frame = state
+        .db
+        .get_frame(&frame_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    let eff_role =
+        auth::require_frame_access(&user, &frame_id, "editor", &state.db).map_err(from_auth_err)?;
+    let items: Vec<_> = body
+        .networks
+        .into_iter()
+        .map(|n| (n.id, n.preset_id, n.ssid, n.password))
+        .collect();
+    let (updated, nets) = state
+        .db
+        .set_frame_wifi(&frame_id, &items, body.allow_open_wifi)
+        .map_err(db_err)?;
+    Ok(Json(json!({
+        "frame": serialize_frame(&updated, eff_role == "admin", Some(&eff_role)),
+        "networks": nets,
+        "allow_open_wifi": updated.allow_open_wifi,
+        "wifi_version": updated.wifi_version,
+    })))
+}
+
+pub async fn api_list_wifi_presets(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let presets = state.db.list_wifi_presets().map_err(db_err)?;
+    Ok(Json(json!({ "presets": presets })))
+}
+
+#[derive(Deserialize)]
+pub struct WifiPresetCreateIn {
+    pub label: String,
+    pub ssid: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+pub async fn api_create_wifi_preset(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<WifiPresetCreateIn>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if body.label.trim().is_empty() || body.ssid.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "Label and SSID are required"));
+    }
+    let preset = state
+        .db
+        .create_wifi_preset(&body.label, &body.ssid, &body.password)
+        .map_err(db_err)?;
+    Ok((StatusCode::CREATED, Json(json!({ "preset": preset }))))
+}
+
+pub async fn api_delete_wifi_preset(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(preset_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if !state.db.delete_wifi_preset(&preset_id).map_err(db_err)? {
+        return Err(err(StatusCode::NOT_FOUND, "Wi-Fi preset not found"));
+    }
+    Ok(Json(json!({ "status": "deleted" })))
+}
+
+// ---------- Admin Console ----------
+
+pub async fn api_admin_overview(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let frames = state.db.list_frames(None, true).map_err(db_err)?;
+    let users = state.db.list_users_with_memberships().map_err(db_err)?;
+    let presets = state.db.list_wifi_presets().map_err(db_err)?;
+    let circles = state.db.list_circles().map_err(db_err)?;
+    let now = Utc::now();
+
+    let mut online_count = 0i64;
+    let mut low_bat_count = 0i64;
+    let mut adoptable_count = 0i64;
+    let mut total_photos = 0i64;
+
+    for f in &frames {
+        total_photos += f.photo_count;
+        if f.adoptable {
+            adoptable_count += 1;
+        }
+        if let Some(bp) = f.battery_pct {
+            if bp <= state.cfg.low_battery_threshold {
+                low_bat_count += 1;
+            }
+        }
+        if let Some(ref ls) = f.last_seen_at {
+            if let Ok(dt) = DateTime::parse_from_rfc3339(ls) {
+                let window_secs = (f.refresh_hours * 2).max(48) * 3600;
+                if (now - dt.with_timezone(&Utc)).num_seconds() <= window_secs {
+                    online_count += 1;
+                }
+            }
+        }
+    }
+
+    let serialized_frames: Vec<Value> = frames
+        .iter()
+        .map(|f| serialize_frame(f, true, Some("admin")))
+        .collect();
+
+    Ok(Json(json!({
+        "stats": {
+            "total_frames": frames.len(),
+            "online_frames": online_count,
+            "low_battery_frames": low_bat_count,
+            "adoptable_frames": adoptable_count,
+            "total_users": users.len(),
+            "total_photos": total_photos,
+            "latest_firmware": FIRMWARE_VERSION,
+        },
+        "frames": serialized_frames,
+        "users": users,
+        "circles": circles,
+        "wifi_presets": presets,
+    })))
+}
+
+pub async fn api_admin_list_circles(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    Ok(Json(json!({ "circles": state.db.list_circles().map_err(db_err)? })))
+}
+
+#[derive(Deserialize)]
+pub struct CircleCreateIn {
+    pub name: String,
+}
+
+pub async fn api_admin_create_circle(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<CircleCreateIn>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if body.name.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "Circle name required"));
+    }
+    let c = state.db.create_circle(&body.name).map_err(db_err)?;
+    Ok((StatusCode::CREATED, Json(json!({ "circle": c }))))
+}
+
+pub async fn api_admin_delete_circle(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(circle_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if !state.db.delete_circle(&circle_id).map_err(db_err)? {
+        return Err(err(StatusCode::NOT_FOUND, "Circle not found"));
+    }
+    Ok(Json(json!({ "status": "deleted" })))
+}
+
+#[derive(Deserialize)]
+pub struct UserCirclesUpdateIn {
+    #[serde(default)]
+    pub circle_ids: Vec<String>,
+}
+
+pub async fn api_admin_set_user_circles(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Json(body): Json<UserCirclesUpdateIn>,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if state.db.get_user(&user_id).map_err(db_err)?.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "User not found"));
+    }
+    let circles = state
+        .db
+        .set_user_circles(&user_id, &body.circle_ids)
+        .map_err(db_err)?;
+    Ok(Json(json!({ "circles": circles })))
+}
+
+pub async fn api_admin_list_users(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    Ok(Json(json!({ "users": state.db.list_users_with_memberships().map_err(db_err)? })))
+}
+
+#[derive(Deserialize)]
+pub struct AdminUserCreateIn {
+    pub email: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_user_role")]
+    pub role: String,
+    #[serde(default)]
+    pub frame_ids: Vec<String>,
+    #[serde(default)]
+    pub circle_ids: Vec<String>,
+}
+
+fn default_user_role() -> String {
+    "user".to_string()
+}
+
+pub async fn api_admin_create_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<AdminUserCreateIn>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if !body.email.contains('@') {
+        return Err(err(StatusCode::BAD_REQUEST, "Valid email required"));
+    }
+    let user = state
+        .db
+        .create_invited_user(&body.email, &body.name, &body.role)
+        .map_err(db_err)?;
+    if !body.frame_ids.is_empty() {
+        let mems: Vec<_> = body
+            .frame_ids
+            .into_iter()
+            .map(|fid| (fid, "editor".to_string()))
+            .collect();
+        let _ = state
+            .db
+            .set_user_frame_memberships(&user.id, &mems, &admin.email);
+    }
+    if !body.circle_ids.is_empty() {
+        let _ = state.db.set_user_circles(&user.id, &body.circle_ids);
+    }
+    let full = state
+        .db
+        .list_users_with_memberships()
+        .map_err(db_err)?
+        .into_iter()
+        .find(|u| u.id == user.id)
+        .unwrap_or(user);
+    Ok((StatusCode::CREATED, Json(json!({ "user": full }))))
+}
+
+#[derive(Deserialize)]
+pub struct AdminUserUpdateIn {
+    pub role: Option<String>,
+    pub is_active: Option<bool>,
+    pub social_enabled: Option<bool>,
+    pub name: Option<String>,
+}
+
+pub async fn api_admin_update_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Json(body): Json<AdminUserUpdateIn>,
+) -> Result<Json<Value>, ApiError> {
+    let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if user_id == admin.id && body.is_active == Some(false) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Cannot disable your own admin account",
+        ));
+    }
+    let updated = state
+        .db
+        .update_user(
+            &user_id,
+            body.role.as_deref(),
+            body.is_active,
+            body.social_enabled,
+            body.name.as_deref(),
+        )
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "User not found"))?;
+    let full = state
+        .db
+        .list_users_with_memberships()
+        .map_err(db_err)?
+        .into_iter()
+        .find(|u| u.id == user_id)
+        .unwrap_or(updated);
+    Ok(Json(json!({ "user": full })))
+}
+
+#[derive(Deserialize)]
+pub struct MembershipIn {
+    pub frame_id: String,
+    #[serde(default = "default_editor")]
+    pub role: String,
+}
+fn default_editor() -> String {
+    "editor".to_string()
+}
+
+#[derive(Deserialize)]
+pub struct AdminUserFramesUpdateIn {
+    #[serde(default)]
+    pub memberships: Vec<MembershipIn>,
+}
+
+pub async fn api_admin_set_user_frames(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Json(body): Json<AdminUserFramesUpdateIn>,
+) -> Result<Json<Value>, ApiError> {
+    let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if state.db.get_user(&user_id).map_err(db_err)?.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "User not found"));
+    }
+    let mems: Vec<_> = body
+        .memberships
+        .into_iter()
+        .map(|m| (m.frame_id, m.role))
+        .collect();
+    let frames = state
+        .db
+        .set_user_frame_memberships(&user_id, &mems, &admin.email)
+        .map_err(db_err)?;
+    Ok(Json(json!({ "frames": frames })))
+}
+
+#[derive(Deserialize)]
+pub struct AdoptableToggleIn {
+    #[serde(default = "default_true")]
+    pub adoptable: bool,
+    #[serde(default)]
+    pub regenerate: bool,
+}
+
+pub async fn api_admin_toggle_adoptable(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(frame_id): Path<String>,
+    Json(body): Json<AdoptableToggleIn>,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let updated = state
+        .db
+        .set_frame_adoptable(&frame_id, body.adoptable, body.regenerate)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    Ok(Json(json!({ "frame": serialize_frame(&updated, true, Some("admin")) })))
+}
+
+// ---------- Segregated Friends, Board Notes & Comments ----------
+
+pub async fn api_list_friends(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if !user.social_enabled {
+        return Ok(Json(json!({
+            "social_enabled": false,
+            "accepted": [],
+            "incoming": [],
+            "outgoing": []
+        })));
+    }
+    if user.id == "local-admin" {
+        return Ok(Json(json!({
+            "social_enabled": true,
+            "accepted": [],
+            "incoming": [],
+            "outgoing": []
+        })));
+    }
+    let list = state.db.list_friendships_for_user(&user.id).map_err(db_err)?;
+    Ok(Json(json!({
+        "social_enabled": true,
+        "accepted": list.accepted,
+        "incoming": list.incoming,
+        "outgoing": list.outgoing,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct FriendRequestIn {
+    pub email: String,
+}
+
+pub async fn api_request_friend(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<FriendRequestIn>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if !user.social_enabled {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Social features are disabled on this account",
+        ));
+    }
+    if user.id != "local-admin" {
+        let _ = state.db.create_friend_request(&user.id, &body.email);
+    }
+    // Non-enumerating response prevents probing cross-circle or non-existent emails
+    Ok(Json(json!({
+        "status": "ok",
+        "message": "Friend request sent if eligible"
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct FriendRespondIn {
+    pub action: String,
+}
+
+pub async fn api_respond_friend(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(friendship_id): Path<String>,
+    Json(body): Json<FriendRespondIn>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if body.action != "accept" && body.action != "decline" {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid action"));
+    }
+    let status = state
+        .db
+        .respond_friend_request(&friendship_id, &user.id, &body.action)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Friend request not found"))?;
+    Ok(Json(json!({ "friendship": { "id": friendship_id, "status": status } })))
+}
+
+pub async fn api_delete_friend(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(friendship_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if !state
+        .db
+        .delete_friendship(&friendship_id, &user.id)
+        .map_err(db_err)?
+    {
+        return Err(err(StatusCode::NOT_FOUND, "Friendship not found"));
+    }
+    Ok(Json(json!({ "status": "removed" })))
+}
+
+pub async fn api_list_frame_notes(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(frame_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if state.db.get_frame(&frame_id).map_err(db_err)?.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
+    }
+    auth::require_social_or_frame_access(&user, &frame_id, &state.db).map_err(from_auth_err)?;
+    let notes = state.db.list_frame_notes(&frame_id).map_err(db_err)?;
+    Ok(Json(json!({ "notes": notes })))
+}
+
+#[derive(Deserialize)]
+pub struct FrameNoteCreateIn {
+    pub body: String,
+    pub photo_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub show_on_screen: bool,
+}
+
+pub async fn api_create_frame_note(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(frame_id): Path<String>,
+    Json(body): Json<FrameNoteCreateIn>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let frame = state
+        .db
+        .get_frame(&frame_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    let role =
+        auth::require_social_or_frame_access(&user, &frame_id, &state.db).map_err(from_auth_err)?;
+    if role == "viewer" {
+        return Err(err(StatusCode::FORBIDDEN, "Viewers cannot post frame notes"));
+    }
+    if body.body.trim().is_empty() || body.body.chars().count() > 180 {
+        return Err(err(StatusCode::BAD_REQUEST, "Note must be 1..180 characters"));
+    }
+
+    let mut target_photo = None;
+    if let Some(ref pid) = body.photo_id {
+        target_photo = state.db.get_photo(&frame_id, pid).map_err(db_err)?;
+    }
+    if target_photo.is_none() {
+        let photos = state.db.list_photos(&frame_id).map_err(db_err)?;
+        if let Some(ref pinned) = frame.pinned_photo_id {
+            target_photo = photos.iter().find(|p| &p.id == pinned).cloned();
+        }
+        if target_photo.is_none() {
+            target_photo = photos.into_iter().next();
+        }
+    }
+
+    if body.show_on_screen {
+        let prev_notes = state.db.list_frame_notes(&frame_id).map_err(db_err)?;
+        for prev in prev_notes {
+            if prev.show_on_screen {
+                if let Some(ref prev_pid) = prev.photo_id {
+                    if target_photo.as_ref().map(|p| p.id.as_str()) != Some(prev_pid.as_str()) {
+                        if let Ok(Some(pp)) = state.db.get_photo(&frame_id, prev_pid) {
+                            rerender_photo_with_note(&state, &frame, &pp, "");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let author_name = if !user.name.trim().is_empty() {
+        user.name.trim().to_string()
+    } else {
+        user.email
+            .split('@')
+            .next()
+            .unwrap_or("Friend")
+            .to_string()
+    };
+
+    let note = state
+        .db
+        .create_frame_note(
+            &frame_id,
+            target_photo.as_ref().map(|p| p.id.as_str()),
+            &user.id,
+            &author_name,
+            &body.body,
+            body.show_on_screen,
+        )
+        .map_err(db_err)?;
+
+    if body.show_on_screen {
+        if let Some(ref tp) = target_photo {
+            let placard = format!("{} - {}", note.body, author_name);
+            rerender_photo_with_note(&state, &frame, tp, &placard);
+            let _ = state.db.update_frame(
+                &frame_id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some(tp.id.as_str())),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
+    }
+
+    Ok((StatusCode::CREATED, Json(json!({ "note": note }))))
+}
+
+pub async fn api_delete_frame_note(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((frame_id, note_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let frame = state
+        .db
+        .get_frame(&frame_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    let note = state
+        .db
+        .get_frame_note(&note_id)
+        .map_err(db_err)?
+        .filter(|n| n.frame_id == frame_id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Note not found"))?;
+
+    if note.author_user_id != user.id {
+        auth::require_frame_access(&user, &frame_id, "editor", &state.db).map_err(from_auth_err)?;
+    }
+
+    let _ = state.db.delete_frame_note(&note_id).map_err(db_err)?;
+    if note.show_on_screen {
+        if let Some(ref pid) = note.photo_id {
+            if let Ok(Some(photo)) = state.db.get_photo(&frame_id, pid) {
+                rerender_photo_with_note(&state, &frame, &photo, "");
+            }
+        }
+    }
+    Ok(Json(json!({ "status": "deleted" })))
+}
+
+#[derive(Deserialize)]
+pub struct NoteCommentCreateIn {
+    pub body: String,
+}
+
+pub async fn api_add_note_comment(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(note_id): Path<String>,
+    Json(body): Json<NoteCommentCreateIn>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let note = state
+        .db
+        .get_frame_note(&note_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Note not found"))?;
+    auth::require_social_or_frame_access(&user, &note.frame_id, &state.db).map_err(from_auth_err)?;
+    if body.body.trim().is_empty() || body.body.chars().count() > 280 {
+        return Err(err(StatusCode::BAD_REQUEST, "Comment must be 1..280 characters"));
+    }
+    let author_name = if !user.name.trim().is_empty() {
+        user.name.trim().to_string()
+    } else {
+        user.email.split('@').next().unwrap_or("Member").to_string()
+    };
+    let comment = state
+        .db
+        .add_note_comment(&note_id, &user.id, &author_name, &body.body)
+        .map_err(db_err)?;
+    Ok((StatusCode::CREATED, Json(json!({ "comment": comment }))))
+}
+
+// ---------- Photos Upload, Preview, Pin, Delete ----------
+
+pub async fn api_list_photos(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(frame_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let frame = state
+        .db
+        .get_frame(&frame_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    let eff_role =
+        auth::require_frame_access(&user, &frame_id, "viewer", &state.db).map_err(from_auth_err)?;
+    let photos = state.db.list_photos(&frame_id).map_err(db_err)?;
+    Ok(Json(json!({
+        "frame": serialize_frame(&frame, eff_role == "admin", Some(&eff_role)),
+        "photos": photos.iter().map(serialize_photo).collect::<Vec<_>>(),
+    })))
+}
+
+async fn read_multipart_fields(mut mp: Multipart) -> Result<(Vec<u8>, HashMap<String, String>), ApiError> {
+    let mut file_bytes: Vec<u8> = Vec::new();
+    let mut fields: HashMap<String, String> = HashMap::new();
+
+    while let Some(field) = mp
+        .next_field()
+        .await
+        .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid multipart upload"))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        if name == "file" {
+            let data = field
+                .bytes()
+                .await
+                .map_err(|_| err(StatusCode::BAD_REQUEST, "Upload exceeded size limit"))?;
+            if data.len() > MAX_UPLOAD_BYTES {
+                return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "Image exceeds 15 MB limit"));
+            }
+            file_bytes = data.to_vec();
+        } else if let Ok(txt) = field.text().await {
+            fields.insert(name, txt);
+        }
+    }
+    Ok((file_bytes, fields))
+}
+
+fn parse_opts(fields: &HashMap<String, String>) -> ProcessOptions {
+    let f = |k: &str, def: f64| -> f64 {
+        fields
+            .get(k)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(def)
+    };
+    ProcessOptions {
+        orientation: fields
+            .get("orientation")
+            .cloned()
+            .unwrap_or_else(|| "landscape".to_string()),
+        crop_x: f("crop_x", 0.0),
+        crop_y: f("crop_y", 0.0),
+        crop_w: f("crop_w", 1.0),
+        crop_h: f("crop_h", 1.0),
+        brightness: f("brightness", 1.0),
+        contrast: f("contrast", 1.08),
+        saturation: f("saturation", 1.25),
+        display_profile: fields
+            .get("display_profile")
+            .cloned()
+            .unwrap_or_else(|| "spectra6_73".to_string()),
+        note_text: fields.get("note_text").cloned().unwrap_or_default(),
+    }
+}
+
+pub async fn api_preview_photo(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    mp: Multipart,
+) -> Result<Response, ApiError> {
+    let _user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let (raw, fields) = read_multipart_fields(mp).await?;
+    let opts = parse_opts(&fields);
+    let processed = tokio::task::spawn_blocking(move || imaging::process_photo_bytes(&raw, &opts))
+        .await
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Worker error"))?
+        .map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
+
+    Ok(([(header::CONTENT_TYPE, "image/png")], processed.preview_png).into_response())
+}
+
+pub async fn api_upload_photo(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    mp: Multipart,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let (raw, fields) = read_multipart_fields(mp).await?;
+    if raw.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "Image file is required"));
+    }
+    let target_ids: Vec<String> = fields
+        .get("frame_ids")
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if target_ids.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "Select at least one frame album"));
+    }
+
+    let mut frames = Vec::new();
+    for fid in &target_ids {
+        let f = state
+            .db
+            .get_frame(fid)
+            .map_err(db_err)?
+            .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("Frame {fid} not found")))?;
+        auth::require_frame_access(&user, fid, "editor", &state.db).map_err(from_auth_err)?;
+        frames.push(f);
+    }
+
+    let caption: String = fields
+        .get("caption")
+        .map(|s| s.trim().chars().take(140).collect())
+        .unwrap_or_default();
+    let pin_immediately = fields
+        .get("pin_immediately")
+        .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
+        .unwrap_or(false);
+    let base_opts = parse_opts(&fields);
+    let orient = if base_opts.orientation == "portrait" {
+        "portrait".to_string()
+    } else {
+        "landscape".to_string()
+    };
+
+    // Process once per unique display_profile across selected frames
+    let unique_profiles: Vec<String> = {
+        let mut v = Vec::new();
+        for f in &frames {
+            if !v.contains(&f.display_profile) {
+                v.push(f.display_profile.clone());
+            }
+        }
+        v
+    };
+
+    let mut processed_map: HashMap<String, imaging::ProcessedPhoto> = HashMap::new();
+    for prof_id in unique_profiles {
+        let raw_clone = raw.clone();
+        let mut opts = base_opts.clone();
+        opts.display_profile = prof_id.clone();
+        let res = tokio::task::spawn_blocking(move || imaging::process_photo_bytes(&raw_clone, &opts))
+            .await
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Image worker failed"))?
+            .map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
+        processed_map.insert(prof_id, res);
+    }
+
+    let now = crate::db::utc_now_iso();
+    let mut created = Vec::new();
+
+    for frame in frames {
+        let proc = processed_map
+            .get(&frame.display_profile)
+            .ok_or_else(|| err(StatusCode::INTERNAL_SERVER_ERROR, "Missing rendered output"))?;
+        let photo_id = Uuid::new_v4().to_string();
+        let frame_dir = state.cfg.media_dir.join(&frame.slug);
+        fs::create_dir_all(&frame_dir).map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Storage error"))?;
+
+        let orig_rel = format!("{}/{}_orig.jpg", frame.slug, photo_id);
+        let prev_rel = format!("{}/{}_eink.png", frame.slug, photo_id);
+        let bin_rel = format!("{}/{}.bin", frame.slug, photo_id);
+        let gz_rel = format!("{}/{}.bin.gz", frame.slug, photo_id);
+
+        fs::write(state.cfg.media_dir.join(&orig_rel), &proc.original_jpeg)
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Write failed"))?;
+        fs::write(state.cfg.media_dir.join(&prev_rel), &proc.preview_png)
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Write failed"))?;
+        fs::write(state.cfg.media_dir.join(&bin_rel), &proc.eink_bin)
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Write failed"))?;
+        fs::write(state.cfg.media_dir.join(&gz_rel), &proc.eink_gz)
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Write failed"))?;
+
+        let record = PhotoRow {
+            id: photo_id.clone(),
+            frame_id: frame.id.clone(),
+            caption: caption.clone(),
+            sha256: proc.sha256.clone(),
+            orientation: orient.clone(),
+            width: proc.width as i64,
+            height: proc.height as i64,
+            original_rel: orig_rel,
+            preview_rel: prev_rel,
+            bin_rel,
+            gz_rel,
+            bytes_raw: proc.eink_bin.len() as i64,
+            bytes_gz: proc.eink_gz.len() as i64,
+            pinned: pin_immediately,
+            created_at: now.clone(),
+        };
+        state.db.insert_photo(&record).map_err(db_err)?;
+        if pin_immediately {
+            let _ = state.db.update_frame(
+                &frame.id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some(photo_id.as_str())),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
+        created.push(serialize_photo(&record));
+    }
+
+    Ok((StatusCode::CREATED, Json(json!({ "photos": created }))))
+}
+
+pub async fn api_pin_photo(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((frame_id, photo_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let frame = state
+        .db
+        .get_frame(&frame_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    let eff_role =
+        auth::require_frame_access(&user, &frame_id, "editor", &state.db).map_err(from_auth_err)?;
+    if state
+        .db
+        .get_photo(&frame_id, &photo_id)
+        .map_err(db_err)?
+        .is_none()
+    {
+        return Err(err(StatusCode::NOT_FOUND, "Photo not found"));
+    }
+
+    let new_pinned = if frame.pinned_photo_id.as_deref() == Some(photo_id.as_str()) {
+        None
+    } else {
+        Some(photo_id.as_str())
+    };
+    let updated = state
+        .db
+        .update_frame(
+            &frame_id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(new_pinned),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+
+    Ok(Json(json!({
+        "frame": serialize_frame(&updated, eff_role == "admin", Some(&eff_role)),
+        "pinned_photo_id": new_pinned,
+    })))
+}
+
+pub async fn api_delete_photo(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((frame_id, photo_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if state.db.get_frame(&frame_id).map_err(db_err)?.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
+    }
+    auth::require_frame_access(&user, &frame_id, "editor", &state.db).map_err(from_auth_err)?;
+    let removed = state
+        .db
+        .delete_photo(&frame_id, &photo_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Photo not found"))?;
+    for rel in [
+        &removed.original_rel,
+        &removed.preview_rel,
+        &removed.bin_rel,
+        &removed.gz_rel,
+    ] {
+        safe_unlink(&state.cfg.media_dir, rel);
+    }
+    Ok(Json(json!({ "status": "deleted" })))
+}
+
+// ---------- ESP32 Device Sync API ----------
+
+#[derive(Deserialize)]
+pub struct TokenQuery {
+    pub token: Option<String>,
+}
+
+pub async fn device_manifest(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Query(q): Query<TokenQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let frame = auth_device(&state, &slug, &headers, q.token.as_deref())?;
+    let _ = state
+        .db
+        .record_telemetry(&frame.id, None, None, None, None, None, None, None);
+    let photos = state.db.list_photos(&frame.id).map_err(db_err)?;
+    let base = auth::request_base_url(&headers, &state.cfg);
+    let wifi_list = state.db.list_frame_wifi(&frame.id, true).map_err(db_err)?;
+    let fw_info = ota_firmware_info(&state, &frame.firmware_channel);
+
+    let wifi_json: Vec<Value> = wifi_list
+        .into_iter()
+        .map(|w| json!({ "ssid": w.ssid, "pass": w.pass.unwrap_or_default() }))
+        .collect();
+
+    let fw_json = fw_info.map(|(_, ver, board, chan, size, sha)| {
+        json!({
+            "version": ver,
+            "board": board,
+            "channel": chan,
+            "sha256": sha,
+            "size": size,
+            "url": format!("{base}/api/device/{slug}/firmware.bin"),
+        })
+    });
+
+    let photos_json: Vec<Value> = photos
+        .into_iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "sha256": p.sha256,
+                "width": p.width,
+                "height": p.height,
+                "bytes_raw": p.bytes_raw,
+                "bytes_gz": p.bytes_gz,
+                "url_bin": format!("{base}/api/device/{slug}/photos/{}.bin", p.id),
+                "url_gz": format!("{base}/api/device/{slug}/photos/{}.bin.gz", p.id),
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "frame": {
+            "id": frame.id,
+            "slug": frame.slug,
+            "name": frame.name,
+            "orientation": frame.orientation,
+            "refresh_hours": frame.refresh_hours,
+            "shuffle": frame.shuffle,
+            "allow_open_wifi": frame.allow_open_wifi,
+            "wifi_version": frame.wifi_version,
+            "firmware_channel": frame.firmware_channel,
+            "adoptable": frame.adoptable,
+            "adoption_code": if frame.adoptable { frame.adoption_code } else { None },
+            "pinned_photo_id": frame.pinned_photo_id,
+        },
+        "wifi": wifi_json,
+        "firmware": fw_json,
+        "photos": photos_json,
+    })))
+}
+
+pub async fn device_photo_file(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((slug, file_name)): Path<(String, String)>,
+    Query(q): Query<TokenQuery>,
+) -> Result<Response, ApiError> {
+    let frame = auth_device(&state, &slug, &headers, q.token.as_deref())?;
+    let (photo_id, is_gz) = if let Some(pid) = file_name.strip_suffix(".bin.gz") {
+        (pid, true)
+    } else if let Some(pid) = file_name.strip_suffix(".bin") {
+        (pid, false)
+    } else {
+        return Err(err(StatusCode::NOT_FOUND, "Photo asset not found"));
+    };
+
+    let photo = state
+        .db
+        .get_photo(&frame.id, photo_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Photo not found"))?;
+    let rel = if is_gz { &photo.gz_rel } else { &photo.bin_rel };
+    let path = safe_join(&state.cfg.media_dir, rel)?;
+    let bytes = fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "Payload missing"))?;
+
+    if is_gz {
+        Ok((
+            [
+                (header::CONTENT_TYPE, "application/gzip".to_string()),
+                (
+                    header::HeaderName::from_static("x-uncompressed-size"),
+                    photo.bytes_raw.to_string(),
+                ),
+            ],
+            bytes,
+        )
+            .into_response())
+    } else {
+        Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
+    }
+}
+
+pub async fn device_firmware_ota(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Query(q): Query<TokenQuery>,
+) -> Result<Response, ApiError> {
+    let frame = auth_device(&state, &slug, &headers, q.token.as_deref())?;
+    let (path, ver, _board, _chan, _size, sha) = ota_firmware_info(&state, &frame.firmware_channel)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "OTA firmware binary unavailable"))?;
+    let bytes = fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "OTA binary missing"))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::HeaderName::from_static("x-firmware-version"), ver),
+            (header::HeaderName::from_static("x-firmware-sha256"), sha),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+pub struct TelemetryIn {
+    pub battery_pct: Option<i64>,
+    pub battery_mv: Option<i64>,
+    pub rssi: Option<i64>,
+    pub cached_count: Option<i64>,
+    pub current_photo_id: Option<String>,
+    pub firmware_version: Option<String>,
+    pub board_id: Option<String>,
+}
+
+pub async fn device_telemetry(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<TelemetryIn>,
+) -> Result<Json<Value>, ApiError> {
+    let frame = auth_device(&state, &slug, &headers, q.token.as_deref())?;
+    let updated = state
+        .db
+        .record_telemetry(
+            &frame.id,
+            body.battery_pct,
+            body.battery_mv,
+            body.rssi,
+            body.cached_count,
+            body.current_photo_id.as_deref(),
+            body.firmware_version.as_deref(),
+            body.board_id.as_deref(),
+        )
+        .map_err(db_err)?;
+
+    if let (Some(ref fr), Some(pct)) = (&updated, body.battery_pct) {
+        let thresh = state.cfg.low_battery_threshold;
+        if pct >= thresh + 10 && fr.low_battery_alerted_at.is_some() {
+            let _ = state.db.set_low_battery_alerted(&fr.id, None);
+        } else if pct <= thresh && fr.low_battery_alerted_at.is_none() {
+            let webhook = state.cfg.low_battery_webhook_url.clone();
+            if !webhook.is_empty() {
+                let payload = json!({
+                    "event": "low_battery",
+                    "frame_id": fr.id,
+                    "frame_name": fr.name,
+                    "slug": fr.slug,
+                    "battery_pct": pct,
+                    "battery_mv": fr.battery_mv,
+                    "message": format!("{} battery is low ({pct}%). Time to charge!", fr.name),
+                });
+                let _ = state
+                    .db
+                    .set_low_battery_alerted(&fr.id, Some(&crate::db::utc_now_iso()));
+                tokio::spawn(async move {
+                    if let Ok(cli) = reqwest::Client::builder()
+                        .timeout(std::time::Duration::from_secs(6))
+                        .build()
+                    {
+                        let _ = cli.post(webhook).json(&payload).send().await;
+                    }
+                });
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "status": "ok",
+        "last_seen_at": updated.and_then(|f| f.last_seen_at),
+    })))
+}
+
+// ---------- Browser USB Flasher ----------
+
+pub async fn firmware_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let mut present = Vec::new();
+    let mut missing = Vec::new();
+    for &(name, _) in FIRMWARE_PARTS {
+        if state.cfg.firmware_dir.join(name).is_file() {
+            present.push(name);
+        } else {
+            missing.push(name);
+        }
+    }
+    let fw_bytes = fs::metadata(state.cfg.firmware_dir.join("firmware.bin"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    Ok(Json(json!({
+        "available": missing.is_empty(),
+        "version": FIRMWARE_VERSION,
+        "board": "Waveshare ESP32-S3-PhotoPainter 7.3\" (16MB Flash + MicroSD + AXP2101)",
+        "present": present,
+        "missing": missing,
+        "firmware_bytes": fw_bytes,
+    })))
+}
+
+pub async fn firmware_manifest(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let missing: Vec<&str> = FIRMWARE_PARTS
+        .iter()
+        .filter(|(name, _)| !state.cfg.firmware_dir.join(name).is_file())
+        .map(|(name, _)| *name)
+        .collect();
+    if !missing.is_empty() {
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("Compiled firmware binaries missing: {}", missing.join(", ")),
+        ));
+    }
+    let parts: Vec<Value> = FIRMWARE_PARTS
+        .iter()
+        .map(|(name, offset)| {
+            json!({
+                "path": format!("/api/firmware/files/{name}"),
+                "offset": offset,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "name": "FrameHub Spectra 6 (Waveshare PhotoPainter 7.3\")",
+        "version": FIRMWARE_VERSION,
+        "new_install_prompt_erase": false,
+        "builds": [{
+            "chipFamily": "ESP32-S3",
+            "parts": parts,
+        }],
+    })))
+}
+
+pub async fn firmware_file(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(filename): Path<String>,
+) -> Result<Response, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if !FIRMWARE_PARTS.iter().any(|(n, _)| *n == filename) {
+        return Err(err(StatusCode::NOT_FOUND, "Firmware file not found"));
+    }
+    let path = safe_join(&state.cfg.firmware_dir, &filename)?;
+    let bytes = fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "Firmware binary missing"))?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(bytes))
+        .unwrap())
+}
