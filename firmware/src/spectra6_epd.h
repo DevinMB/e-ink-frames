@@ -22,6 +22,33 @@
 
 namespace photopainter {
 
+#ifdef BOARD_INKY_FEATHER_S2
+// Adafruit ESP32-S2 Feather -> Pimoroni Inky Impression 7.3" Spectra 6 (PIM773 40-pin header):
+//   SCK  (GPIO 36) -> Pin 23 (GPIO 11 / SCLK)
+//   MOSI (GPIO 35) -> Pin 19 (GPIO 10 / MOSI)
+//   D10  (GPIO 10) -> Pin 24 (GPIO 8  / CS0)
+//   D9   (GPIO 9)  -> Pin 15 (GPIO 22 / DC)
+//   D6   (GPIO 6)  -> Pin 13 (GPIO 27 / RST)
+//   D5   (GPIO 5)  -> Pin 11 (GPIO 17 / BUSY)
+//   3V             -> Pin 1 / 17 (3.3V)
+//   GND            -> Pin 6 / 9  (GND)
+constexpr int PIN_SCK  = 36;
+constexpr int PIN_MOSI = 35;
+constexpr int PIN_CS   = 10;
+constexpr int PIN_DC   = 9;
+constexpr int PIN_RST  = 6;
+constexpr int PIN_BUSY = 5;
+
+constexpr int PIN_I2C_SDA       = 3;
+constexpr int PIN_I2C_SCL       = 4;
+constexpr int PIN_I2C_POWER_PIN = 7;   // Feather S2 STEMMA/I2C & NeoPixel power rail
+constexpr int PIN_NEOPIXEL_DATA = 33;  // Feather S2 onboard RGB NeoPixel
+constexpr int PIN_NEOPIXEL_PWR  = 21;  // Feather S2 NeoPixel power enable (rev B/C)
+constexpr int PIN_LED_BUILTIN   = 13;
+
+constexpr int PIN_BTN_BOOT = 0;   // Built-in BOOT button on Feather S2
+constexpr int PIN_BTN_KEY  = 11;  // Optional external next-photo button on D11
+#else
 constexpr int PIN_SCK  = 10;
 constexpr int PIN_MOSI = 11;
 constexpr int PIN_CS   = 9;
@@ -46,6 +73,7 @@ constexpr int PIN_SD_D0  = 40;
 constexpr int PIN_SD_D1  = 1;
 constexpr int PIN_SD_D2  = 2;
 constexpr int PIN_SD_D3  = 38;
+#endif
 
 constexpr size_t E6_WIDTH     = 800;
 constexpr size_t E6_HEIGHT    = 480;

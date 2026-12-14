@@ -896,11 +896,33 @@ function logSerial(line) {
   box.scrollTop = box.scrollHeight;
 }
 
+async function refreshFlashBoardStatus() {
+  const board = $("#flashBoardSelect")?.value || "photopainter_73";
+  const btn = $("#espInstallBtn");
+  if (btn) btn.setAttribute("manifest", `/api/firmware/manifest.json?board=${encodeURIComponent(board)}`);
+  $("#inkyWiringBox")?.classList.toggle("hidden", board !== "inky_feather_s2");
+  try {
+    const fw = await api(`/api/firmware/status?board=${encodeURIComponent(board)}`);
+    if (fw.available) {
+      $("#fwStatusText").textContent = `Compiled v${fw.version} ready (${Math.round(fw.firmware_bytes / 1024)} KB, ${fw.chip_family}) — ${fw.board}`;
+      $("#espFlashTriggerBtn").disabled = false;
+    } else {
+      $("#fwStatusText").textContent = `Firmware binary not built yet (missing: ${fw.missing.join(", ")}).`;
+      $("#espFlashTriggerBtn").disabled = true;
+    }
+  } catch (err) {
+    $("#fwStatusText").textContent = `Could not check firmware: ${err.message}`;
+  }
+}
+
 async function openFlashModal() {
   const f = activeFrame();
   if (!f) return;
 
-  $("#flashFrameTarget").textContent = `Provisioning "${f.name}" (${f.slug}) — Waveshare ESP32-S3-PhotoPainter 7.3"`;
+  const defaultBoard = f.board_id === "inky-impression-73-feather-s2" ? "inky_feather_s2" : "photopainter_73";
+  if ($("#flashBoardSelect")) $("#flashBoardSelect").value = defaultBoard;
+
+  $("#flashFrameTarget").textContent = `Provisioning "${f.name}" (${f.slug}) — Select your hardware board below`;
   const savedUrl = localStorage.getItem("framehub_usb_url");
   $("#usbServerUrl").value = savedUrl || window.location.origin;
   $("#usbAllowOpenWifi").checked = f.slug.includes("van") || f.slug.includes("travel");
@@ -912,21 +934,9 @@ async function openFlashModal() {
   $("#usbWriteConfigBtn").disabled = !hasSerial;
   $("#usbTestSyncBtn").disabled = !hasSerial;
 
-  $("#serialConsole").textContent = `Ready to configure "${f.name}" (${f.slug}). Plug in XIAO EE04 via USB-C.`;
+  $("#serialConsole").textContent = `Ready to configure "${f.name}" (${f.slug}). Plug in your ESP32 board via USB-C.`;
   $("#flashModal").classList.remove("hidden");
-
-  try {
-    const fw = await api("/api/firmware/status");
-    if (fw.available) {
-      $("#fwStatusText").textContent = `Compiled v${fw.version} ready (${Math.round(fw.firmware_bytes / 1024)} KB) — ${fw.board}`;
-      $("#espFlashTriggerBtn").disabled = false;
-    } else {
-      $("#fwStatusText").textContent = `Firmware binary not built yet (missing: ${fw.missing.join(", ")}).`;
-      $("#espFlashTriggerBtn").disabled = true;
-    }
-  } catch (err) {
-    $("#fwStatusText").textContent = `Could not check firmware: ${err.message}`;
-  }
+  await refreshFlashBoardStatus();
 }
 
 async function sendUsbCommand(payloadObj, waitMs = 6000) {
@@ -1719,6 +1729,7 @@ function bindEvents() {
   });
   $("#usbWriteConfigBtn").addEventListener("click", writeConfigViaUsb);
   $("#usbTestSyncBtn").addEventListener("click", triggerUsbSync);
+  $("#flashBoardSelect")?.addEventListener("change", refreshFlashBoardStatus);
   $("#openNewFrameBtn").addEventListener("click", () => {
     $("#newFrameForm").reset();
     $("#newFrameModal").classList.remove("hidden");

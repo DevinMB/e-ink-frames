@@ -396,6 +396,89 @@ def build_photopainter_backplate(p: FrameParams) -> m3d.Manifold:
     return back
 
 
+# ---------- Part 2B: Pimoroni Inky Impression 7.3" (PIM773) + Adafruit ESP32-S2 Feather Backplate ----------
+
+
+def build_inky_impression_backplate(p: FrameParams) -> m3d.Manifold:
+    """Print BACK-DOWN (magnet pockets on build plate, ZERO overhangs, ZERO supports).
+
+    Flush 208.4 x 144.4 mm outer silhouette that mates directly with the EXISTING
+    filigree_front_bezel.stl via the 4 outer corner M2.5 screws (±92.75, ±61.05) and
+    both asymmetric locating pins (-93.5, 0) & (93.5, 34):
+      - Z = 0.0 .. 4.4 mm:   solid rear floor with 6x 12mm N52 magnets & 6x silicone pads
+      - Z = 4.4 .. 19.9 mm:  spacious 166 x 114 x 15.5 mm bay for PIM773 40-pin header +
+                             Adafruit ESP32-S2 Feather + 2000-2500mAh LiPo + jumper wires
+      - Z = 19.9 .. 22.8 mm: upward-facing 175.0 x 124.2 x 2.9 mm pocket for the PIM773
+                             carrier PCB (174.2 x 123.2 mm) + bonded Spectra 6 glass
+    """
+    inky_cavity_h = 15.5
+    inky_pocket_depth = 2.9
+    z_pocket = p.back_wall_t + inky_cavity_h
+    total_h = z_pocket + inky_pocket_depth
+
+    outer_poly = rounded_rect(p.outer_w, p.outer_h, 9.5)
+    cavity_poly = rounded_rect(166.0, 114.0, 4.0)
+    # Widened upward-facing pocket for Pimoroni PIM773 carrier PCB (174.2 x 123.2 mm + 0.8-1.0 mm slip)
+    inky_pocket_poly = rounded_rect(175.0, 124.2, 2.0)
+
+    # 1. Solid rear floor (Z = 0 .. 4.4)
+    back = extrude_geom(outer_poly, p.back_wall_t, z0=0.0)
+    # 2. Deep electronics cavity walls (Z = 4.4 .. 19.9) -> leaves 4.5mm/5.1mm PCB support ledge
+    back = back + extrude_geom(outer_poly.difference(cavity_poly), inky_cavity_h, z0=p.back_wall_t)
+    # 3. Upward-facing PIM773 PCB + glass pocket rim (Z = 19.9 .. 22.8) -> zero overhangs!
+    back = back + extrude_geom(outer_poly.difference(inky_pocket_poly), inky_pocket_depth, z0=z_pocket)
+
+    # 2 x Asymmetric Locating Pins on top rim (matches existing filigree_front_bezel.stl!)
+    pins = [sg.Point(px, py).buffer(1.9, resolution=18) for px, py in locating_pin_positions()]
+    back = back + extrude_geom(so.unary_union(pins), 2.4 + 0.5, z0=total_h - 0.5)
+
+    # Low internal stand-off ribs (2.2mm high) keeping LiPo & Feather S2 above magnet pockets
+    ribs = so.unary_union([
+        rounded_rect(12.0, 56.0, 2.0, cx=-45.0, cy=0.0),
+        rounded_rect(12.0, 56.0, 2.0, cx=45.0, cy=0.0),
+    ])
+    back = back + extrude_geom(ribs, 2.2, z0=p.back_wall_t)
+
+    # 6 x Recessed 12mm x 3mm N52 Magnet Pockets
+    mag_holes = [sg.Point(mx, my).buffer(p.mag_dia / 2.0, resolution=24) for mx, my in magnet_positions()]
+    back = back - extrude_geom(so.unary_union(mag_holes), p.mag_depth + 0.2, z0=-0.2)
+
+    # 6 x Recessed 8.5mm Silicone Anti-Slip Bumper Pockets
+    grip_holes = [sg.Point(gx, gy).buffer(p.grip_dia / 2.0, resolution=18) for gx, gy in grip_positions()]
+    back = back - extrude_geom(so.unary_union(grip_holes), p.grip_depth + 0.15, z0=-0.15)
+
+    # 4 x Corner Counterbored M2.5 Screw Channels (x = ±92.75, y = ±61.05 -> 100% clear of 175mm PCB!)
+    # Uses exact 45-degree self-supporting transition cones -> zero supports!
+    cbore_h = total_h - p.screw_flange_t
+    r_big = p.screw_head_dia / 2.0
+    r_small = p.screw_thru_dia / 2.0
+    cone_h = r_big - r_small
+    corner_screws = [(sx, sy) for sx, sy in screw_positions(p) if abs(sx) > 1.0]
+    for sx, sy in corner_screws:
+        thru = m3d.Manifold.cylinder(total_h + 1.0, r_small, r_small, 20).translate((sx, sy, -0.5))
+        cbore = m3d.Manifold.cylinder(cbore_h + 0.2, r_big, r_big, 24).translate((sx, sy, -0.2))
+        cone = m3d.Manifold.cylinder(cone_h, r_big, r_small, 24).translate((sx, sy, cbore_h))
+        back = back - thru - cbore - cone
+
+    # Open-top Side I/O Access U-Notch on right edge (USB-C charging/flashing + Feather BOOT button)
+    io_cut = sg.box(80.0, -p.io_slot_len / 2.0, p.outer_w / 2.0 + 2.0, p.io_slot_len / 2.0)
+    back = back - extrude_geom(io_cut, total_h - (p.back_wall_t + 2.5) + 1.0, z0=p.back_wall_t + 2.5)
+
+    # Keyhole wall-hanging slot (center-top, clear of magnets)
+    keyhole = so.unary_union([
+        sg.Point(0.0, 16.0).buffer(4.5, resolution=16),
+        sg.box(-2.3, 16.0, 2.3, 26.0),
+        sg.Point(0.0, 26.0).buffer(2.3, resolution=14),
+    ])
+    back = back - extrude_geom(keyhole, p.back_wall_t + 1.0, z0=-0.5)
+
+    # Snap-in tabletop kickstand slot (center-bottom, clear of magnets)
+    stand_slot = rounded_rect(24.4, 4.4, 1.0, cx=0.0, cy=-20.0)
+    back = back - extrude_geom(stand_slot, p.back_wall_t + 1.0, z0=-0.5)
+
+    return back
+
+
 # ---------- Part 3: Optional Snap-In Tabletop Kickstand ----------
 
 
@@ -529,6 +612,7 @@ def main() -> None:
     outputs = [
         ("filigree_front_bezel.stl", build_front_bezel(P), "Ornate Filigree Front Bezel (PhotoPainter 7.3\")", 68, -72, "#c59c54", False),
         ("photopainter_magnetic_backplate.stl", build_photopainter_backplate(P), "PhotoPainter Magnetic Core Backplate (Interior)", 58, -55, "#464440", False),
+        ("inky_impression_magnetic_backplate.stl", build_inky_impression_backplate(P), "Inky Impression 7.3\" + ESP32-S2 Feather Backplate (Interior)", 58, -55, "#3d4652", False),
         ("tabletop_kickstand.stl", build_kickstand(), "Snap-In Tabletop Kickstand", 35, -50, "#66625c", False),
         ("van_magnet_mount_plate.stl", build_van_magnet_mount_plate(P), "Optional Stock-Wood-Frame Magnetic Van Plate", 60, -65, "#464440", True),
         ("tolerance_test_coupon.stl", build_tolerance_test_coupon(P), "15-Min Hardware Tolerance Test Coupon", 52, -55, "#c59c54", False),
