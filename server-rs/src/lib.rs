@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod db;
 pub mod displays;
 pub mod imaging;
+pub mod metrics;
 pub mod routes;
 pub mod security;
 
@@ -15,12 +16,14 @@ use std::sync::Arc;
 
 use crate::config::{AppConfig, MAX_UPLOAD_BYTES};
 use crate::db::Database;
+use crate::metrics::MetricsCollector;
 use crate::security::RateLimiter;
 
 pub struct AppState {
     pub cfg: AppConfig,
     pub db: Database,
     pub limiter: RateLimiter,
+    pub metrics: MetricsCollector,
     pub disable_rate_limit: bool,
 }
 
@@ -31,6 +34,7 @@ impl AppState {
             cfg,
             db,
             limiter: RateLimiter::new(),
+            metrics: MetricsCollector::new(),
             disable_rate_limit: false,
         }))
     }
@@ -46,6 +50,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/sw.js", get(routes::serve_sw))
         .route("/health", get(routes::health))
         .route("/api/health", get(routes::health))
+        .route("/metrics", get(routes::serve_prometheus_metrics))
         .route("/api/displays", get(routes::api_displays))
         // Auth & Google SSO (invite-only)
         .route("/invite/:token", get(routes::auth_invite_landing))
@@ -74,6 +79,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/wifi/presets/:preset_id", delete(routes::api_delete_wifi_preset))
         // Admin Console
         .route("/api/admin/overview", get(routes::api_admin_overview))
+        .route("/api/admin/metrics", get(routes::api_admin_metrics))
         .route(
             "/api/admin/invites",
             get(routes::api_admin_list_invites).post(routes::api_admin_create_invite),
@@ -685,8 +691,85 @@ pub async fn run_self_tests() -> Result<(), String> {
     assert_eq!(ej["photo"]["caption"], "Rotated & framed!");
     assert_ne!(ej["photo"]["sha256"], matted.sha256);
 
+    // 14. Observability Metrics Dashboard API + Prometheus /metrics fail-closed RBAC + telemetry history
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/device/{}/telemetry", frame.slug))
+            .header(header::AUTHORIZATION, format!("Bearer {}", frame.token))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "battery_pct": 82,
+                    "battery_mv": 4010,
+                    "rssi": -58,
+                    "cached_count": 1,
+                    "firmware_version": "2.4.0"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Unauthenticated & non-admin MUST be blocked from /api/admin/metrics and /metrics
+    let (st, _, _) = send(&app, Request::builder().uri("/api/admin/metrics").body(Body::empty()).unwrap()).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .uri("/api/admin/metrics")
+            .header(header::COOKIE, &buddy1_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = send(&app, Request::builder().uri("/metrics").body(Body::empty()).unwrap()).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Admin gets full observability JSON including latency, dither stats, 7d rollup & telemetry history!
+    let (st, _, mb) = send(
+        &app,
+        Request::builder()
+            .uri("/api/admin/metrics")
+            .header(header::COOKIE, &admin_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mj: Value = serde_json::from_slice(&mb).unwrap();
+    assert!(mj["live"]["requests_total"].as_u64().unwrap_or(0) >= 10);
+    assert!(mj["live"]["dither_jobs_total"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(mj["db"]["daily_activity_7d"].as_array().unwrap().len(), 7);
+    assert!(mj["db"]["telemetry_samples_total"].as_i64().unwrap_or(0) >= 1);
+
+    // Admin gets valid Prometheus text exposition on /metrics
+    let (st, hdrs, pb) = send(
+        &app,
+        Request::builder()
+            .uri("/metrics")
+            .header(header::COOKIE, &admin_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(hdrs
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("text/plain"));
+    let prom_txt = String::from_utf8_lossy(&pb);
+    assert!(prom_txt.contains("framehub_http_requests_total"));
+    assert!(prom_txt.contains("framehub_frame_battery_pct"));
+
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 13 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 14 SUITES PASSED");
     Ok(())
 }
 

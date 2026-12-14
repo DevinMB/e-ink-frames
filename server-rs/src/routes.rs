@@ -1013,6 +1013,161 @@ pub async fn api_admin_overview(
     })))
 }
 
+pub async fn api_admin_metrics(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let live = state.metrics.snapshot();
+    let db_stats = state.db.collect_observability_stats().map_err(db_err)?;
+    let base = auth::request_base_url(&headers, &state.cfg);
+    Ok(Json(json!({
+        "generated_at": crate::db::utc_now_iso(),
+        "version": {
+            "commit": state.cfg.app_commit,
+            "latest_firmware": FIRMWARE_VERSION,
+            "runtime": "rust-axum",
+        },
+        "prometheus_url": format!("{base}/metrics"),
+        "metrics_token_configured": !state.cfg.metrics_token().is_empty(),
+        "live": live,
+        "db": db_stats,
+    })))
+}
+
+fn prom_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', " ")
+}
+
+/// Prometheus text exposition format (`GET /metrics`).
+/// Fail-closed: requires EITHER a valid `Authorization: Bearer <METRICS_TOKEN>` OR an Admin session.
+pub async fn serve_prometheus_metrics(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let mut authorized = false;
+    let configured_token = state.cfg.metrics_token();
+    if !configured_token.is_empty() {
+        if let Some(auth_hdr) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+            if let Some(tok) = auth_hdr.strip_prefix("Bearer ").map(|s| s.trim()) {
+                if crypto::constant_time_eq(tok.as_bytes(), configured_token.as_bytes()) {
+                    authorized = true;
+                }
+            }
+        }
+    }
+    if !authorized {
+        let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    }
+
+    let live = state.metrics.snapshot();
+    let db = state.db.collect_observability_stats().map_err(db_err)?;
+
+    let mut out = String::with_capacity(4096);
+    use std::fmt::Write;
+    let _ = writeln!(out, "# HELP framehub_uptime_seconds Server process uptime in seconds");
+    let _ = writeln!(out, "# TYPE framehub_uptime_seconds gauge");
+    let _ = writeln!(out, "framehub_uptime_seconds {}", live.uptime_seconds);
+
+    let _ = writeln!(out, "# HELP framehub_process_rss_bytes Resident set size in bytes");
+    let _ = writeln!(out, "# TYPE framehub_process_rss_bytes gauge");
+    let _ = writeln!(out, "framehub_process_rss_bytes {}", live.process_rss_bytes);
+
+    let _ = writeln!(out, "# HELP framehub_http_requests_total Total HTTP requests by status class");
+    let _ = writeln!(out, "# TYPE framehub_http_requests_total counter");
+    let _ = writeln!(out, "framehub_http_requests_total{{class=\"2xx\"}} {}", live.status_2xx);
+    let _ = writeln!(out, "framehub_http_requests_total{{class=\"3xx\"}} {}", live.status_3xx);
+    let _ = writeln!(out, "framehub_http_requests_total{{class=\"4xx\"}} {}", live.status_4xx);
+    let _ = writeln!(out, "framehub_http_requests_total{{class=\"5xx\"}} {}", live.status_5xx);
+
+    let _ = writeln!(out, "# HELP framehub_http_latency_ms Request latency percentiles in milliseconds");
+    let _ = writeln!(out, "# TYPE framehub_http_latency_ms gauge");
+    let _ = writeln!(out, "framehub_http_latency_ms{{quantile=\"0.5\"}} {}", live.latency_p50_ms);
+    let _ = writeln!(out, "framehub_http_latency_ms{{quantile=\"0.95\"}} {}", live.latency_p95_ms);
+    let _ = writeln!(out, "framehub_http_latency_ms{{quantile=\"0.99\"}} {}", live.latency_p99_ms);
+
+    let _ = writeln!(out, "# HELP framehub_security_blocks_total Security middleware blocks");
+    let _ = writeln!(out, "# TYPE framehub_security_blocks_total counter");
+    let _ = writeln!(out, "framehub_security_blocks_total{{type=\"rate_limit\"}} {}", live.rate_limited_total);
+    let _ = writeln!(out, "framehub_security_blocks_total{{type=\"csrf\"}} {}", live.csrf_blocked_total);
+    let _ = writeln!(out, "framehub_security_blocks_total{{type=\"auth_fail\"}} {}", live.auth_failures_total);
+
+    let _ = writeln!(out, "# HELP framehub_dither_jobs_total Total e-ink image dithering renders");
+    let _ = writeln!(out, "# TYPE framehub_dither_jobs_total counter");
+    let _ = writeln!(out, "framehub_dither_jobs_total {}", live.dither_jobs_total);
+    let _ = writeln!(out, "# HELP framehub_dither_avg_ms Average e-ink dither duration in ms");
+    let _ = writeln!(out, "# TYPE framehub_dither_avg_ms gauge");
+    let _ = writeln!(out, "framehub_dither_avg_ms {:.2}", live.dither_avg_ms);
+
+    let _ = writeln!(out, "# HELP framehub_device_syncs_total Device API activity counters");
+    let _ = writeln!(out, "# TYPE framehub_device_syncs_total counter");
+    let _ = writeln!(out, "framehub_device_syncs_total{{kind=\"manifest\"}} {}", live.device_manifest_syncs_total);
+    let _ = writeln!(out, "framehub_device_syncs_total{{kind=\"photo\"}} {}", live.device_photo_downloads_total);
+    let _ = writeln!(out, "framehub_device_syncs_total{{kind=\"ota\"}} {}", live.device_ota_downloads_total);
+    let _ = writeln!(out, "framehub_device_syncs_total{{kind=\"telemetry\"}} {}", live.device_telemetry_pings_total);
+
+    let _ = writeln!(out, "# HELP framehub_frames_total Frame fleet counts by state");
+    let _ = writeln!(out, "# TYPE framehub_frames_total gauge");
+    let _ = writeln!(out, "framehub_frames_total{{state=\"total\"}} {}", db.total_frames);
+    let _ = writeln!(out, "framehub_frames_total{{state=\"online\"}} {}", db.online_frames);
+    let _ = writeln!(out, "framehub_frames_total{{state=\"overdue\"}} {}", db.overdue_frames);
+    let _ = writeln!(out, "framehub_frames_total{{state=\"unpaired\"}} {}", db.unpaired_frames);
+    let _ = writeln!(out, "framehub_frames_total{{state=\"low_battery\"}} {}", db.low_battery_frames);
+
+    let _ = writeln!(out, "# HELP framehub_photos_total Total stored photos");
+    let _ = writeln!(out, "# TYPE framehub_photos_total gauge");
+    let _ = writeln!(out, "framehub_photos_total {}", db.total_photos);
+
+    let _ = writeln!(out, "# HELP framehub_users_total Total users");
+    let _ = writeln!(out, "# TYPE framehub_users_total gauge");
+    let _ = writeln!(out, "framehub_users_total {}", db.total_users);
+
+    let _ = writeln!(out, "# HELP framehub_storage_bytes Storage usage in bytes");
+    let _ = writeln!(out, "# TYPE framehub_storage_bytes gauge");
+    let _ = writeln!(out, "framehub_storage_bytes{{kind=\"sqlite_db\"}} {}", db.db_file_bytes);
+    let _ = writeln!(out, "framehub_storage_bytes{{kind=\"media_disk\"}} {}", db.total_media_disk_bytes);
+    let _ = writeln!(out, "framehub_storage_bytes{{kind=\"eink_gz\"}} {}", db.total_eink_gz_bytes);
+
+    let _ = writeln!(out, "# HELP framehub_frame_battery_pct Latest battery percentage per frame");
+    let _ = writeln!(out, "# TYPE framehub_frame_battery_pct gauge");
+    for fh in &db.frame_health {
+        if let Some(pct) = fh.battery_pct {
+            let _ = writeln!(
+                out,
+                "framehub_frame_battery_pct{{slug=\"{}\",name=\"{}\"}} {}",
+                prom_escape(&fh.slug),
+                prom_escape(&fh.name),
+                pct
+            );
+        }
+    }
+
+    let _ = writeln!(out, "# HELP framehub_frame_rssi_dbm Latest Wi-Fi RSSI in dBm per frame");
+    let _ = writeln!(out, "# TYPE framehub_frame_rssi_dbm gauge");
+    for fh in &db.frame_health {
+        if let Some(rssi) = fh.rssi {
+            let _ = writeln!(
+                out,
+                "framehub_frame_rssi_dbm{{slug=\"{}\",name=\"{}\"}} {}",
+                prom_escape(&fh.slug),
+                prom_escape(&fh.name),
+                rssi
+            );
+        }
+    }
+
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        out,
+    )
+        .into_response())
+}
+
 #[derive(Deserialize)]
 pub struct InviteCreateIn {
     #[serde(default)]
@@ -1795,13 +1950,24 @@ pub async fn api_upload_photo(
     let mut processed_map: HashMap<String, imaging::ProcessedPhoto> = HashMap::new();
     for prof_id in unique_profiles {
         let raw_clone = raw.clone();
+        let in_len = raw_clone.len();
         let mut opts = base_opts.clone();
         opts.display_profile = prof_id.clone();
+        let t0 = std::time::Instant::now();
         let res = tokio::task::spawn_blocking(move || imaging::process_photo_bytes(&raw_clone, &opts))
             .await
-            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Image worker failed"))?
-            .map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
-        processed_map.insert(prof_id, res);
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Image worker failed"))?;
+        let elapsed = t0.elapsed().as_millis() as u64;
+        match res {
+            Ok(p) => {
+                state.metrics.record_dither(elapsed, in_len, p.eink_gz.len(), true);
+                processed_map.insert(prof_id, p);
+            }
+            Err(m) => {
+                state.metrics.record_dither(elapsed, in_len, 0, false);
+                return Err(err(StatusCode::BAD_REQUEST, m));
+            }
+        }
     }
 
     let now = crate::db::utc_now_iso();
@@ -1979,10 +2145,22 @@ pub async fn api_edit_photo(
         note_text: active_note_text,
     };
 
-    let processed = tokio::task::spawn_blocking(move || imaging::process_photo_bytes(&raw_orig, &opts))
+    let in_len = raw_orig.len();
+    let t0 = std::time::Instant::now();
+    let res = tokio::task::spawn_blocking(move || imaging::process_photo_bytes(&raw_orig, &opts))
         .await
-        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Image worker failed"))?
-        .map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Image worker failed"))?;
+    let elapsed = t0.elapsed().as_millis() as u64;
+    let processed = match res {
+        Ok(p) => {
+            state.metrics.record_dither(elapsed, in_len, p.eink_gz.len(), true);
+            p
+        }
+        Err(m) => {
+            state.metrics.record_dither(elapsed, in_len, 0, false);
+            return Err(err(StatusCode::BAD_REQUEST, m));
+        }
+    };
 
     fs::write(state.cfg.media_dir.join(&photo.preview_rel), &processed.preview_png)
         .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Write failed"))?;
@@ -2107,6 +2285,7 @@ pub async fn device_manifest(
     Query(q): Query<TokenQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let frame = auth_device(&state, &slug, &headers, q.token.as_deref())?;
+    state.metrics.record_device_manifest(&frame.slug);
     let _ = state
         .db
         .record_telemetry(&frame.id, None, None, None, None, None, None, None);
@@ -2191,6 +2370,7 @@ pub async fn device_photo_file(
     let rel = if is_gz { &photo.gz_rel } else { &photo.bin_rel };
     let path = safe_join(&state.cfg.media_dir, rel)?;
     let bytes = fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "Payload missing"))?;
+    state.metrics.record_device_photo_download();
 
     if is_gz {
         Ok((
@@ -2216,10 +2396,11 @@ pub async fn device_firmware_ota(
     Query(q): Query<TokenQuery>,
 ) -> Result<Response, ApiError> {
     let frame = auth_device(&state, &slug, &headers, q.token.as_deref())?;
-    let (path, ver, _board, _chan, _size, sha) =
+    let (path, ver, board, _chan, _size, sha) =
         ota_firmware_info(&state, &frame.firmware_channel, frame.board_id.as_deref())
             .ok_or_else(|| err(StatusCode::NOT_FOUND, "OTA firmware binary unavailable"))?;
     let bytes = fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "OTA binary missing"))?;
+    state.metrics.record_device_ota(&frame.slug, &board);
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
@@ -2276,6 +2457,9 @@ pub async fn device_telemetry(
             clean_board.as_deref(),
         )
         .map_err(db_err)?;
+    state
+        .metrics
+        .record_device_telemetry(&frame.slug, body.battery_pct, body.rssi);
 
     if let (Some(ref fr), Some(pct)) = (&updated, body.battery_pct) {
         let thresh = state.cfg.low_battery_threshold;

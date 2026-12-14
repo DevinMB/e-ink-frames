@@ -94,6 +94,7 @@ pub async fn security_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Response {
+    let started = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let headers = req.headers().clone();
@@ -107,6 +108,8 @@ pub async fn security_middleware(
         // Reject explicit cross-site fetch metadata headers
         if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
             if sfs.eq_ignore_ascii_case("cross-site") {
+                state.metrics.record_csrf_block(&path, "Cross-site Sec-Fetch-Site blocked");
+                state.metrics.record_request(method.as_str(), &path, 403, started.elapsed().as_millis() as u64);
                 return (
                     StatusCode::FORBIDDEN,
                     Json(json!({"detail": "Cross-site request blocked"})),
@@ -127,6 +130,8 @@ pub async fn security_middleware(
                     .trim_end_matches('/')
                     .eq_ignore_ascii_case(pub_base.trim_end_matches('/'));
             if !matches_host && !matches_pub {
+                state.metrics.record_csrf_block(&path, "Origin mismatch CSRF blocked");
+                state.metrics.record_request(method.as_str(), &path, 403, started.elapsed().as_millis() as u64);
                 return (
                     StatusCode::FORBIDDEN,
                     Json(json!({"detail": "Origin mismatch (CSRF protection)"})),
@@ -164,6 +169,8 @@ pub async fn security_middleware(
         };
 
         if limited {
+            state.metrics.record_rate_limit(&path);
+            state.metrics.record_request(method.as_str(), &path, 429, started.elapsed().as_millis() as u64);
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 [(header::RETRY_AFTER, HeaderValue::from_static("60"))],
@@ -174,6 +181,12 @@ pub async fn security_middleware(
     }
 
     let mut resp = next.run(req).await;
+    state.metrics.record_request(
+        method.as_str(),
+        &path,
+        resp.status().as_u16(),
+        started.elapsed().as_millis() as u64,
+    );
     let h = resp.headers_mut();
     h.insert(
         header::HeaderName::from_static("content-security-policy"),

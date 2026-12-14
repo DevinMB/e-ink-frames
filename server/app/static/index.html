@@ -9,13 +9,13 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="FrameHub" />
   <link rel="manifest" href="/manifest.webmanifest" />
-  <link rel="icon" type="image/svg+xml" href="/static/icons/icon.svg?v=13" />
-  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=13" />
-  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png?v=13" />
+  <link rel="icon" type="image/svg+xml" href="/static/icons/icon.svg?v=14" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=14" />
+  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png?v=14" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=13" />
+  <link rel="stylesheet" href="/static/styles.css?v=14" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -57,6 +57,10 @@
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
             <span>Friends</span>
             <span class="badge-pill hidden" id="friendsBadge">0</span>
+          </button>
+          <button class="rail-action-btn admin-only hidden" id="openMetricsBtn" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            <span>Metrics</span>
           </button>
           <button class="rail-action-btn admin-only hidden" id="openAdminBtn" type="button">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
@@ -736,11 +740,123 @@
         <div class="admin-kpis" id="adminKpis"></div>
         <div class="admin-tabs">
           <button class="seg-btn active" data-admin-tab="fleet" type="button">Fleet Overview</button>
+          <button class="seg-btn" data-admin-tab="metrics" type="button">Observability</button>
           <button class="seg-btn" data-admin-tab="users" type="button">Users &amp; Access</button>
           <button class="seg-btn" data-admin-tab="invites" type="button">Invite Links</button>
           <button class="seg-btn" data-admin-tab="circles" type="button">Privacy Circles</button>
           <button class="seg-btn" data-admin-tab="wifi" type="button">Wi-Fi Presets</button>
         </div>
+
+        <section id="adminTabMetrics" class="admin-panel hidden">
+          <div class="obs-toolbar">
+            <div class="obs-status-strip">
+              <span class="obs-live-dot" aria-hidden="true"></span>
+              <strong id="obsRuntimeSummary">System healthy</strong>
+              <span class="obs-meta-pill" id="obsUptimePill">Uptime —</span>
+              <span class="obs-meta-pill" id="obsMemPill">RAM —</span>
+              <span class="obs-meta-pill" id="obsCommitPill">Build —</span>
+            </div>
+            <div class="obs-actions">
+              <label class="social-toggle-chip" style="padding:5px 10px;">
+                <input type="checkbox" id="obsAutoRefresh" checked />
+                <span>Live 10s</span>
+              </label>
+              <button class="btn-secondary btn-sm" id="obsRefreshBtn" type="button">Refresh</button>
+              <button class="btn-secondary btn-sm" id="obsCopyPromBtn" type="button" title="Copy Prometheus /metrics scrape URL">Prometheus URL</button>
+            </div>
+          </div>
+
+          <div class="obs-golden-grid" id="obsGoldenKpis"></div>
+
+          <div class="obs-charts-grid">
+            <div class="obs-card">
+              <div class="obs-card-head">
+                <div>
+                  <h3>Live Request Traffic (30m)</h3>
+                  <p class="obs-card-sub" id="obsTrafficSub">Requests per minute · errors highlighted</p>
+                </div>
+                <span class="obs-legend">
+                  <span><i class="leg-dot leg-req"></i>Requests</span>
+                  <span><i class="leg-dot leg-err"></i>Errors</span>
+                </span>
+              </div>
+              <div class="obs-chart-box" id="obsTrafficChart"></div>
+            </div>
+
+            <div class="obs-card">
+              <div class="obs-card-head">
+                <div>
+                  <h3>7-Day Platform Activity</h3>
+                  <p class="obs-card-sub" id="obsActivitySub">Photos uploaded, board notes &amp; frame check-ins</p>
+                </div>
+                <span class="obs-legend">
+                  <span><i class="leg-dot leg-photo"></i>Photos</span>
+                  <span><i class="leg-dot leg-note"></i>Notes</span>
+                  <span><i class="leg-dot leg-ping"></i>Syncs</span>
+                </span>
+              </div>
+              <div class="obs-chart-box" id="obsActivityChart"></div>
+            </div>
+          </div>
+
+          <div class="obs-card">
+            <div class="obs-card-head">
+              <div>
+                <h3>Fleet Telemetry &amp; Battery Trends</h3>
+                <p class="obs-card-sub">Live status, battery history sparkline, Wi-Fi signal strength &amp; firmware across all displays</p>
+              </div>
+              <span class="obs-meta-pill" id="obsSamplesPill">0 samples</span>
+            </div>
+            <div class="admin-table-wrap">
+              <table class="admin-table obs-table">
+                <thead>
+                  <tr>
+                    <th>Frame</th>
+                    <th>Status</th>
+                    <th>Battery &amp; Trend</th>
+                    <th>Wi-Fi RSSI</th>
+                    <th>Firmware &amp; Cache</th>
+                  </tr>
+                </thead>
+                <tbody id="obsFrameHealthBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="obs-charts-grid">
+            <div class="obs-card">
+              <div class="obs-card-head">
+                <div>
+                  <h3>Endpoint Latency &amp; Volume</h3>
+                  <p class="obs-card-sub">Normalized route performance since process start</p>
+                </div>
+              </div>
+              <div class="admin-table-wrap">
+                <table class="admin-table obs-table">
+                  <thead>
+                    <tr>
+                      <th>Route</th>
+                      <th>Hits</th>
+                      <th>Errors</th>
+                      <th>Avg / Max</th>
+                    </tr>
+                  </thead>
+                  <tbody id="obsRoutesBody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="obs-card">
+              <div class="obs-card-head">
+                <div>
+                  <h3>Recent Security &amp; System Events</h3>
+                  <p class="obs-card-sub">Rate limits, CSRF blocks, auth failures, device syncs &amp; OTA updates</p>
+                </div>
+              </div>
+              <div class="obs-event-feed" id="obsEventFeed"></div>
+            </div>
+          </div>
+        </section>
 
         <section id="adminTabFleet" class="admin-panel">
           <div class="admin-table-wrap">
@@ -858,6 +974,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=13"></script>
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>

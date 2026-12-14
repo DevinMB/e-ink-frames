@@ -258,4 +258,11 @@ impl AppConfig {
             .trim()
             .to_string()
     }
+
+    pub fn metrics_token(&self) -> String {
+        std::env::var("METRICS_TOKEN")
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
 }
