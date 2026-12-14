@@ -697,6 +697,27 @@ impl Database {
             .map_err(|e| e.to_string())?;
         }
 
+        // Migrate legacy Python-created frame_wifi_networks tables missing preset_id
+        let mut wifi_cols = HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(frame_wifi_networks)")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?;
+            for c in rows.flatten() {
+                wifi_cols.insert(c);
+            }
+        }
+        if !wifi_cols.contains("preset_id") {
+            conn.execute(
+                "ALTER TABLE frame_wifi_networks ADD COLUMN preset_id TEXT",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
         // Seed Family & Friends circles on first boot
         let c_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM circles", [], |r| r.get(0))
@@ -1022,8 +1043,64 @@ impl Database {
         {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(v) = name {
-                conn.execute("UPDATE frames SET name = ?1 WHERE id = ?2", params![v.trim(), frame_id])
+                let clean_name = v.trim();
+                conn.execute("UPDATE frames SET name = ?1 WHERE id = ?2", params![clean_name, frame_id])
                     .map_err(|e| e.to_string())?;
+                // If this frame has never paired with a physical ESP32 yet, also sync its slug cleanly!
+                let cur: Option<(String, Option<String>)> = conn
+                    .query_row(
+                        "SELECT slug, last_seen_at FROM frames WHERE id = ?1",
+                        params![frame_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                if let Some((old_slug, None)) = cur {
+                    let base = slugify(clean_name);
+                    if !base.is_empty() && base != old_slug {
+                        let mut cand = base.clone();
+                        let mut suffix = 2u32;
+                        while conn
+                            .query_row(
+                                "SELECT 1 FROM frames WHERE slug = ?1 AND id != ?2",
+                                params![cand, frame_id],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .optional()
+                            .map_err(|e| e.to_string())?
+                            .is_some()
+                        {
+                            cand = format!("{base}-{suffix}");
+                            suffix += 1;
+                        }
+                        if cand != old_slug {
+                            let old_dir = self.cfg.media_dir.join(&old_slug);
+                            let new_dir = self.cfg.media_dir.join(&cand);
+                            let move_ok = if old_dir.exists() && !new_dir.exists() {
+                                fs::rename(&old_dir, &new_dir).is_ok()
+                            } else {
+                                !old_dir.exists()
+                            };
+                            if move_ok {
+                                let old_pref = format!("{old_slug}/");
+                                let new_pref = format!("{cand}/");
+                                let _ = conn.execute(
+                                    "UPDATE frames SET slug = ?1 WHERE id = ?2",
+                                    params![cand, frame_id],
+                                );
+                                let _ = conn.execute(
+                                    "UPDATE photos SET
+                                        original_rel = CASE WHEN original_rel LIKE ?1 THEN ?2 || substr(original_rel, ?3) ELSE original_rel END,
+                                        preview_rel  = CASE WHEN preview_rel  LIKE ?1 THEN ?2 || substr(preview_rel,  ?3) ELSE preview_rel  END,
+                                        bin_rel      = CASE WHEN bin_rel      LIKE ?1 THEN ?2 || substr(bin_rel,      ?3) ELSE bin_rel      END,
+                                        gz_rel       = CASE WHEN gz_rel       LIKE ?1 THEN ?2 || substr(gz_rel,       ?3) ELSE gz_rel       END
+                                     WHERE frame_id = ?4",
+                                    params![format!("{old_pref}%"), new_pref, (old_pref.len() + 1) as i64, frame_id],
+                                );
+                            }
+                        }
+                    }
+                }
             }
             if let Some(v) = subtitle {
                 conn.execute("UPDATE frames SET subtitle = ?1 WHERE id = ?2", params![v.trim(), frame_id])

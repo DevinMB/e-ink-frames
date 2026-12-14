@@ -367,15 +367,17 @@ html, body {
 .icon-text-btn, .link-btn {
   border: none;
   background: transparent;
-  color: var(--brass);
+  color: var(--ink-muted);
   font-family: inherit;
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
   padding: 2px 4px;
+  transition: color 0.15s ease;
 }
 
 .link-btn:hover, .icon-text-btn:hover {
+  color: var(--ink);
   text-decoration: underline;
 }
 
@@ -448,14 +450,14 @@ html, body {
 .rename-icon-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  border: 1px solid var(--border);
-  background: var(--bg-surface);
-  color: var(--ink-muted);
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-soft);
   font-family: inherit;
-  font-size: 12px;
-  font-weight: 600;
-  padding: 5px 10px;
+  padding: 0;
   border-radius: 999px;
   cursor: pointer;
   transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
@@ -464,7 +466,7 @@ html, body {
 .rename-icon-btn:hover {
   background: var(--bg-subtle);
   color: var(--ink);
-  border-color: var(--border-strong);
+  border-color: var(--border);
 }
 
 .inline-rename-form {
@@ -492,8 +494,22 @@ html, body {
 .telemetry-row {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
-  margin-top: 12px;
+  margin-top: 6px;
+}
+
+.meta-summary-line {
+  font-size: 12.5px;
+  color: var(--ink-muted);
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.meta-chip.warn {
+  color: var(--danger);
+  background: var(--danger-bg);
+  border-color: #fecaca;
 }
 
 .meta-chip {
@@ -1941,13 +1957,18 @@ html, body {
 .display-badge {
   display: inline-flex;
   align-items: center;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--info);
-  background: var(--info-bg);
-  border: 1px solid #dbeafe;
-  padding: 2px 9px;
-  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-soft);
+  background: transparent;
+  border: none;
+  padding: 0;
+}
+
+.display-badge::before {
+  content: "·";
+  margin-right: 6px;
+  color: var(--border-strong);
 }
 
 .modal-md {
@@ -2193,9 +2214,9 @@ html, body {
 }
 
 .circle-pill-check:has(input:checked) {
-  background: var(--info-bg);
-  border-color: #93c5fd;
-  color: var(--info);
+  background: var(--ink);
+  border-color: var(--ink);
+  color: #ffffff;
 }
 
 .social-toggle-chip {
@@ -2516,7 +2537,7 @@ html, body {
 .obs-ev-tag.security,
 .obs-ev-tag.auth { background: #fef3c7; color: #92400e; }
 .obs-ev-tag.error { background: var(--danger-bg); color: var(--danger); }
-.obs-ev-tag.device { background: var(--info-bg); color: var(--info); }
+.obs-ev-tag.device { background: var(--bg-subtle); color: var(--ink); }
 .obs-ev-tag.photo { background: var(--ok-bg); color: var(--ok); }
 
 .obs-ev-detail {
@@ -2611,40 +2632,43 @@ html, body {
 
   /* Main gallery stage spacing & actions */
   .main-stage {
-    padding: 16px 14px 48px;
+    padding: 12px 14px 48px;
   }
 
   .stage-header {
-    gap: 14px;
-    padding-bottom: 18px;
-    margin-bottom: 18px;
+    gap: 10px;
+    padding-bottom: 14px;
+    margin-bottom: 16px;
   }
 
   .stage-title {
-    font-size: clamp(28px, 7.5vw, 36px);
+    font-size: clamp(26px, 7vw, 32px);
   }
 
   .stage-actions {
     width: 100%;
-    gap: 8px;
+    gap: 6px;
+    flex-wrap: nowrap;
   }
 
   .stage-actions .segmented {
-    flex: 1 1 100%;
-    display: grid;
-    grid-template-columns: 1fr 1fr;
+    flex: 1 1 auto;
+    display: inline-flex;
   }
 
   .stage-actions .seg-btn {
+    flex: 1;
     text-align: center;
-    padding: 8px 10px;
+    padding: 6px 10px;
+    font-size: 12px;
   }
 
   .stage-actions .btn-secondary {
-    flex: 1 1 auto;
+    flex: 0 0 auto;
     justify-content: center;
-    padding: 9px 12px;
-    font-size: 12.5px;
+    padding: 7px 11px;
+    font-size: 12px;
+    gap: 5px;
   }
 
   /* Web Serial USB flashing is desktop-only */
@@ -3042,9 +3066,15 @@ html, body {
   max-height: 360px;
 }
 
-.obs-ev-tag.note { background: var(--brass-soft); color: #7a5219; }
-.obs-ev-tag.action { background: var(--info-bg); color: var(--info); }
+.obs-ev-tag.note { background: #f5f2eb; color: #5c4b32; }
+.obs-ev-tag.action { background: var(--bg-subtle); color: var(--ink); }
 .obs-ev-tag.page { background: var(--bg-subtle); color: var(--ink-muted); }
+
+/* Keep floating Note pill from overlapping bottom cards/buttons when diary is active */
+body.diary-active .main-stage,
+body.diary-active .admin-body {
+  padding-bottom: 76px;
+}
 
 .diary-fab-wrap {
   position: fixed;
