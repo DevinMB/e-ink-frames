@@ -1366,6 +1366,7 @@ async function openSettingsDrawer() {
 
 function closeModal(id) {
   $(`#${id}`).classList.add("hidden");
+  if (id === "adminModal") stopMetricsAutoRefresh();
 }
 
 function closeMobileSidebar() {
@@ -1651,12 +1652,428 @@ function renderFriendsModal(data) {
   }
 }
 
-// ---------- Admin Console (Fleet Overview, Users & RBAC, Circles, Wi-Fi Presets) ----------
+// ---------- Admin Console (Fleet Overview, Observability, Users & RBAC, Circles, Wi-Fi Presets) ----------
 
-async function openAdminConsole() {
+let metricsPollTimer = null;
+let latestMetricsData = null;
+
+function stopMetricsAutoRefresh() {
+  if (metricsPollTimer) {
+    clearInterval(metricsPollTimer);
+    metricsPollTimer = null;
+  }
+}
+
+function syncMetricsAutoRefresh() {
+  stopMetricsAutoRefresh();
+  const modalOpen = !$("#adminModal").classList.contains("hidden");
+  const tabActive = !$("#adminTabMetrics").classList.contains("hidden");
+  const enabled = Boolean($("#obsAutoRefresh")?.checked);
+  if (modalOpen && tabActive && enabled) {
+    metricsPollTimer = setInterval(() => {
+      refreshObservabilityMetrics(true);
+    }, 10000);
+  }
+}
+
+function setAdminTab(tab) {
+  $$("[data-admin-tab]").forEach((b) => b.classList.toggle("active", b.dataset.adminTab === tab));
+  $("#adminTabFleet").classList.toggle("hidden", tab !== "fleet");
+  $("#adminTabMetrics").classList.toggle("hidden", tab !== "metrics");
+  $("#adminTabUsers").classList.toggle("hidden", tab !== "users");
+  $("#adminTabInvites").classList.toggle("hidden", tab !== "invites");
+  $("#adminTabCircles").classList.toggle("hidden", tab !== "circles");
+  $("#adminTabWifi").classList.toggle("hidden", tab !== "wifi");
+  if (tab === "metrics") {
+    refreshObservabilityMetrics(false);
+  }
+  syncMetricsAutoRefresh();
+}
+
+async function openAdminConsole(initialTab = "fleet") {
   if (!isAdminUser()) return;
   $("#adminModal").classList.remove("hidden");
+  setAdminTab(initialTab);
   await refreshAdminConsole();
+}
+
+function fmtUptime(secs) {
+  const s = Math.max(0, Math.floor(secs || 0));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s % 60}s`;
+  return `${s}s`;
+}
+
+async function refreshObservabilityMetrics(silent = false) {
+  try {
+    const data = await api("/api/admin/metrics");
+    latestMetricsData = data;
+    renderObservabilityDashboard(data);
+  } catch (err) {
+    if (!silent) toast(err.message);
+  }
+}
+
+function createSvgEl(tag, attrs = {}) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    el.setAttribute(k, String(v));
+  }
+  return el;
+}
+
+function renderTrafficChart(buckets) {
+  const box = $("#obsTrafficChart");
+  box.textContent = "";
+  const W = 460;
+  const H = 152;
+  const padL = 30;
+  const padR = 8;
+  const padT = 12;
+  const padB = 24;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const list = buckets && buckets.length ? buckets : [];
+  const maxVal = Math.max(4, ...list.map((b) => b.requests || 0));
+
+  const svg = createSvgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Request traffic chart" });
+
+  // Horizontal grid lines + y labels
+  for (let i = 0; i <= 2; i++) {
+    const val = Math.round((maxVal * (2 - i)) / 2);
+    const y = padT + (plotH * i) / 2;
+    svg.appendChild(createSvgEl("line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "#e6e8ec", "stroke-dasharray": i === 2 ? "" : "3,3" }));
+    const lbl = createSvgEl("text", { x: padL - 6, y: y + 3.5, "text-anchor": "end", fill: "#6b7280", "font-size": "9.5" });
+    lbl.textContent = String(val);
+    svg.appendChild(lbl);
+  }
+
+  const n = Math.max(1, list.length);
+  const slotW = plotW / n;
+  const barW = Math.max(3, Math.min(11, slotW - 3));
+
+  list.forEach((b, i) => {
+    const reqs = b.requests || 0;
+    const errs = b.errors || 0;
+    const x = padL + i * slotW + (slotW - barW) / 2;
+    const reqH = (reqs / maxVal) * plotH;
+    const errH = (errs / maxVal) * plotH;
+
+    if (reqs > 0) {
+      const rect = createSvgEl("rect", {
+        x: x.toFixed(1),
+        y: (padT + plotH - reqH).toFixed(1),
+        width: barW.toFixed(1),
+        height: Math.max(1.5, reqH).toFixed(1),
+        rx: 2,
+        fill: "#111827",
+        opacity: "0.86",
+      });
+      const t = createSvgEl("title");
+      t.textContent = `${b.label} UTC · ${reqs} req (${errs} err)`;
+      rect.appendChild(t);
+      svg.appendChild(rect);
+    }
+    if (errs > 0) {
+      const erect = createSvgEl("rect", {
+        x: x.toFixed(1),
+        y: (padT + plotH - errH).toFixed(1),
+        width: barW.toFixed(1),
+        height: Math.max(2, errH).toFixed(1),
+        rx: 2,
+        fill: "#dc2626",
+      });
+      svg.appendChild(erect);
+    }
+    if (i === 0 || i === Math.floor(n / 2) || i === n - 1) {
+      const xl = createSvgEl("text", {
+        x: (x + barW / 2).toFixed(1),
+        y: H - 6,
+        "text-anchor": i === 0 ? "start" : i === n - 1 ? "end" : "middle",
+        fill: "#6b7280",
+        "font-size": "9.5",
+      });
+      xl.textContent = b.label;
+      svg.appendChild(xl);
+    }
+  });
+
+  box.appendChild(svg);
+}
+
+function renderActivityChart(days) {
+  const box = $("#obsActivityChart");
+  box.textContent = "";
+  const W = 460;
+  const H = 152;
+  const padL = 30;
+  const padR = 8;
+  const padT = 12;
+  const padB = 24;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const list = days && days.length ? days : [];
+  const maxVal = Math.max(4, ...list.flatMap((d) => [d.photos_uploaded || 0, d.notes_posted || 0, d.device_pings || 0]));
+
+  const svg = createSvgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "7-day activity chart" });
+
+  for (let i = 0; i <= 2; i++) {
+    const val = Math.round((maxVal * (2 - i)) / 2);
+    const y = padT + (plotH * i) / 2;
+    svg.appendChild(createSvgEl("line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "#e6e8ec", "stroke-dasharray": i === 2 ? "" : "3,3" }));
+    const lbl = createSvgEl("text", { x: padL - 6, y: y + 3.5, "text-anchor": "end", fill: "#6b7280", "font-size": "9.5" });
+    lbl.textContent = String(val);
+    svg.appendChild(lbl);
+  }
+
+  const n = Math.max(1, list.length);
+  const groupW = plotW / n;
+  const barW = Math.min(12, Math.max(6, (groupW - 18) / 3));
+
+  list.forEach((d, i) => {
+    const gx = padL + i * groupW + (groupW - barW * 3 - 4) / 2;
+    const series = [
+      { v: d.photos_uploaded || 0, c: "#a8762d", name: "Photos" },
+      { v: d.notes_posted || 0, c: "#2c58a6", name: "Notes" },
+      { v: d.device_pings || 0, c: "#15803d", name: "Device syncs" },
+    ];
+    series.forEach((s, si) => {
+      const h = (s.v / maxVal) * plotH;
+      const rect = createSvgEl("rect", {
+        x: (gx + si * (barW + 2)).toFixed(1),
+        y: (padT + plotH - h).toFixed(1),
+        width: barW.toFixed(1),
+        height: Math.max(s.v > 0 ? 2 : 0, h).toFixed(1),
+        rx: 2,
+        fill: s.c,
+      });
+      const t = createSvgEl("title");
+      t.textContent = `${d.date} · ${s.name}: ${s.v}`;
+      rect.appendChild(t);
+      svg.appendChild(rect);
+    });
+    const xl = createSvgEl("text", {
+      x: (padL + i * groupW + groupW / 2).toFixed(1),
+      y: H - 6,
+      "text-anchor": "middle",
+      fill: "#6b7280",
+      "font-size": "9.5",
+    });
+    xl.textContent = d.date.slice(5);
+    svg.appendChild(xl);
+  });
+
+  box.appendChild(svg);
+}
+
+function createBatterySparkline(samples) {
+  const pts = (samples || []).map((s) => s.battery_pct).filter((v) => v != null);
+  const svg = createSvgEl("svg", { viewBox: "0 0 72 22", class: "obs-spark" });
+  if (pts.length < 2) {
+    svg.appendChild(createSvgEl("line", { x1: 2, y1: 11, x2: 70, y2: 11, stroke: "#d1d5db", "stroke-dasharray": "2,2" }));
+    return svg;
+  }
+  const coords = pts.map((val, i) => {
+    const x = 2 + (i / (pts.length - 1)) * 68;
+    const y = 20 - (Math.max(0, Math.min(100, val)) / 100) * 18;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const last = pts[pts.length - 1];
+  const color = last <= 20 ? "#dc2626" : last <= 45 ? "#d97706" : "#15803d";
+  svg.appendChild(createSvgEl("polyline", { points: coords.join(" "), fill: "none", stroke: color, "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round" }));
+  return svg;
+}
+
+function renderObservabilityDashboard(data) {
+  const live = data.live || {};
+  const db = data.db || {};
+  const ver = data.version || {};
+
+  $("#obsRuntimeSummary").textContent = `Healthy · ${ver.runtime || "rust-axum"}`;
+  $("#obsUptimePill").textContent = `Uptime ${fmtUptime(live.uptime_seconds)}`;
+  $("#obsMemPill").textContent = `RAM ${live.process_rss_bytes ? fmtBytes(live.process_rss_bytes) : "—"}`;
+  $("#obsCommitPill").textContent = `Build ${(ver.commit || "dev").slice(0, 10)}`;
+  $("#obsSamplesPill").textContent = `${db.telemetry_samples_total || 0} telemetry samples`;
+
+  const totalReq = live.requests_total || 0;
+  const errReq = (live.status_4xx || 0) + (live.status_5xx || 0);
+  const okPct = totalReq ? (((totalReq - errReq) / totalReq) * 100).toFixed(1) : "100.0";
+  const secBlocks = (live.rate_limited_total || 0) + (live.csrf_blocked_total || 0) + (live.auth_failures_total || 0);
+  const totalDisk = (db.db_file_bytes || 0) + (db.total_media_disk_bytes || 0);
+  const syncTotal = (live.device_manifest_syncs_total || 0) + (live.device_photo_downloads_total || 0) + (live.device_telemetry_pings_total || 0);
+
+  const kpiWrap = $("#obsGoldenKpis");
+  kpiWrap.textContent = "";
+  const cards = [
+    {
+      label: "HTTP Requests",
+      val: String(totalReq),
+      sub: `${okPct}% ok · ${live.status_5xx || 0} 5xx · ${live.status_4xx || 0} 4xx`,
+      tone: (live.status_5xx || 0) > 0 ? "warn" : "ok",
+    },
+    {
+      label: "API Latency",
+      val: `${live.latency_p50_ms || 0} ms`,
+      sub: `p95 ${live.latency_p95_ms || 0} ms · p99 ${live.latency_p99_ms || 0} ms`,
+      tone: "",
+    },
+    {
+      label: "Security Shields",
+      val: String(secBlocks),
+      sub: `${live.rate_limited_total || 0} rate-lim · ${live.csrf_blocked_total || 0} CSRF · ${live.auth_failures_total || 0} auth`,
+      tone: secBlocks > 15 ? "warn" : "",
+    },
+    {
+      label: "E-Ink Pipeline",
+      val: `${live.dither_jobs_total || 0} renders`,
+      sub: `avg ${live.dither_avg_ms || 0} ms · ${fmtBytes(live.bytes_eink_gz_total || 0)} gz`,
+      tone: "",
+    },
+    {
+      label: "Fleet Syncs",
+      val: String(syncTotal),
+      sub: `${db.online_frames || 0}/${db.total_frames || 0} online · ${live.device_ota_downloads_total || 0} OTA`,
+      tone: "",
+    },
+    {
+      label: "Storage & Social",
+      val: fmtBytes(totalDisk),
+      sub: `DB ${fmtBytes(db.db_file_bytes || 0)} · ${db.total_photos || 0} photos · ${db.total_notes || 0} notes`,
+      tone: "",
+    },
+  ];
+  for (const c of cards) {
+    const div = document.createElement("div");
+    div.className = `obs-kpi ${c.tone}`;
+    const lbl = document.createElement("div");
+    lbl.className = "obs-kpi-label";
+    lbl.textContent = c.label;
+    const val = document.createElement("div");
+    val.className = "obs-kpi-val";
+    val.textContent = c.val;
+    const sub = document.createElement("div");
+    sub.className = "obs-kpi-sub";
+    sub.textContent = c.sub;
+    div.append(lbl, val, sub);
+    kpiWrap.appendChild(div);
+  }
+
+  renderTrafficChart(live.timeline_60m || []);
+  renderActivityChart(db.daily_activity_7d || []);
+
+  // Fleet health & battery sparklines
+  const fhBody = $("#obsFrameHealthBody");
+  fhBody.textContent = "";
+  for (const f of db.frame_health || []) {
+    const tr = document.createElement("tr");
+
+    const tdName = document.createElement("td");
+    const st = document.createElement("strong");
+    st.textContent = f.name;
+    const sub = document.createElement("div");
+    sub.className = "field-hint";
+    sub.style.margin = "2px 0 0";
+    sub.textContent = `${f.slug} · ${f.display_profile}${f.allow_open_wifi ? " · Van Mode" : ""}`;
+    tdName.append(st, sub);
+
+    const tdStatus = document.createElement("td");
+    const badge = document.createElement("span");
+    badge.className = `obs-status-badge ${f.status}`;
+    badge.textContent = f.status;
+    const seen = document.createElement("div");
+    seen.className = "field-hint";
+    seen.style.margin = "3px 0 0";
+    seen.textContent = fmtRelative(f.last_seen_at);
+    tdStatus.append(badge, seen);
+
+    const tdBatt = document.createElement("td");
+    const bWrap = document.createElement("div");
+    bWrap.className = "obs-batt-cell";
+    const bTxt = document.createElement("span");
+    bTxt.textContent = f.battery_pct != null ? `${f.battery_pct}%${f.battery_mv ? ` (${(f.battery_mv / 1000).toFixed(2)}V)` : ""}` : "—";
+    bWrap.append(bTxt, createBatterySparkline(f.history));
+    tdBatt.appendChild(bWrap);
+
+    const tdRssi = document.createElement("td");
+    if (f.rssi != null) {
+      const qual = f.rssi >= -60 ? "Strong" : f.rssi >= -72 ? "Good" : f.rssi >= -82 ? "Fair" : "Weak";
+      tdRssi.textContent = `${f.rssi} dBm (${qual})`;
+    } else {
+      tdRssi.textContent = "—";
+    }
+
+    const tdFw = document.createElement("td");
+    tdFw.textContent = `${f.firmware_version ? `v${f.firmware_version}` : "Unreported"} · ${f.photo_count} photos (${fmtBytes(f.total_gz_bytes)})`;
+
+    tr.append(tdName, tdStatus, tdBatt, tdRssi, tdFw);
+    fhBody.appendChild(tr);
+  }
+
+  // Routes performance table
+  const rBody = $("#obsRoutesBody");
+  rBody.textContent = "";
+  for (const r of (live.routes || []).slice(0, 12)) {
+    const tr = document.createElement("tr");
+    const tdRoute = document.createElement("td");
+    const code = document.createElement("code");
+    code.className = "obs-route-code";
+    code.textContent = r.route;
+    tdRoute.appendChild(code);
+
+    const tdHits = document.createElement("td");
+    tdHits.textContent = String(r.requests);
+
+    const tdErr = document.createElement("td");
+    tdErr.textContent = String(r.errors);
+    if (r.errors > 0) tdErr.style.color = "var(--danger)";
+
+    const tdLat = document.createElement("td");
+    tdLat.textContent = `${r.avg_ms} / ${r.max_ms} ms`;
+
+    tr.append(tdRoute, tdHits, tdErr, tdLat);
+    rBody.appendChild(tr);
+  }
+
+  // Live security & system event feed
+  const feed = $("#obsEventFeed");
+  feed.textContent = "";
+  const events = live.recent_events || [];
+  if (!events.length) {
+    const p = document.createElement("p");
+    p.className = "field-hint";
+    p.style.margin = "8px 0";
+    p.textContent = "No notable security, error, or device sync events yet since server start.";
+    feed.appendChild(p);
+  } else {
+    for (const ev of events) {
+      const row = document.createElement("div");
+      row.className = "obs-event-row";
+
+      const ts = document.createElement("span");
+      ts.className = "obs-ev-time";
+      ts.textContent = new Date(ev.ts).toLocaleTimeString([], { hour12: false });
+
+      const tag = document.createElement("span");
+      tag.className = `obs-ev-tag ${ev.category}`;
+      tag.textContent = ev.category;
+
+      const det = document.createElement("span");
+      det.className = "obs-ev-detail";
+      det.title = `${ev.route} — ${ev.detail}`;
+      det.textContent = `${ev.detail} (${ev.route})`;
+
+      const code = document.createElement("span");
+      code.className = "obs-ev-status";
+      code.textContent = String(ev.status);
+
+      row.append(ts, tag, det, code);
+      feed.appendChild(row);
+    }
+  }
 }
 
 async function refreshAdminConsole() {
@@ -2047,7 +2464,19 @@ function bindEvents() {
     $("#adoptModal").classList.remove("hidden");
     setTimeout(() => $("#adoptCodeInput")?.focus(), 50);
   });
-  $("#openAdminBtn").addEventListener("click", openAdminConsole);
+  $("#openMetricsBtn")?.addEventListener("click", () => openAdminConsole("metrics"));
+  $("#openAdminBtn").addEventListener("click", () => openAdminConsole("fleet"));
+  $("#obsRefreshBtn")?.addEventListener("click", () => refreshObservabilityMetrics(false));
+  $("#obsAutoRefresh")?.addEventListener("change", syncMetricsAutoRefresh);
+  $("#obsCopyPromBtn")?.addEventListener("click", async () => {
+    const url = latestMetricsData?.prometheus_url || `${window.location.origin}/metrics`;
+    try {
+      await navigator.clipboard.writeText(url);
+      toast("Prometheus /metrics URL copied (set METRICS_TOKEN in env for Bearer scraping)");
+    } catch (_) {
+      toast(url);
+    }
+  });
   $("#openFriendsBtn").addEventListener("click", openFriendsModal);
   $("#openNotesBtn").addEventListener("click", () => openNotesDrawer());
   $("#toggleNsfwRevealBtn").addEventListener("click", () => {
@@ -2062,15 +2491,7 @@ function bindEvents() {
     renderSidebar();
   });
   $$("[data-admin-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const tab = btn.dataset.adminTab;
-      $$("[data-admin-tab]").forEach((b) => b.classList.toggle("active", b === btn));
-      $("#adminTabFleet").classList.toggle("hidden", tab !== "fleet");
-      $("#adminTabUsers").classList.toggle("hidden", tab !== "users");
-      $("#adminTabInvites").classList.toggle("hidden", tab !== "invites");
-      $("#adminTabCircles").classList.toggle("hidden", tab !== "circles");
-      $("#adminTabWifi").classList.toggle("hidden", tab !== "wifi");
-    });
+    btn.addEventListener("click", () => setAdminTab(btn.dataset.adminTab));
   });
   $("#adminInviteLinkForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();

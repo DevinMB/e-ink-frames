@@ -15,6 +15,68 @@ use crate::crypto;
 pub const MAX_WIFI_NETWORKS: usize = 5;
 const ADOPTION_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
+#[derive(Clone, Debug, Serialize)]
+pub struct TelemetrySample {
+    pub battery_pct: Option<i64>,
+    pub battery_mv: Option<i64>,
+    pub rssi: Option<i64>,
+    pub recorded_at: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FrameHealthRow {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub status: String, // "online" | "overdue" | "unpaired"
+    pub last_seen_at: Option<String>,
+    pub battery_pct: Option<i64>,
+    pub battery_mv: Option<i64>,
+    pub rssi: Option<i64>,
+    pub firmware_version: Option<String>,
+    pub board_id: Option<String>,
+    pub display_profile: String,
+    pub photo_count: i64,
+    pub total_gz_bytes: i64,
+    pub refresh_hours: i64,
+    pub allow_open_wifi: bool,
+    pub history: Vec<TelemetrySample>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DailyActivityPoint {
+    pub date: String,
+    pub photos_uploaded: i64,
+    pub notes_posted: i64,
+    pub device_pings: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ObservabilityDbStats {
+    pub total_frames: i64,
+    pub online_frames: i64,
+    pub overdue_frames: i64,
+    pub unpaired_frames: i64,
+    pub low_battery_frames: i64,
+    pub adoptable_frames: i64,
+    pub nsfw_frames: i64,
+    pub total_photos: i64,
+    pub total_eink_gz_bytes: i64,
+    pub total_media_disk_bytes: u64,
+    pub db_file_bytes: u64,
+    pub total_users: i64,
+    pub active_users_7d: i64,
+    pub total_circles: i64,
+    pub total_friendships: i64,
+    pub total_notes: i64,
+    pub total_comments: i64,
+    pub active_invites: i64,
+    pub invite_redemptions: i64,
+    pub telemetry_samples_total: i64,
+    pub daily_activity_7d: Vec<DailyActivityPoint>,
+    pub frame_health: Vec<FrameHealthRow>,
+}
+
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
@@ -517,6 +579,22 @@ impl Database {
                 created_by TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS telemetry_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                frame_id TEXT NOT NULL REFERENCES frames(id) ON DELETE CASCADE,
+                battery_pct INTEGER,
+                battery_mv INTEGER,
+                rssi INTEGER,
+                cached_count INTEGER,
+                firmware_version TEXT,
+                recorded_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_telemetry_frame_time
+                ON telemetry_history(frame_id, recorded_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_telemetry_time
+                ON telemetry_history(recorded_at DESC);
             "#,
         )
         .map_err(|e| format!("Schema init error: {e}"))?;
@@ -1048,6 +1126,26 @@ impl Database {
                 )
                 .map_err(|e| e.to_string())?;
             }
+            // Append historical telemetry sample (bounded to 90 days)
+            let fw_clean = firmware_version.map(|v| v.trim().chars().take(32).collect::<String>());
+            let _ = conn.execute(
+                "INSERT INTO telemetry_history (frame_id, battery_pct, battery_mv, rssi, cached_count, firmware_version, recorded_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    frame_id,
+                    battery_pct.map(|v| v.clamp(0, 100)),
+                    battery_mv,
+                    rssi,
+                    cached_count.map(|v| v.max(0)),
+                    fw_clean,
+                    now
+                ],
+            );
+            let cutoff = (Utc::now() - chrono::Duration::days(90)).to_rfc3339();
+            let _ = conn.execute(
+                "DELETE FROM telemetry_history WHERE recorded_at < ?1",
+                params![cutoff],
+            );
         }
         self.get_frame(frame_id)
     }
@@ -2546,4 +2644,207 @@ impl Database {
             .map_err(|e| e.to_string())?;
         Ok(n > 0)
     }
+
+    pub fn collect_observability_stats(&self) -> Result<ObservabilityDbStats, String> {
+        let frames = self.list_frames(None, true)?;
+        let now = Utc::now();
+
+        let mut online_frames = 0i64;
+        let mut overdue_frames = 0i64;
+        let mut unpaired_frames = 0i64;
+        let mut low_battery_frames = 0i64;
+        let mut adoptable_frames = 0i64;
+        let mut nsfw_frames = 0i64;
+
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut frame_health = Vec::with_capacity(frames.len());
+        for f in &frames {
+            if f.adoptable {
+                adoptable_frames += 1;
+            }
+            if f.is_nsfw {
+                nsfw_frames += 1;
+            }
+            if let Some(b) = f.battery_pct {
+                if b <= self.cfg.low_battery_threshold {
+                    low_battery_frames += 1;
+                }
+            }
+            let max_expected_secs = (f.refresh_hours.max(1) * 3600 * 2).max(36 * 3600);
+            let status = match f.last_seen_at.as_deref() {
+                None => {
+                    unpaired_frames += 1;
+                    "unpaired".to_string()
+                }
+                Some(ts) => {
+                    let age = chrono::DateTime::parse_from_rfc3339(ts)
+                        .map(|d| (now - d.with_timezone(&Utc)).num_seconds())
+                        .unwrap_or(i64::MAX);
+                    if age <= max_expected_secs {
+                        online_frames += 1;
+                        "online".to_string()
+                    } else {
+                        overdue_frames += 1;
+                        "overdue".to_string()
+                    }
+                }
+            };
+
+            let mut hist_stmt = conn
+                .prepare(
+                    "SELECT battery_pct, battery_mv, rssi, recorded_at
+                     FROM telemetry_history
+                     WHERE frame_id = ?1
+                     ORDER BY recorded_at DESC, id DESC
+                     LIMIT 24",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut history: Vec<TelemetrySample> = hist_stmt
+                .query_map(params![f.id], |r| {
+                    Ok(TelemetrySample {
+                        battery_pct: r.get(0)?,
+                        battery_mv: r.get(1)?,
+                        rssi: r.get(2)?,
+                        recorded_at: r.get(3)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+            history.reverse();
+
+            frame_health.push(FrameHealthRow {
+                id: f.id.clone(),
+                slug: f.slug.clone(),
+                name: f.name.clone(),
+                status,
+                last_seen_at: f.last_seen_at.clone(),
+                battery_pct: f.battery_pct,
+                battery_mv: f.battery_mv,
+                rssi: f.rssi,
+                firmware_version: f.firmware_version.clone(),
+                board_id: f.board_id.clone(),
+                display_profile: f.display_profile.clone(),
+                photo_count: f.photo_count,
+                total_gz_bytes: f.total_gz_bytes,
+                refresh_hours: f.refresh_hours,
+                allow_open_wifi: f.allow_open_wifi,
+                history,
+            });
+        }
+
+        let scalar_i64 = |sql: &str| -> i64 {
+            conn.query_row(sql, [], |r| r.get::<_, Option<i64>>(0))
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+        };
+
+        let total_photos = scalar_i64("SELECT COUNT(*) FROM photos");
+        let total_eink_gz_bytes = scalar_i64("SELECT COALESCE(SUM(bytes_gz), 0) FROM photos");
+        let total_users = scalar_i64("SELECT COUNT(*) FROM users");
+        let cutoff_7d = (now - chrono::Duration::days(7)).to_rfc3339();
+        let active_users_7d: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM users WHERE last_login_at IS NOT NULL AND last_login_at >= ?1",
+                params![cutoff_7d],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let total_circles = scalar_i64("SELECT COUNT(*) FROM circles");
+        let total_friendships =
+            scalar_i64("SELECT COUNT(*) FROM friendships WHERE status = 'accepted'");
+        let total_notes = scalar_i64("SELECT COUNT(*) FROM frame_notes");
+        let total_comments = scalar_i64("SELECT COUNT(*) FROM note_comments");
+        let active_invites = scalar_i64(
+            "SELECT COUNT(*) FROM invite_links WHERE use_count < max_uses",
+        );
+        let invite_redemptions = scalar_i64("SELECT COALESCE(SUM(use_count), 0) FROM invite_links");
+        let telemetry_samples_total = scalar_i64("SELECT COUNT(*) FROM telemetry_history");
+
+        // 7-day daily activity rollup
+        let mut daily_activity_7d = Vec::with_capacity(7);
+        for days_ago in (0..7).rev() {
+            let day = (now - chrono::Duration::days(days_ago))
+                .format("%Y-%m-%d")
+                .to_string();
+            let prefix = format!("{day}%");
+            let photos_uploaded: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM photos WHERE created_at LIKE ?1",
+                    params![prefix],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let notes_posted: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM frame_notes WHERE created_at LIKE ?1",
+                    params![prefix],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let device_pings: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM telemetry_history WHERE recorded_at LIKE ?1",
+                    params![prefix],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            daily_activity_7d.push(DailyActivityPoint {
+                date: day,
+                photos_uploaded,
+                notes_posted,
+                device_pings,
+            });
+        }
+
+        // Disk storage metrics (DB + WAL + media directory)
+        let mut db_file_bytes = fs::metadata(&self.cfg.db_path).map(|m| m.len()).unwrap_or(0);
+        for suffix in ["-wal", "-shm"] {
+            let p = format!("{}{suffix}", self.cfg.db_path.display());
+            db_file_bytes += fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        }
+        let total_media_disk_bytes = dir_size_bytes(&self.cfg.media_dir);
+
+        Ok(ObservabilityDbStats {
+            total_frames: frames.len() as i64,
+            online_frames,
+            overdue_frames,
+            unpaired_frames,
+            low_battery_frames,
+            adoptable_frames,
+            nsfw_frames,
+            total_photos,
+            total_eink_gz_bytes,
+            total_media_disk_bytes,
+            db_file_bytes,
+            total_users,
+            active_users_7d,
+            total_circles,
+            total_friendships,
+            total_notes,
+            total_comments,
+            active_invites,
+            invite_redemptions,
+            telemetry_samples_total,
+            daily_activity_7d,
+            frame_health,
+        })
+    }
+}
+
+fn dir_size_bytes(path: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total += dir_size_bytes(&p);
+            } else if let Ok(meta) = entry.metadata() {
+                total += meta.len();
+            }
+        }
+    }
+    total
 }
