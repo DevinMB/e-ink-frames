@@ -163,15 +163,19 @@ function applyRoleVisibility() {
     $("#userEmail").textContent = state.user.email || "";
     $("#userRoleBadge").textContent = admin ? "Admin" : "Member";
     const av = $("#userAvatar");
+    const initial = (state.user.name || state.user.email || "U")[0].toUpperCase();
     av.textContent = "";
     if (state.user.avatar_url && state.user.avatar_url.startsWith("https://")) {
       const img = document.createElement("img");
       img.src = state.user.avatar_url;
       img.alt = "";
       img.referrerPolicy = "no-referrer";
+      img.addEventListener("error", () => {
+        av.textContent = initial;
+      });
       av.appendChild(img);
     } else {
-      av.textContent = (state.user.name || state.user.email || "U")[0].toUpperCase();
+      av.textContent = initial;
     }
   } else {
     $("#userChip").classList.add("hidden");
