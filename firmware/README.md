@@ -1,6 +1,6 @@
 # FrameHub ESP32-S3 Firmware — Waveshare ESP32-S3-PhotoPainter 7.3" (`B0FWRJD8HZ`)
 
-Compiled, ready-to-flash ESP32-S3 firmware (`v2.2.0`) specifically built for the **Waveshare ESP32-S3-PhotoPainter 7.3" Spectra 6 (with Battery)** using its onboard **AXP2101 PMIC**, **16 MB Flash / 8 MB PSRAM**, and **7.3" GDEP073E01 Spectra 6 display**.
+Compiled, ready-to-flash ESP32-S3 firmware (`v2.3.0`) specifically built for the **Waveshare ESP32-S3-PhotoPainter 7.3" Spectra 6 (with Battery)** using its onboard **AXP2101 PMIC**, **16 MB Flash / 8 MB PSRAM**, and **7.3" GDEP073E01 Spectra 6 display**.
 
 ## How to Flash & Pair (No IDE Needed!)
 1. Open FrameHub in **Chrome or Edge** at **`http://localhost:8088`** (or HTTPS).
@@ -14,6 +14,10 @@ Compiled, ready-to-flash ESP32-S3 firmware (`v2.2.0`) specifically built for the
 - **Low-Battery & Charging UX:**
   - When unplugged at `≤ 20%`, renders a crisp **`LOW BAT`** badge in the top-right corner of the display (supports landscape, portrait, and 180° flip).
   - Plugging in USB-C wakes the frame immediately, removes `LOW BAT`, syncs new photos, and lights the **Red LED** while charging → **Solid Green LED** when full → **LEDs OFF** on unplug.
+- **Brick-Proof A/B OTA & Strict TLS (`v2.3.0`):**
+  - Verifies HTTPS certificates against bundled public Root CAs (`root_cas.h`) + SNTP clock sync, and probes `/health` on open/free Wi-Fi to skip captive portals safely.
+  - Automatically syncs server-managed encrypted Wi-Fi lists (up to 5 SSIDs) and Van-Mode toggle over HTTPS.
+  - Performs manifest-driven dual-slot A/B OTA updates with SHA-256 verification, ≥ 40% / USB battery guard, and automatic bootloader rollback.
 - **Buttons:** `KEY` (`GPIO 4`) wakes & advances photo; `BOOT` (`GPIO 0`) held on boot enters 3-minute USB provisioning mode.
 - **LEDs (active-low):** Green (`GPIO 42`), Red (`GPIO 45`).
 
