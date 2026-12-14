@@ -433,3 +433,179 @@ def test_google_sso_adoptable_frame_and_strict_rbac_isolation(
         ).status_code
         == 403
     )
+
+
+def test_display_profiles_and_pwa_assets(client: TestClient):
+    # PWA manifest & service worker + icons
+    man = client.get("/manifest.webmanifest")
+    assert man.status_code == 200
+    man_json = man.json()
+    assert man_json["name"] == "FrameHub — E-Ink Photo Studio"
+    assert man_json["share_target"]["action"] == "/?shared=1"
+    for icon in man_json["icons"]:
+        assert client.get(icon["src"]).status_code == 200
+
+    sw = client.get("/sw.js")
+    assert sw.status_code == 200
+    assert "framehub-shared-photo" in sw.text
+
+    # Display profile registry
+    disp = client.get("/api/displays")
+    assert disp.status_code == 200
+    ids = {d["id"] for d in disp.json()["displays"]}
+    assert {"spectra6_73", "spectra6_133", "spectra6_40", "acep_73", "mono_75", "tricolor_75"}.issubset(ids)
+
+    # Create 1bpp Monochrome 7.5" frame & verify exact 48,000-byte binary output
+    mono = client.post(
+        "/api/frames",
+        json={"name": "Mono Desk", "display_profile": "mono_75"},
+    ).json()["frame"]
+    assert mono["display_profile"] == "mono_75"
+    up_mono = client.post(
+        "/api/photos/upload",
+        files={"file": ("mono.jpg", _make_sample_jpeg(), "image/jpeg")},
+        data={"frame_ids": mono["id"], "caption": "Sketch"},
+    )
+    assert up_mono.status_code == 201
+    p_mono = up_mono.json()["photos"][0]
+    assert p_mono["width"] == 800
+    assert p_mono["height"] == 480
+    assert p_mono["bytes_raw"] == (800 * 480) // 8
+
+    # Create 13.3" Spectra 6 frame & verify 1600x1200 4bpp binary output
+    big = client.post(
+        "/api/frames",
+        json={"name": "Gallery Wall 13", "display_profile": "spectra6_133"},
+    ).json()["frame"]
+    up_big = client.post(
+        "/api/photos/upload",
+        files={"file": ("big.jpg", _make_sample_jpeg(), "image/jpeg")},
+        data={"frame_ids": big["id"], "caption": "Panorama"},
+    )
+    assert up_big.status_code == 201
+    p_big = up_big.json()["photos"][0]
+    assert p_big["width"] == 1600
+    assert p_big["height"] == 1200
+    assert p_big["bytes_raw"] == (1600 * 1200) // 2
+
+
+def test_circle_segregated_friends_notes_and_comments(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    import app.auth as frame_auth
+    from app.main import app as fastapi_app
+
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "test-google-client-id")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "test-google-client-secret")
+    monkeypatch.setenv("ADMIN_EMAILS", "boss@example.com")
+    monkeypatch.setenv("AUTH_SECRET", "circle-social-test-secret")
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+
+    def sso_login(email: str, name: str, sub: str) -> TestClient:
+        from urllib.parse import parse_qs, urlparse
+
+        c = TestClient(fastapi_app)
+        loc = c.get("/api/auth/google/start", follow_redirects=False).headers["location"]
+        st = parse_qs(urlparse(loc).query)["state"][0]
+        with mock.patch.object(
+            frame_auth,
+            "exchange_google_code",
+            return_value={"email": email, "email_verified": True, "name": name, "sub": sub},
+        ):
+            assert c.get(f"/api/auth/google/callback?code=ok&state={st}", follow_redirects=False).status_code == 302
+        return c
+
+    admin_c = sso_login("boss@example.com", "Admin", "sub-a")
+    parent_c = sso_login("parent@example.com", "Parent", "sub-p")
+    buddy1_c = sso_login("buddy1@example.com", "Buddy One", "sub-b1")
+    buddy2_c = sso_login("buddy2@example.com", "Buddy Two", "sub-b2")
+
+    # Fetch seeded Family & Friends circles and assign strictly separate memberships
+    circles = {c["name"]: c["id"] for c in admin_c.get("/api/admin/circles").json()["circles"]}
+    assert "Family" in circles and "Friends" in circles
+
+    users = {u["email"]: u["id"] for u in admin_c.get("/api/admin/users").json()["users"]}
+    assert admin_c.put(f"/api/admin/users/{users['parent@example.com']}/circles", json={"circle_ids": [circles["Family"]]}).status_code == 200
+    assert admin_c.put(f"/api/admin/users/{users['buddy1@example.com']}/circles", json={"circle_ids": [circles["Friends"]]}).status_code == 200
+    assert admin_c.put(f"/api/admin/users/{users['buddy2@example.com']}/circles", json={"circle_ids": [circles["Friends"]]}).status_code == 200
+
+    # Buddy1 adopts a frame and uploads a photo
+    f = admin_c.post("/api/frames", json={"name": "Buddy1 Desk", "adoptable": True}).json()["frame"]
+    assert buddy1_c.post("/api/frames/adopt", json={"code": f["adoption_code"]}).status_code == 200
+    photo = buddy1_c.post(
+        "/api/photos/upload",
+        files={"file": ("trip.jpg", _make_sample_jpeg(), "image/jpeg")},
+        data={"frame_ids": f["id"], "caption": "Lake"},
+    ).json()["photos"][0]
+    orig_sha = photo["sha256"]
+
+    # FAIL-CLOSED PRIVACY: Parent (Family) CANNOT friend Buddy1 (Friends) or probe existence
+    cross = parent_c.post("/api/friends/request", json={"email": "buddy1@example.com"})
+    assert cross.status_code == 200
+    assert cross.json()["status"] == "ok"
+    assert buddy1_c.get("/api/friends").json()["incoming"] == []
+    assert parent_c.get("/api/friends").json()["outgoing"] == []
+    assert parent_c.get(f"/api/frames/{f['id']}/notes").status_code == 403
+    assert parent_c.post(f"/api/frames/{f['id']}/notes", json={"body": "Hi!"}).status_code == 403
+
+    # SAME-CIRCLE MUTUAL FRIENDS: Buddy2 -> Buddy1 request + accept
+    assert buddy2_c.post("/api/friends/request", json={"email": "buddy1@example.com"}).status_code == 200
+    inc = buddy1_c.get("/api/friends").json()["incoming"]
+    assert len(inc) == 1 and inc[0]["email"] == "buddy2@example.com"
+
+    friendship_id = inc[0]["friendship_id"]
+    assert buddy1_c.post(f"/api/friends/{friendship_id}/respond", json={"action": "accept"}).status_code == 200
+
+    # Buddy2 sees Buddy1's frame and posts an on-screen e-ink placard note!
+    b2_friends = buddy2_c.get("/api/friends").json()["accepted"]
+    assert len(b2_friends) == 1
+    assert [fr["id"] for fr in b2_friends[0]["frames"]] == [f["id"]]
+
+    posted = buddy2_c.post(
+        f"/api/frames/{f['id']}/notes",
+        json={"body": "Wish you were at the concert!", "show_on_screen": True},
+    )
+    assert posted.status_code == 201
+    note = posted.json()["note"]
+    assert note["show_on_screen"] is True
+
+    # Photo was re-rendered with caption placard (new SHA-256) and pinned for next wakeup!
+    refreshed = buddy1_c.get(f"/api/frames/{f['id']}/photos").json()
+    assert refreshed["frame"]["pinned_photo_id"] == photo["id"]
+    note_sha = refreshed["photos"][0]["sha256"]
+    assert note_sha != orig_sha
+
+    # Verify the bottom placard bar is actually rendered onto the e-ink PNG
+    with_note_img = Image.open(io.BytesIO(buddy1_c.get(refreshed["photos"][0]["preview_url"]).content))
+    # Bottom-left pixel inside the museum placard is cream/white (R > 220)
+    assert with_note_img.getpixel((4, with_note_img.height - 6))[0] > 220
+
+    # Buddy1 comments on Buddy2's note; Parent is blocked from commenting!
+    c1 = buddy1_c.post(f"/api/notes/{note['id']}/comments", json={"body": "Next time for sure!"})
+    assert c1.status_code == 201
+    assert parent_c.post(f"/api/notes/{note['id']}/comments", json={"body": "Who is this?"}).status_code == 403
+
+    notes_list = buddy2_c.get(f"/api/frames/{f['id']}/notes").json()["notes"]
+    assert len(notes_list) == 1
+    assert len(notes_list[0]["comments"]) == 1
+    assert notes_list[0]["comments"][0]["body"] == "Next time for sure!"
+
+    # Deleting the on-screen note restores the clean full-bleed e-ink image (placard removed)
+    assert buddy1_c.delete(f"/api/frames/{f['id']}/notes/{note['id']}").status_code == 200
+    restored = buddy1_c.get(f"/api/frames/{f['id']}/photos").json()["photos"][0]
+    assert restored["sha256"] != note_sha
+    clean_img = Image.open(io.BytesIO(buddy1_c.get(restored["preview_url"]).content))
+    assert clean_img.size == (800, 480)
+
+    # Admin disables social features on Parent completely
+    assert admin_c.patch(f"/api/admin/users/{users['parent@example.com']}", json={"social_enabled": False}).status_code == 200
+    assert parent_c.get("/api/auth/status").json()["user"]["social_enabled"] is False
+    assert parent_c.post("/api/friends/request", json={"email": "boss@example.com"}).status_code == 403
+
+    # Admin-only NSFW tagging: non-admin rejected, admin tags frame NSFW -> hidden from friend note frame list
+    assert buddy1_c.patch(f"/api/frames/{f['id']}", json={"is_nsfw": True}).status_code == 403
+    nsfw_res = admin_c.patch(f"/api/frames/{f['id']}", json={"is_nsfw": True})
+    assert nsfw_res.status_code == 200
+    assert nsfw_res.json()["frame"]["is_nsfw"] is True
+    b2_friends_after = buddy2_c.get("/api/friends").json()["accepted"]
+    assert b2_friends_after[0]["frames"] == []

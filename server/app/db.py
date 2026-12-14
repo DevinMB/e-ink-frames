@@ -134,6 +134,55 @@ def init_db() -> None:
 
             CREATE INDEX IF NOT EXISTS idx_memberships_user
                 ON frame_memberships(user_id);
+
+            CREATE TABLE IF NOT EXISTS circles (
+                id TEXT PRIMARY KEY,
+                name TEXT UNIQUE NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS user_circles (
+                circle_id TEXT NOT NULL REFERENCES circles(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (circle_id, user_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS friendships (
+                id TEXT PRIMARY KEY,
+                requester_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                addressee_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE (requester_id, addressee_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS frame_notes (
+                id TEXT PRIMARY KEY,
+                frame_id TEXT NOT NULL REFERENCES frames(id) ON DELETE CASCADE,
+                photo_id TEXT REFERENCES photos(id) ON DELETE SET NULL,
+                author_user_id TEXT NOT NULL,
+                author_name TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL,
+                show_on_screen INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_notes_frame_created
+                ON frame_notes(frame_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS note_comments (
+                id TEXT PRIMARY KEY,
+                note_id TEXT NOT NULL REFERENCES frame_notes(id) ON DELETE CASCADE,
+                author_user_id TEXT NOT NULL,
+                author_name TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_comments_note_created
+                ON note_comments(note_id, created_at ASC);
             """
         )
 
@@ -151,10 +200,25 @@ def init_db() -> None:
             ("adopted_by_user_id", "ALTER TABLE frames ADD COLUMN adopted_by_user_id TEXT"),
             ("adopted_at", "ALTER TABLE frames ADD COLUMN adopted_at TEXT"),
             ("display_profile", "ALTER TABLE frames ADD COLUMN display_profile TEXT NOT NULL DEFAULT 'spectra6_73'"),
+            ("allow_friend_notes", "ALTER TABLE frames ADD COLUMN allow_friend_notes INTEGER NOT NULL DEFAULT 1"),
+            ("is_nsfw", "ALTER TABLE frames ADD COLUMN is_nsfw INTEGER NOT NULL DEFAULT 0"),
         ]
         for col_name, ddl in migrations:
             if col_name not in cols:
                 conn.execute(ddl)
+
+        user_cols = {row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "social_enabled" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN social_enabled INTEGER NOT NULL DEFAULT 1")
+
+        # Seed default Family & Friends circles on first boot
+        if conn.execute("SELECT COUNT(*) FROM circles").fetchone()[0] == 0:
+            now_c = utc_now_iso()
+            for cname in ("Family", "Friends"):
+                conn.execute(
+                    "INSERT INTO circles (id, name, created_at) VALUES (?, ?, ?)",
+                    (str(uuid.uuid4()), cname, now_c),
+                )
 
         # Seed 3 starter frames on first boot
         count = conn.execute("SELECT COUNT(*) FROM frames").fetchone()[0]
@@ -281,6 +345,7 @@ def create_frame(
     shuffle: bool = True,
     adoptable: bool = False,
     display_profile: str = "spectra6_73",
+    is_nsfw: bool = False,
 ) -> dict[str, Any]:
     frame_id = str(uuid.uuid4())
     base_slug = slugify(name)
@@ -298,8 +363,8 @@ def create_frame(
             """
             INSERT INTO frames (
                 id, slug, name, subtitle, token, orientation,
-                refresh_hours, shuffle, adoptable, adoption_code, display_profile, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                refresh_hours, shuffle, adoptable, adoption_code, display_profile, is_nsfw, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 frame_id,
@@ -313,6 +378,7 @@ def create_frame(
                 1 if adoptable else 0,
                 adoption_code,
                 display_profile.strip() or "spectra6_73",
+                1 if is_nsfw else 0,
                 now,
             ),
         )
@@ -485,6 +551,9 @@ def update_user(user_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
     if "is_active" in updates:
         fields.append("is_active = ?")
         values.append(1 if updates["is_active"] else 0)
+    if "social_enabled" in updates:
+        fields.append("social_enabled = ?")
+        values.append(1 if updates["social_enabled"] else 0)
     if "name" in updates and isinstance(updates["name"], str):
         fields.append("name = ?")
         values.append(updates["name"].strip())
@@ -524,7 +593,22 @@ def list_users_with_memberships() -> list[dict[str, Any]]:
         )
     for u in users:
         u["is_active"] = bool(u.get("is_active", 1))
+        u["social_enabled"] = bool(u.get("social_enabled", 1))
         u["frames"] = by_user.get(u["id"], [])
+    with get_conn() as conn:
+        uc_rows = conn.execute(
+            """
+            SELECT uc.user_id, c.id AS circle_id, c.name AS circle_name
+            FROM user_circles uc
+            INNER JOIN circles c ON c.id = uc.circle_id
+            ORDER BY c.name ASC
+            """
+        ).fetchall()
+    by_user_c: dict[str, list[dict[str, str]]] = {}
+    for r in uc_rows:
+        by_user_c.setdefault(r["user_id"], []).append({"id": r["circle_id"], "name": r["circle_name"]})
+    for u in users:
+        u["circles"] = by_user_c.get(u["id"], [])
     return users
 
 
@@ -577,6 +661,9 @@ def update_frame(frame_id: str, updates: dict[str, Any]) -> dict[str, Any] | Non
         "token",
         "allow_open_wifi",
         "firmware_channel",
+        "display_profile",
+        "allow_friend_notes",
+        "is_nsfw",
     }
     fields: list[str] = []
     values: list[Any] = []
@@ -584,7 +671,7 @@ def update_frame(frame_id: str, updates: dict[str, Any]) -> dict[str, Any] | Non
     for key, val in updates.items():
         if key not in allowed:
             continue
-        if key in ("shuffle", "allow_open_wifi"):
+        if key in ("shuffle", "allow_open_wifi", "allow_friend_notes", "is_nsfw"):
             val = 1 if val else 0
             if key == "allow_open_wifi":
                 bump_wifi = True
@@ -887,3 +974,357 @@ def delete_photo(frame_id: str, photo_id: str) -> dict[str, Any] | None:
             (frame_id, photo_id),
         )
     return photo
+
+
+def update_photo_rendered(
+    photo_id: str,
+    *,
+    sha256: str,
+    bytes_raw: int,
+    bytes_gz: int,
+) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE photos SET sha256 = ?, bytes_raw = ?, bytes_gz = ? WHERE id = ?",
+            (sha256, bytes_raw, bytes_gz, photo_id),
+        )
+
+
+# ---------- Circles, Segregated Mutual Friends, Frame Notes & Comment Threads ----------
+
+
+def list_circles() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT c.id, c.name, c.created_at, COUNT(uc.user_id) AS member_count
+            FROM circles c
+            LEFT JOIN user_circles uc ON uc.circle_id = c.id
+            GROUP BY c.id
+            ORDER BY c.name ASC
+            """
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def create_circle(name: str) -> dict[str, Any]:
+    cid = str(uuid.uuid4())
+    now = utc_now_iso()
+    clean = name.strip()
+    with get_conn() as conn:
+        existing = conn.execute("SELECT id, name, created_at FROM circles WHERE lower(name) = lower(?)", (clean,)).fetchone()
+        if existing:
+            return dict(existing)
+        conn.execute("INSERT INTO circles (id, name, created_at) VALUES (?, ?, ?)", (cid, clean, now))
+    return {"id": cid, "name": clean, "created_at": now, "member_count": 0}
+
+
+def delete_circle(circle_id: str) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM circles WHERE id = ?", (circle_id,))
+        return cur.rowcount > 0
+
+
+def set_user_circles(user_id: str, circle_ids: list[str]) -> list[dict[str, str]]:
+    now = utc_now_iso()
+    with get_conn() as conn:
+        valid = {r["id"] for r in conn.execute("SELECT id FROM circles").fetchall()}
+        conn.execute("DELETE FROM user_circles WHERE user_id = ?", (user_id,))
+        for cid in dict.fromkeys(circle_ids):
+            if cid in valid:
+                conn.execute(
+                    "INSERT INTO user_circles (circle_id, user_id, created_at) VALUES (?, ?, ?)",
+                    (cid, user_id, now),
+                )
+        rows = conn.execute(
+            """
+            SELECT c.id, c.name
+            FROM user_circles uc INNER JOIN circles c ON c.id = uc.circle_id
+            WHERE uc.user_id = ? ORDER BY c.name ASC
+            """,
+            (user_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def users_share_circle(user_a_id: str, user_b_id: str) -> bool:
+    """Fail-closed circle check: two non-admin users must share at least one Admin-assigned Circle."""
+    if user_a_id == user_b_id:
+        return True
+    if user_a_id == "local-admin" or user_b_id == "local-admin":
+        return True
+    with get_conn() as conn:
+        ua = conn.execute("SELECT role, is_active, social_enabled FROM users WHERE id = ?", (user_a_id,)).fetchone()
+        ub = conn.execute("SELECT role, is_active, social_enabled FROM users WHERE id = ?", (user_b_id,)).fetchone()
+        if not ua or not ub or not ua["is_active"] or not ub["is_active"]:
+            return False
+        if not ua["social_enabled"] or not ub["social_enabled"]:
+            return False
+        if ua["role"] == "admin" or ub["role"] == "admin":
+            return True
+        shared = conn.execute(
+            """
+            SELECT 1
+            FROM user_circles a
+            INNER JOIN user_circles b ON a.circle_id = b.circle_id
+            WHERE a.user_id = ? AND b.user_id = ?
+            LIMIT 1
+            """,
+            (user_a_id, user_b_id),
+        ).fetchone()
+        return shared is not None
+
+
+def create_friend_request(requester_id: str, target_email: str) -> dict[str, Any] | None:
+    """Create a pending friend request ONLY if target exists, is active/social, and shares a Circle."""
+    target = get_user_by_email(target_email)
+    if not target or target["id"] == requester_id:
+        return None
+    if not users_share_circle(requester_id, target["id"]):
+        return None
+
+    now = utc_now_iso()
+    with get_conn() as conn:
+        existing = conn.execute(
+            """
+            SELECT * FROM friendships
+            WHERE (requester_id = ? AND addressee_id = ?)
+               OR (requester_id = ? AND addressee_id = ?)
+            """,
+            (requester_id, target["id"], target["id"], requester_id),
+        ).fetchone()
+        if existing:
+            if existing["status"] == "declined":
+                conn.execute(
+                    "UPDATE friendships SET requester_id = ?, addressee_id = ?, status = 'pending', updated_at = ? WHERE id = ?",
+                    (requester_id, target["id"], now, existing["id"]),
+                )
+            return dict(existing)
+
+        fid = str(uuid.uuid4())
+        conn.execute(
+            """
+            INSERT INTO friendships (id, requester_id, addressee_id, status, created_at, updated_at)
+            VALUES (?, ?, ?, 'pending', ?, ?)
+            """,
+            (fid, requester_id, target["id"], now, now),
+        )
+        return {"id": fid, "status": "pending"}
+
+
+def respond_friend_request(friendship_id: str, user_id: str, action: str) -> dict[str, Any] | None:
+    now = utc_now_iso()
+    new_status = "accepted" if action == "accept" else "declined"
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM friendships WHERE id = ? AND addressee_id = ?",
+            (friendship_id, user_id),
+        ).fetchone()
+        if not row:
+            return None
+        if new_status == "accepted" and not users_share_circle(row["requester_id"], row["addressee_id"]):
+            return None
+        conn.execute(
+            "UPDATE friendships SET status = ?, updated_at = ? WHERE id = ?",
+            (new_status, now, friendship_id),
+        )
+        updated = conn.execute("SELECT * FROM friendships WHERE id = ?", (friendship_id,)).fetchone()
+        return row_to_dict(updated)
+
+
+def delete_friendship(friendship_id: str, user_id: str) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute(
+            "DELETE FROM friendships WHERE id = ? AND (requester_id = ? OR addressee_id = ?)",
+            (friendship_id, user_id, user_id),
+        )
+        return cur.rowcount > 0
+
+
+def are_accepted_friends(user_a_id: str, user_b_id: str) -> bool:
+    if not users_share_circle(user_a_id, user_b_id):
+        return False
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT 1 FROM friendships
+            WHERE status = 'accepted'
+              AND ((requester_id = ? AND addressee_id = ?) OR (requester_id = ? AND addressee_id = ?))
+            LIMIT 1
+            """,
+            (user_a_id, user_b_id, user_b_id, user_a_id),
+        ).fetchone()
+        return row is not None
+
+
+def list_friendships_for_user(user_id: str) -> dict[str, Any]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT f.id, f.requester_id, f.addressee_id, f.status, f.created_at,
+                   u_req.name AS req_name, u_req.email AS req_email, u_req.avatar_url AS req_avatar,
+                   u_add.name AS add_name, u_add.email AS add_email, u_add.avatar_url AS add_avatar
+            FROM friendships f
+            INNER JOIN users u_req ON u_req.id = f.requester_id
+            INNER JOIN users u_add ON u_add.id = f.addressee_id
+            WHERE (f.requester_id = ? OR f.addressee_id = ?) AND f.status != 'declined'
+            ORDER BY f.updated_at DESC
+            """,
+            (user_id, user_id),
+        ).fetchall()
+
+    accepted: list[dict[str, Any]] = []
+    incoming: list[dict[str, Any]] = []
+    outgoing: list[dict[str, Any]] = []
+
+    for r in rows:
+        is_req = r["requester_id"] == user_id
+        other_id = r["addressee_id"] if is_req else r["requester_id"]
+        if not users_share_circle(user_id, other_id):
+            continue
+        peer = {
+            "friendship_id": r["id"],
+            "user_id": other_id,
+            "name": r["add_name"] if is_req else r["req_name"],
+            "email": r["add_email"] if is_req else r["req_email"],
+            "avatar_url": r["add_avatar"] if is_req else r["req_avatar"],
+            "created_at": r["created_at"],
+        }
+        if r["status"] == "accepted":
+            # Attach friend's frames that allow friend notes
+            with get_conn() as conn:
+                ff = conn.execute(
+                    """
+                    SELECT fr.id, fr.name, fr.slug
+                    FROM frame_memberships fm
+                    INNER JOIN frames fr ON fr.id = fm.frame_id
+                    WHERE fm.user_id = ? AND fm.role = 'editor' AND fr.allow_friend_notes = 1 AND fr.is_nsfw = 0
+                    ORDER BY fr.name ASC
+                    """,
+                    (other_id,),
+                ).fetchall()
+            peer["frames"] = [dict(x) for x in ff]
+            accepted.append(peer)
+        elif not is_req:
+            incoming.append(peer)
+        else:
+            outgoing.append(peer)
+
+    return {"accepted": accepted, "incoming": incoming, "outgoing": outgoing}
+
+
+def is_friend_of_frame_editor(frame_id: str, user_id: str) -> bool:
+    """True if user_id is an accepted friend (within a shared Circle) of an editor of frame_id."""
+    with get_conn() as conn:
+        frame = conn.execute("SELECT allow_friend_notes FROM frames WHERE id = ?", (frame_id,)).fetchone()
+        if not frame or not frame["allow_friend_notes"]:
+            return False
+        editors = conn.execute(
+            "SELECT user_id FROM frame_memberships WHERE frame_id = ? AND role = 'editor'",
+            (frame_id,),
+        ).fetchall()
+    return any(are_accepted_friends(user_id, row["user_id"]) for row in editors)
+
+
+def create_frame_note(
+    *,
+    frame_id: str,
+    photo_id: str | None,
+    author_user_id: str,
+    author_name: str,
+    body: str,
+    show_on_screen: bool = True,
+) -> dict[str, Any]:
+    nid = str(uuid.uuid4())
+    now = utc_now_iso()
+    clean_body = " ".join(body.strip().split())[:180]
+    with get_conn() as conn:
+        if show_on_screen:
+            # Only one active on-screen placard per frame at a time
+            conn.execute("UPDATE frame_notes SET show_on_screen = 0 WHERE frame_id = ?", (frame_id,))
+        conn.execute(
+            """
+            INSERT INTO frame_notes
+                (id, frame_id, photo_id, author_user_id, author_name, body, show_on_screen, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (nid, frame_id, photo_id, author_user_id, author_name.strip() or "Friend", clean_body, 1 if show_on_screen else 0, now),
+        )
+    return get_frame_note(nid)  # type: ignore[return-value]
+
+
+def get_frame_note(note_id: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM frame_notes WHERE id = ?", (note_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["show_on_screen"] = bool(d["show_on_screen"])
+        comments = conn.execute(
+            "SELECT * FROM note_comments WHERE note_id = ? ORDER BY created_at ASC",
+            (note_id,),
+        ).fetchall()
+        d["comments"] = [dict(c) for c in comments]
+        return d
+
+
+def list_frame_notes(frame_id: str) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM frame_notes WHERE frame_id = ? ORDER BY created_at DESC LIMIT 40",
+            (frame_id,),
+        ).fetchall()
+        note_ids = [r["id"] for r in rows]
+        comments_by_note: dict[str, list[dict[str, Any]]] = {}
+        if note_ids:
+            q_marks = ",".join("?" for _ in note_ids)
+            c_rows = conn.execute(
+                f"SELECT * FROM note_comments WHERE note_id IN ({q_marks}) ORDER BY created_at ASC",
+                note_ids,
+            ).fetchall()
+            for c in c_rows:
+                comments_by_note.setdefault(c["note_id"], []).append(dict(c))
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        d["show_on_screen"] = bool(d["show_on_screen"])
+        d["comments"] = comments_by_note.get(d["id"], [])
+        out.append(d)
+    return out
+
+
+def delete_frame_note(note_id: str) -> dict[str, Any] | None:
+    existing = get_frame_note(note_id)
+    if not existing:
+        return None
+    with get_conn() as conn:
+        conn.execute("DELETE FROM frame_notes WHERE id = ?", (note_id,))
+    return existing
+
+
+def add_note_comment(
+    *,
+    note_id: str,
+    author_user_id: str,
+    author_name: str,
+    body: str,
+) -> dict[str, Any]:
+    cid = str(uuid.uuid4())
+    now = utc_now_iso()
+    clean = " ".join(body.strip().split())[:280]
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO note_comments (id, note_id, author_user_id, author_name, body, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (cid, note_id, author_user_id, author_name.strip() or "Member", clean, now),
+        )
+    return {
+        "id": cid,
+        "note_id": note_id,
+        "author_user_id": author_user_id,
+        "author_name": author_name.strip() or "Member",
+        "body": clean,
+        "created_at": now,
+    }

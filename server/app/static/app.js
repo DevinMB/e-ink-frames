@@ -4,6 +4,7 @@ const state = {
   frames: [],
   activeFrameId: null,
   photos: [],
+  displays: [],
   viewMode: "eink", // "eink" | "original"
   lightboxPhoto: null,
   lightboxMode: "eink",
@@ -11,8 +12,38 @@ const state = {
   user: null,
   frameFilter: "",
   adminData: null,
+  friendsData: null,
+  notesTargetFrameId: null,
+  notesTargetFrameName: "",
+  notes: [],
+  revealedNsfwFrames: new Set(),
   batchFiles: [],
 };
+
+function getDisplayProfile(profileId) {
+  const found = state.displays.find((d) => d.id === profileId);
+  if (found) return found;
+  return {
+    id: "spectra6_73",
+    name: '7.3" E Ink Spectra 6 (800×480)',
+    short_name: '7.3" Spectra 6',
+    width: 800,
+    height: 480,
+    bpp: 4,
+    supports_color: true,
+    quant_palette: QUANT_PALETTE,
+    preview_palette: PREVIEW_PALETTE,
+  };
+}
+
+function activeDisplayProfile() {
+  const f = activeFrame();
+  return getDisplayProfile(f?.display_profile || "spectra6_73");
+}
+
+function isSocialEnabled() {
+  return !state.user || state.user.social_enabled !== false;
+}
 
 function isAdminUser() {
   return !state.user || state.user.role === "admin";
@@ -107,7 +138,9 @@ async function api(url, opts = {}) {
 
 function applyRoleVisibility() {
   const admin = isAdminUser();
+  const social = isSocialEnabled();
   $$(".admin-only").forEach((el) => el.classList.toggle("hidden", !admin));
+  $$(".social-only").forEach((el) => el.classList.toggle("hidden", !social));
   $("#openFlashBtn")?.classList.toggle("hidden", !admin);
 
   if (state.user) {
@@ -126,7 +159,50 @@ function applyRoleVisibility() {
   }
 }
 
+async function loadDisplays() {
+  try {
+    const res = await api("/api/displays");
+    state.displays = res.displays || [];
+    for (const selId of ["#setDisplayProfile", "#newFrameDisplay"]) {
+      const sel = $(selId);
+      if (!sel) continue;
+      sel.innerHTML = "";
+      for (const d of state.displays) {
+        const opt = document.createElement("option");
+        opt.value = d.id;
+        opt.textContent = d.name;
+        sel.appendChild(opt);
+      }
+    }
+  } catch (_) {}
+}
+
+async function consumeSharedPwaPhoto() {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("shared_ready") !== "1") return;
+  window.history.replaceState({}, "", "/");
+  if (!("caches" in window)) return;
+  try {
+    const cache = await caches.open("framehub-shared-photo");
+    const resp = await cache.match("/__shared_photo__");
+    if (!resp) return;
+    const blob = await resp.blob();
+    const sharedName = decodeURIComponent(resp.headers.get("X-Shared-Name") || "shared-photo.jpg");
+    await cache.delete("/__shared_photo__");
+    const file = new File([blob], sharedName, { type: blob.type || "image/jpeg" });
+    openUploadModal([file]);
+    toast("Shared photo loaded — crop & send to your frame!");
+  } catch (_) {}
+}
+
+function registerPwaServiceWorker() {
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+}
+
 async function initAuthAndLoad() {
+  registerPwaServiceWorker();
   try {
     const status = await api("/api/auth/status");
     state.authRequired = Boolean(status.auth_required);
@@ -150,7 +226,10 @@ async function initAuthAndLoad() {
       if (status.password_enabled) setTimeout(() => $("#loginPassword")?.focus(), 80);
       return;
     }
+    await loadDisplays();
     await loadFrames(false);
+    if (isSocialEnabled()) refreshFriendsBadge();
+    await consumeSharedPwaPhoto();
   } catch (err) {
     toast(err.message);
   }
@@ -180,6 +259,7 @@ async function loadPhotos(frameId) {
   state.photos = data.photos || [];
   renderSidebar();
   renderStage();
+  refreshActiveNotesBadge(frameId);
 }
 
 function activeFrame() {
@@ -203,12 +283,12 @@ function renderSidebar() {
     const battText = frame.battery_pct != null ? `${frame.battery_pct}% bat` : frame.adoptable ? "Adoptable" : "Unpaired";
 
     btn.innerHTML = `
-      <div class="frame-thumb">
+      <div class="frame-thumb ${frame.is_nsfw ? "nsfw-blur" : ""}">
         ${frame.cover_preview_url ? `<img src="${frame.cover_preview_url}" alt="" />` : "E6"}
       </div>
       <div class="frame-nav-meta">
         <div class="frame-nav-name"></div>
-        <div class="frame-nav-sub"><span>${battText}</span></div>
+        <div class="frame-nav-sub"><span>${battText}</span>${frame.is_nsfw ? `<span class="nsfw-badge" style="padding:1px 6px;font-size:9.5px;">18+</span>` : ""}</div>
       </div>
       <span class="count-pill">${frame.photo_count || 0}</span>
     `;
@@ -294,14 +374,26 @@ function renderStage() {
   if (!frame) return renderEmptyApp();
 
   const canEdit = canEditActiveFrame();
+  const prof = activeDisplayProfile();
   cancelInlineRename();
   $("#renameFrameBtn").classList.toggle("hidden", !canEdit);
   $("#openSettingsBtn").classList.toggle("hidden", !canEdit);
   $("#openUploadBtn").classList.toggle("hidden", !canEdit);
   $("#mobileUploadBtn").classList.toggle("hidden", !canEdit);
+  $("#openNotesBtn").classList.remove("hidden");
   $("#frameTitle").textContent = frame.name;
   $("#mobileFrameTitle").textContent = frame.name;
-  $("#frameSubtitle").textContent = frame.subtitle || `${frame.slug} · 7.3" Spectra 6`;
+  $("#frameSubtitle").textContent = frame.subtitle || `${frame.slug}`;
+  const dispBadge = $("#frameDisplayBadge");
+  dispBadge.textContent = `${prof.short_name} · ${prof.width}×${prof.height}`;
+  dispBadge.classList.remove("hidden");
+  const isNsfw = Boolean(frame.is_nsfw);
+  const nsfwRevealed = state.revealedNsfwFrames.has(frame.id);
+  $("#frameNsfwBadge").classList.toggle("hidden", !isNsfw);
+  const revealBtn = $("#toggleNsfwRevealBtn");
+  revealBtn.classList.toggle("hidden", !isNsfw);
+  revealBtn.textContent = nsfwRevealed ? "Blur NSFW" : "Reveal NSFW";
+  $("#emptyDisplaySpec").textContent = `${prof.width} × ${prof.height} · ${prof.short_name}`;
 
   const chips = [];
   if (frame.battery_pct != null) {
@@ -332,12 +424,14 @@ function renderStage() {
     card.className = "photo-card";
     const imgSrc = state.viewMode === "eink" ? photo.preview_url : photo.original_url;
     const isPort = photo.orientation === "portrait";
+    const shielded = isNsfw && !nsfwRevealed;
     const dateStr = new Date(photo.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 
     card.innerHTML = `
       <div class="photo-mat">
-        <div class="photo-frame-wrap ${isPort ? "portrait" : ""}">
+        <div class="photo-frame-wrap ${isPort ? "portrait" : ""} ${shielded ? "nsfw-shielded" : ""}">
           <img src="${imgSrc}" alt="" loading="lazy" />
+          ${shielded ? `<div class="nsfw-cover"><span>18+ NSFW</span><small>Click to reveal</small></div>` : ""}
           ${photo.pinned ? `<span class="pinned-badge">Next up</span>` : ""}
           <div class="card-hover-actions">
             <button class="card-action-btn pin-btn" type="button">${photo.pinned ? "Unpin" : "Show next"}</button>
@@ -357,6 +451,11 @@ function renderStage() {
     card.querySelector(".photo-caption").textContent = photo.caption || "Untitled memory";
     card.querySelector(".photo-frame-wrap").addEventListener("click", (e) => {
       if (e.target.closest("button")) return;
+      if (shielded) {
+        state.revealedNsfwFrames.add(frame.id);
+        renderStage();
+        return;
+      }
       openLightbox(photo);
     });
     card.querySelector(".pin-btn").addEventListener("click", () => togglePin(photo));
@@ -498,13 +597,19 @@ function handleSelectedFiles(fileList) {
 }
 
 function setOrientation(orient) {
+  const prof = activeDisplayProfile();
   crop.orientation = orient === "portrait" ? "portrait" : "landscape";
   crop.offsetX = 0;
   crop.offsetY = 0;
   $$(".pill-btn").forEach((b) => b.classList.toggle("active", b.dataset.orient === crop.orientation));
-  $("#cropStage").classList.toggle("portrait", crop.orientation === "portrait");
-  $("#previewDims").textContent =
-    crop.orientation === "portrait" ? "480 × 800 · 6 pigments" : "800 × 480 · 6 pigments";
+  const stage = $("#cropStage");
+  stage.classList.toggle("portrait", crop.orientation === "portrait");
+  const w = crop.orientation === "portrait" ? prof.height : prof.width;
+  const h = crop.orientation === "portrait" ? prof.width : prof.height;
+  stage.style.aspectRatio = `${w} / ${h}`;
+  const colors = prof.quant_palette.length;
+  $("#previewLabel").textContent = `Live ${prof.short_name} Preview`;
+  $("#previewDims").textContent = `${w} × ${h} · ${colors} pigment${colors === 1 ? "" : "s"}`;
   if (crop.img) {
     drawCropCanvas();
     scheduleEinkPreview();
@@ -539,7 +644,8 @@ function handleSelectedFile(file) {
 
 function computeCropRect() {
   const img = crop.img;
-  const targetRatio = crop.orientation === "portrait" ? 480 / 800 : 800 / 480;
+  const prof = activeDisplayProfile();
+  const targetRatio = crop.orientation === "portrait" ? prof.height / prof.width : prof.width / prof.height;
   const imgRatio = img.width / img.height;
 
   // Base cover rectangle in normalized [0..1] image coordinates
@@ -567,10 +673,15 @@ function computeCropRect() {
 
 function drawCropCanvas() {
   if (!crop.img) return;
+  const prof = activeDisplayProfile();
   const canvas = $("#cropCanvas");
   const isPort = crop.orientation === "portrait";
-  canvas.width = isPort ? 480 : 800;
-  canvas.height = isPort ? 800 : 480;
+  const maxDim = 800;
+  const rawW = isPort ? prof.height : prof.width;
+  const rawH = isPort ? prof.width : prof.height;
+  const scale = Math.min(1, maxDim / Math.max(rawW, rawH));
+  canvas.width = Math.round(rawW * scale);
+  canvas.height = Math.round(rawH * scale);
 
   const ctx = canvas.getContext("2d");
   const r = computeCropRect();
@@ -595,10 +706,15 @@ function scheduleEinkPreview() {
 
 function renderEinkPreview() {
   if (!crop.img) return;
+  const prof = activeDisplayProfile();
+  const quantPal = prof.quant_palette || QUANT_PALETTE;
+  const prevPal = prof.preview_palette || PREVIEW_PALETTE;
   const isPort = crop.orientation === "portrait";
-  // Render at crisp 400x240 (half-res) for instant 60fps interactive Floyd-Steinberg feedback
-  const pw = isPort ? 240 : 400;
-  const ph = isPort ? 400 : 240;
+  const rawW = isPort ? prof.height : prof.width;
+  const rawH = isPort ? prof.width : prof.height;
+  const scale = Math.min(0.5, 400 / Math.max(rawW, rawH));
+  const pw = Math.max(120, Math.round(rawW * scale));
+  const ph = Math.max(120, Math.round(rawH * scale));
 
   const canvas = $("#einkPreviewCanvas");
   canvas.width = pw;
@@ -606,7 +722,8 @@ function renderEinkPreview() {
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
 
   const r = computeCropRect();
-  ctx.filter = `brightness(${crop.brightness}) contrast(${crop.contrast}) saturate(${crop.saturation})`;
+  const sat = prof.supports_color ? crop.saturation : 0;
+  ctx.filter = `brightness(${crop.brightness}) contrast(${crop.contrast}) saturate(${sat})`;
   ctx.drawImage(
     crop.img,
     r.x * crop.img.width,
@@ -638,10 +755,10 @@ function renderEinkPreview() {
 
       let best = 0;
       let bestDist = 1e18;
-      for (let p = 0; p < 6; p++) {
-        const dr = r0 - QUANT_PALETTE[p][0];
-        const dg = g0 - QUANT_PALETTE[p][1];
-        const db = b0 - QUANT_PALETTE[p][2];
+      for (let p = 0; p < quantPal.length; p++) {
+        const dr = r0 - quantPal[p][0];
+        const dg = g0 - quantPal[p][1];
+        const db = b0 - quantPal[p][2];
         const dist = dr * dr * 2.5 + dg * dg * 4.0 + db * db * 2.0;
         if (dist < bestDist) {
           bestDist = dist;
@@ -649,17 +766,17 @@ function renderEinkPreview() {
         }
       }
 
-      const qr = QUANT_PALETTE[best][0];
-      const qg = QUANT_PALETTE[best][1];
-      const qb = QUANT_PALETTE[best][2];
+      const qr = quantPal[best][0];
+      const qg = quantPal[best][1];
+      const qb = quantPal[best][2];
       const er = r0 - qr;
       const eg = g0 - qg;
       const eb = b0 - qb;
 
       const px = (y * pw + x) * 4;
-      d[px] = PREVIEW_PALETTE[best][0];
-      d[px + 1] = PREVIEW_PALETTE[best][1];
-      d[px + 2] = PREVIEW_PALETTE[best][2];
+      d[px] = prevPal[best][0];
+      d[px + 1] = prevPal[best][1];
+      d[px + 2] = prevPal[best][2];
       d[px + 3] = 255;
 
       const diffuse = (nx, ny, w) => {
@@ -980,16 +1097,21 @@ async function openSettingsDrawer() {
   if (!f) return;
   $("#setFrameName").value = f.name;
   $("#setFrameSubtitle").value = f.subtitle || "";
+  if ($("#setDisplayProfile")) {
+    $("#setDisplayProfile").value = f.display_profile || "spectra6_73";
+  }
   $("#setOrientation").value = f.orientation || "landscape";
   $("#setRefreshHours").value = String(f.refresh_hours || 24);
   $("#setShuffle").checked = Boolean(f.shuffle);
+  $("#setAllowFriendNotes").checked = f.allow_friend_notes !== false;
+  if ($("#setIsNsfw")) $("#setIsNsfw").checked = Boolean(f.is_nsfw);
   $("#setAllowOpenWifi").checked = Boolean(f.allow_open_wifi);
   $("#setFirmwareChannel").value = f.firmware_channel || "stable";
   const installed = f.firmware_version ? `v${f.firmware_version}` : "Unknown";
   const latest = f.latest_firmware_version ? `v${f.latest_firmware_version}` : "";
   $("#setFirmwareStatus").value = latest ? `${installed} (latest ${latest})` : installed;
   $("#pairManifestUrl").value = `${window.location.origin}/api/device/${f.slug}/manifest`;
-  $("#pairToken").value = f.token;
+  $("#pairToken").value = f.token || "";
 
   const list = $("#wifiNetworksList");
   list.innerHTML = "";
@@ -1016,7 +1138,285 @@ function closeMobileSidebar() {
   $("#sidebarBackdrop").classList.remove("open");
 }
 
-// ---------- Admin Console (Fleet Overview, Users & RBAC, Wi-Fi Presets) ----------
+// ---------- Board Notes & Threaded Comments ----------
+
+async function refreshActiveNotesBadge(frameId) {
+  const badge = $("#notesCountBadge");
+  if (!badge || !frameId) return;
+  try {
+    const res = await api(`/api/frames/${frameId}/notes`);
+    const count = (res.notes || []).length;
+    badge.textContent = String(count);
+    badge.classList.toggle("hidden", count === 0);
+  } catch (_) {
+    badge.classList.add("hidden");
+  }
+}
+
+async function openNotesDrawer(frameId = null, frameName = null) {
+  const f = frameId ? { id: frameId, name: frameName || "Friend's Frame" } : activeFrame();
+  if (!f) return;
+  state.notesTargetFrameId = f.id;
+  state.notesTargetFrameName = f.name;
+  $("#notesDrawerTitle").textContent = `Board Notes · ${f.name}`;
+  $("#notesDrawerSub").textContent = frameId
+    ? "Post a note to your friend's e-ink screen or reply in the comment thread."
+    : "Pin a caption bar note onto the e-ink display or chat with friends in-app.";
+  $("#notesDrawer").classList.remove("hidden");
+  await refreshNotesDrawer();
+}
+
+async function refreshNotesDrawer() {
+  if (!state.notesTargetFrameId) return;
+  try {
+    const res = await api(`/api/frames/${state.notesTargetFrameId}/notes`);
+    state.notes = res.notes || [];
+    renderNotesList();
+    if (state.notesTargetFrameId === state.activeFrameId) {
+      const badge = $("#notesCountBadge");
+      badge.textContent = String(state.notes.length);
+      badge.classList.toggle("hidden", state.notes.length === 0);
+    }
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function renderNotesList() {
+  const wrap = $("#notesList");
+  wrap.innerHTML = "";
+  if (!state.notes.length) {
+    wrap.innerHTML = `<p class="field-hint">No notes yet. Post a message above to display it on the e-ink frame!</p>`;
+    return;
+  }
+  const myId = state.user?.id || "local-admin";
+  for (const note of state.notes) {
+    const card = document.createElement("article");
+    card.className = "note-card";
+    const dt = new Date(note.created_at).toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+    const canDel = isAdminUser() || note.author_user_id === myId || (state.notesTargetFrameId === state.activeFrameId && canEditActiveFrame());
+    card.innerHTML = `
+      <div class="note-card-head">
+        <div>
+          <span class="note-author"></span>
+          <span class="note-time"> · ${dt}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          ${note.show_on_screen ? `<span class="note-onscreen-pill">Shown on e-ink</span>` : ""}
+          ${canDel ? `<button type="button" class="link-btn danger-link note-del-btn">Remove</button>` : ""}
+        </div>
+      </div>
+      <p class="note-body"></p>
+      <div class="note-comments">
+        <div class="comments-thread"></div>
+        <form class="comment-form">
+          <input type="text" maxlength="280" required placeholder="Add a comment..." />
+          <button class="btn-secondary btn-sm" type="submit">Reply</button>
+        </form>
+      </div>
+    `;
+    card.querySelector(".note-author").textContent = note.author_name;
+    card.querySelector(".note-body").textContent = note.body;
+
+    const delBtn = card.querySelector(".note-del-btn");
+    if (delBtn) {
+      delBtn.addEventListener("click", async () => {
+        try {
+          await api(`/api/frames/${state.notesTargetFrameId}/notes/${note.id}`, { method: "DELETE" });
+          toast("Note removed");
+          await refreshNotesDrawer();
+          if (state.notesTargetFrameId === state.activeFrameId) {
+            await loadPhotos(state.activeFrameId);
+          }
+        } catch (err) {
+          toast(err.message);
+        }
+      });
+    }
+
+    const thread = card.querySelector(".comments-thread");
+    for (const c of note.comments || []) {
+      const item = document.createElement("div");
+      item.className = "comment-item";
+      const strong = document.createElement("strong");
+      strong.textContent = c.author_name;
+      const span = document.createElement("span");
+      span.textContent = c.body;
+      item.append(strong, span);
+      thread.appendChild(item);
+    }
+
+    card.querySelector(".comment-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const inp = e.target.querySelector("input");
+      const text = inp.value.trim();
+      if (!text) return;
+      try {
+        await api(`/api/notes/${note.id}/comments`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ body: text }),
+        });
+        inp.value = "";
+        await refreshNotesDrawer();
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+
+    wrap.appendChild(card);
+  }
+}
+
+// ---------- Segregated Friends Modal ----------
+
+async function refreshFriendsBadge() {
+  if (!isSocialEnabled()) return;
+  try {
+    const data = await api("/api/friends");
+    state.friendsData = data;
+    const incomingCount = (data.incoming || []).length;
+    const badge = $("#friendsBadge");
+    if (badge) {
+      badge.textContent = String(incomingCount);
+      badge.classList.toggle("hidden", incomingCount === 0);
+    }
+  } catch (_) {}
+}
+
+async function openFriendsModal() {
+  if (!isSocialEnabled()) return;
+  $("#friendsModal").classList.remove("hidden");
+  await refreshFriendsModal();
+}
+
+async function refreshFriendsModal() {
+  try {
+    const data = await api("/api/friends");
+    state.friendsData = data;
+    renderFriendsModal(data);
+    const badge = $("#friendsBadge");
+    const incomingCount = (data.incoming || []).length;
+    if (badge) {
+      badge.textContent = String(incomingCount);
+      badge.classList.toggle("hidden", incomingCount === 0);
+    }
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function renderFriendsModal(data) {
+  const incWrap = $("#friendsIncomingWrap");
+  const incList = $("#friendsIncomingList");
+  const accList = $("#friendsAcceptedList");
+  const outWrap = $("#friendsOutgoingWrap");
+  const outList = $("#friendsOutgoingList");
+
+  incList.innerHTML = "";
+  incWrap.classList.toggle("hidden", !(data.incoming || []).length);
+  for (const req of data.incoming || []) {
+    const card = document.createElement("div");
+    card.className = "admin-user-card";
+    card.innerHTML = `
+      <div class="admin-user-top">
+        <div><strong class="f-name"></strong> <span class="field-hint f-email" style="margin:0"></span></div>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="btn-primary-pill btn-sm f-accept">Accept</button>
+          <button type="button" class="btn-secondary btn-sm f-decline">Decline</button>
+        </div>
+      </div>
+    `;
+    card.querySelector(".f-name").textContent = req.name;
+    card.querySelector(".f-email").textContent = req.email;
+    card.querySelector(".f-accept").addEventListener("click", async () => {
+      await api(`/api/friends/${req.friendship_id}/respond`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "accept" }),
+      });
+      toast(`Connected with ${req.name}`);
+      await refreshFriendsModal();
+    });
+    card.querySelector(".f-decline").addEventListener("click", async () => {
+      await api(`/api/friends/${req.friendship_id}/respond`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "decline" }),
+      });
+      await refreshFriendsModal();
+    });
+    incList.appendChild(card);
+  }
+
+  accList.innerHTML = "";
+  if (!(data.accepted || []).length) {
+    accList.innerHTML = `<p class="field-hint" style="margin:4px 0;">No accepted friends yet. Send a request by email to anyone in your circle.</p>`;
+  } else {
+    for (const fr of data.accepted) {
+      const card = document.createElement("div");
+      card.className = "admin-user-card";
+      card.innerHTML = `
+        <div class="admin-user-top">
+          <div><strong class="f-name"></strong> <span class="field-hint f-email" style="margin:0"></span></div>
+          <button type="button" class="btn-danger-ghost btn-sm f-remove">Remove</button>
+        </div>
+        <div class="friend-frames-row"></div>
+      `;
+      card.querySelector(".f-name").textContent = fr.name;
+      card.querySelector(".f-email").textContent = fr.email;
+      card.querySelector(".f-remove").addEventListener("click", async () => {
+        await api(`/api/friends/${fr.friendship_id}`, { method: "DELETE" });
+        toast(`Removed ${fr.name}`);
+        await refreshFriendsModal();
+      });
+      const framesRow = card.querySelector(".friend-frames-row");
+      if (!(fr.frames || []).length) {
+        framesRow.innerHTML = `<span class="field-hint" style="margin:0">No frames accepting notes yet</span>`;
+      } else {
+        for (const frame of fr.frames) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn-secondary btn-sm";
+          btn.textContent = `Leave note on ${frame.name}`;
+          btn.addEventListener("click", () => {
+            closeModal("friendsModal");
+            openNotesDrawer(frame.id, frame.name);
+          });
+          framesRow.appendChild(btn);
+        }
+      }
+      accList.appendChild(card);
+    }
+  }
+
+  outList.innerHTML = "";
+  outWrap.classList.toggle("hidden", !(data.outgoing || []).length);
+  for (const out of data.outgoing || []) {
+    const card = document.createElement("div");
+    card.className = "admin-user-card";
+    card.innerHTML = `
+      <div class="admin-user-top">
+        <div><strong class="f-name"></strong> <span class="field-hint f-email" style="margin:0"></span></div>
+        <button type="button" class="btn-secondary btn-sm f-cancel">Cancel</button>
+      </div>
+    `;
+    card.querySelector(".f-name").textContent = out.name;
+    card.querySelector(".f-email").textContent = out.email;
+    card.querySelector(".f-cancel").addEventListener("click", async () => {
+      await api(`/api/friends/${out.friendship_id}`, { method: "DELETE" });
+      await refreshFriendsModal();
+    });
+    outList.appendChild(card);
+  }
+}
+
+// ---------- Admin Console (Fleet Overview, Users & RBAC, Circles, Wi-Fi Presets) ----------
 
 async function openAdminConsole() {
   if (!isAdminUser()) return;
@@ -1030,7 +1430,8 @@ async function refreshAdminConsole() {
     state.adminData = data;
     renderAdminKpis(data.stats);
     renderAdminFleet(data.frames);
-    renderAdminUsers(data.users, data.frames);
+    renderAdminUsers(data.users, data.frames, data.circles || []);
+    renderAdminCircles(data.circles || []);
     renderAdminPresets(data.wifi_presets);
   } catch (err) {
     toast(err.message);
@@ -1056,13 +1457,23 @@ function renderAdminFleet(frames) {
     const batt = f.battery_pct != null ? `${f.battery_pct}%` : "—";
     const fw = f.firmware_version ? `v${f.firmware_version}` : "Unreported";
     tr.innerHTML = `
-      <td><strong></strong><div class="field-hint" style="margin:2px 0 0">${f.slug}</div></td>
+      <td><strong></strong>${f.is_nsfw ? ` <span class="nsfw-badge" style="margin-left:5px;">18+ NSFW</span>` : ""}<div class="field-hint" style="margin:2px 0 0">${f.slug} · ${f.display_name || "7.3\" Spectra 6"} · <button type="button" class="link-btn f-nsfw-btn" style="padding:0;font-size:11.5px;">${f.is_nsfw ? "Remove NSFW tag" : "Tag NSFW"}</button></div></td>
       <td>${batt}</td>
       <td>${fmtRelative(f.last_seen_at)}<div class="field-hint" style="margin:2px 0 0">${fw} · ${f.firmware_channel || "stable"}</div></td>
       <td>${f.member_count || 0}</td>
       <td class="adopt-cell"></td>
     `;
     tr.querySelector("strong").textContent = f.name;
+    tr.querySelector(".f-nsfw-btn").addEventListener("click", async () => {
+      await api(`/api/frames/${f.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ is_nsfw: !f.is_nsfw }),
+      });
+      toast(`${f.name} ${!f.is_nsfw ? "tagged NSFW (18+)" : "NSFW tag removed"}`);
+      await refreshAdminConsole();
+      await loadFrames(true);
+    });
     const cell = tr.querySelector(".adopt-cell");
     if (f.adoptable && f.adoption_code) {
       const pill = document.createElement("span");
@@ -1109,7 +1520,7 @@ function renderAdminFleet(frames) {
   }
 }
 
-function renderAdminUsers(users, frames) {
+function renderAdminUsers(users, frames, circles = []) {
   const wrap = $("#adminUsersList");
   wrap.innerHTML = "";
   if (!users.length) {
@@ -1120,12 +1531,17 @@ function renderAdminUsers(users, frames) {
     const card = document.createElement("div");
     card.className = "admin-user-card";
     const assigned = new Map((u.frames || []).map((m) => [m.frame_id, m.role]));
+    const userCircleIds = new Set((u.circles || []).map((c) => c.id));
     card.innerHTML = `
       <div class="admin-user-top">
         <div>
           <strong class="u-name"></strong> <span class="field-hint u-email" style="margin:0"></span>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <label class="social-toggle-chip" title="Allow Friends & Board Notes social features">
+            <input type="checkbox" class="u-social-toggle" ${u.social_enabled !== false ? "checked" : ""} />
+            <span>Social</span>
+          </label>
           <select class="u-role-sel">
             <option value="user" ${u.role === "user" ? "selected" : ""}>Member</option>
             <option value="admin" ${u.role === "admin" ? "selected" : ""}>Admin</option>
@@ -1133,10 +1549,20 @@ function renderAdminUsers(users, frames) {
           <button type="button" class="btn-secondary btn-sm u-toggle-active">${u.is_active ? "Disable" : "Re-enable"}</button>
         </div>
       </div>
+      <div class="circle-pills"></div>
       <div class="admin-frame-matrix"></div>
     `;
     card.querySelector(".u-name").textContent = u.name || u.email;
     card.querySelector(".u-email").textContent = `${u.email}${u.is_active ? "" : " (disabled)"}`;
+    card.querySelector(".u-social-toggle").addEventListener("change", async (e) => {
+      await api(`/api/admin/users/${u.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ social_enabled: e.target.checked }),
+      });
+      toast(`Social ${e.target.checked ? "enabled" : "disabled"} for ${u.email}`);
+      await refreshAdminConsole();
+    });
     card.querySelector(".u-role-sel").addEventListener("change", async (e) => {
       await api(`/api/admin/users/${u.id}`, {
         method: "PATCH",
@@ -1154,6 +1580,36 @@ function renderAdminUsers(users, frames) {
       });
       await refreshAdminConsole();
     });
+
+    const circleBox = card.querySelector(".circle-pills");
+    if (circles.length) {
+      const lbl = document.createElement("span");
+      lbl.className = "field-hint";
+      lbl.style.margin = "0 4px 0 0";
+      lbl.textContent = "Circles:";
+      circleBox.appendChild(lbl);
+      for (const c of circles) {
+        const pill = document.createElement("label");
+        pill.className = "circle-pill-check";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = userCircleIds.has(c.id);
+        cb.addEventListener("change", async () => {
+          if (cb.checked) userCircleIds.add(c.id);
+          else userCircleIds.delete(c.id);
+          await api(`/api/admin/users/${u.id}/circles`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ circle_ids: Array.from(userCircleIds) }),
+          });
+          toast(`Updated circles for ${u.email}`);
+        });
+        const sp = document.createElement("span");
+        sp.textContent = c.name;
+        pill.append(cb, sp);
+        circleBox.appendChild(pill);
+      }
+    }
 
     const matrix = card.querySelector(".admin-frame-matrix");
     if (u.role === "admin") {
@@ -1187,6 +1643,33 @@ function renderAdminUsers(users, frames) {
         matrix.appendChild(pill);
       }
     }
+    wrap.appendChild(card);
+  }
+}
+
+function renderAdminCircles(circles) {
+  const wrap = $("#adminCirclesList");
+  if (!wrap) return;
+  wrap.innerHTML = "";
+  if (!circles.length) {
+    wrap.innerHTML = `<p class="field-hint">No circles created yet.</p>`;
+    return;
+  }
+  for (const c of circles) {
+    const card = document.createElement("div");
+    card.className = "admin-user-card";
+    card.innerHTML = `
+      <div class="admin-user-top">
+        <div><strong class="c-name"></strong> <span class="field-hint" style="margin:0">${c.member_count || 0} member${c.member_count === 1 ? "" : "s"}</span></div>
+        <button type="button" class="btn-danger-ghost btn-sm c-del">Delete</button>
+      </div>
+    `;
+    card.querySelector(".c-name").textContent = c.name;
+    card.querySelector(".c-del").addEventListener("click", async () => {
+      await api(`/api/admin/circles/${c.id}`, { method: "DELETE" });
+      toast(`Deleted circle "${c.name}"`);
+      await refreshAdminConsole();
+    });
     wrap.appendChild(card);
   }
 }
@@ -1246,6 +1729,15 @@ function bindEvents() {
     setTimeout(() => $("#adoptCodeInput")?.focus(), 50);
   });
   $("#openAdminBtn").addEventListener("click", openAdminConsole);
+  $("#openFriendsBtn").addEventListener("click", openFriendsModal);
+  $("#openNotesBtn").addEventListener("click", () => openNotesDrawer());
+  $("#toggleNsfwRevealBtn").addEventListener("click", () => {
+    const f = activeFrame();
+    if (!f) return;
+    if (state.revealedNsfwFrames.has(f.id)) state.revealedNsfwFrames.delete(f.id);
+    else state.revealedNsfwFrames.add(f.id);
+    renderStage();
+  });
   $("#frameSearchInput").addEventListener("input", (e) => {
     state.frameFilter = e.target.value;
     renderSidebar();
@@ -1256,8 +1748,67 @@ function bindEvents() {
       $$("[data-admin-tab]").forEach((b) => b.classList.toggle("active", b === btn));
       $("#adminTabFleet").classList.toggle("hidden", tab !== "fleet");
       $("#adminTabUsers").classList.toggle("hidden", tab !== "users");
+      $("#adminTabCircles").classList.toggle("hidden", tab !== "circles");
       $("#adminTabWifi").classList.toggle("hidden", tab !== "wifi");
     });
+  });
+  $("#adminCircleForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const name = $("#circleNameInput").value.trim();
+      await api("/api/admin/circles", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      $("#adminCircleForm").reset();
+      toast(`Created circle "${name}"`);
+      await refreshAdminConsole();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  $("#friendRequestForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api("/api/friends/request", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: $("#friendEmailInput").value.trim() }),
+      });
+      $("#friendRequestForm").reset();
+      toast(res.message || "Friend request sent if eligible");
+      await refreshFriendsModal();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  $("#noteCreateForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.notesTargetFrameId) return;
+    const btn = $("#noteSubmitBtn");
+    btn.disabled = true;
+    try {
+      const showOnScreen = $("#noteShowOnScreen").checked;
+      await api(`/api/frames/${state.notesTargetFrameId}/notes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          body: $("#noteBodyInput").value.trim(),
+          show_on_screen: showOnScreen,
+        }),
+      });
+      $("#noteBodyInput").value = "";
+      toast(showOnScreen ? "Note posted & rendered onto e-ink screen!" : "Board note posted");
+      await refreshNotesDrawer();
+      if (state.notesTargetFrameId === state.activeFrameId) {
+        await loadPhotos(state.activeFrameId);
+      }
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
   });
   $("#adoptForm").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -1334,14 +1885,14 @@ function bindEvents() {
   $$("[data-close]").forEach((btn) => {
     btn.addEventListener("click", () => closeModal(btn.dataset.close));
   });
-  ["uploadModal", "lightboxModal", "settingsDrawer", "newFrameModal", "flashModal"].forEach((id) => {
-    $(`#${id}`).addEventListener("click", (e) => {
+  ["uploadModal", "lightboxModal", "settingsDrawer", "notesDrawer", "friendsModal", "adoptModal", "adminModal", "newFrameModal", "flashModal"].forEach((id) => {
+    $(`#${id}`)?.addEventListener("click", (e) => {
       if (e.target.id === id) closeModal(id);
     });
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      ["uploadModal", "lightboxModal", "settingsDrawer", "newFrameModal", "flashModal"].forEach(closeModal);
+      ["uploadModal", "lightboxModal", "settingsDrawer", "notesDrawer", "friendsModal", "adoptModal", "adminModal", "newFrameModal", "flashModal"].forEach(closeModal);
     }
   });
 
@@ -1503,9 +2054,16 @@ function bindEvents() {
         orientation: $("#setOrientation").value,
         refresh_hours: parseInt($("#setRefreshHours").value, 10),
         shuffle: $("#setShuffle").checked,
+        allow_friend_notes: $("#setAllowFriendNotes").checked,
       };
       if (isAdminUser()) {
         patchPayload.firmware_channel = $("#setFirmwareChannel").value;
+        if ($("#setDisplayProfile")?.value) {
+          patchPayload.display_profile = $("#setDisplayProfile").value;
+        }
+        if ($("#setIsNsfw")) {
+          patchPayload.is_nsfw = $("#setIsNsfw").checked;
+        }
       }
       await api(`/api/frames/${f.id}`, {
         method: "PATCH",
@@ -1586,7 +2144,9 @@ function bindEvents() {
         body: JSON.stringify({
           name: $("#newFrameName").value.trim(),
           subtitle: $("#newFrameSubtitle").value.trim(),
+          display_profile: $("#newFrameDisplay")?.value || "spectra6_73",
           adoptable: $("#newFrameAdoptable").checked,
+          is_nsfw: Boolean($("#newFrameNsfw")?.checked),
         }),
       });
       state.activeFrameId = res.frame.id;

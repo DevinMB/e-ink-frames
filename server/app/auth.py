@@ -34,6 +34,7 @@ LOCAL_ADMIN_USER: dict[str, Any] = {
     "avatar_url": "",
     "role": "admin",
     "is_active": True,
+    "social_enabled": True,
 }
 
 
@@ -200,6 +201,7 @@ def resolve_user(request: Request) -> dict[str, Any] | None:
         "avatar_url": user.get("avatar_url") or "",
         "role": user["role"],
         "is_active": bool(user.get("is_active", 1)),
+        "social_enabled": bool(user.get("social_enabled", 1)),
     }
 
 
