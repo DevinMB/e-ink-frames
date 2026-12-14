@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=7" />
+  <link rel="stylesheet" href="/static/styles.css?v=8" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -592,8 +592,19 @@
               <p class="step-sub" id="fwStatusText">Checking compiled firmware...</p>
             </div>
           </div>
+          <div class="form-group">
+            <label for="flashBoardSelect">Hardware board</label>
+            <select id="flashBoardSelect">
+              <option value="photopainter_73">Waveshare ESP32-S3-PhotoPainter 7.3" (16MB Flash + MicroSD)</option>
+              <option value="inky_feather_s2">Pimoroni Inky Impression 7.3" + Adafruit ESP32-S2 Feather (4MB)</option>
+            </select>
+          </div>
+          <div class="alert-banner hidden" id="inkyWiringBox">
+            <strong>8-Wire M/F Jumper Pinout (Adafruit ESP32-S2 Feather → Pimoroni PIM773 40-pin Header):</strong><br/>
+            <code>SCK→Pin 23</code> · <code>MO→Pin 19</code> · <code>D10→Pin 24 (CS)</code> · <code>D9→Pin 15 (DC)</code> · <code>D6→Pin 13 (RST)</code> · <code>D5→Pin 11 (BUSY)</code> · <code>3V→Pin 1</code> · <code>GND→Pin 6</code>
+          </div>
           <div class="flash-action-row">
-            <esp-web-install-button id="espInstallBtn" manifest="/api/firmware/manifest.json">
+            <esp-web-install-button id="espInstallBtn" manifest="/api/firmware/manifest.json?board=photopainter_73">
               <button slot="activate" class="btn-primary-pill" id="espFlashTriggerBtn" type="button">
                 Flash Firmware via USB
               </button>
@@ -800,6 +811,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=7"></script>
+  <script src="/static/app.js?v=8"></script>
 </body>
 </html>

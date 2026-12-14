@@ -16,7 +16,9 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::auth::{self, SessionUser};
-use crate::config::{FIRMWARE_BOARD_ID, FIRMWARE_PARTS, FIRMWARE_VERSION, MAX_UPLOAD_BYTES};
+use crate::config::{
+    resolve_board_spec, BoardFirmwareSpec, BOARD_SPECS, FIRMWARE_VERSION, MAX_UPLOAD_BYTES,
+};
 use crate::crypto;
 use crate::db::{FrameRow, PhotoRow};
 use crate::displays;
@@ -152,11 +154,24 @@ fn serialize_photo(p: &PhotoRow) -> Value {
     })
 }
 
-fn ota_firmware_info(state: &AppState, channel: &str) -> Option<(PathBuf, String, String, String, usize, String)> {
+fn board_fw_dir(state: &AppState, spec: &BoardFirmwareSpec) -> PathBuf {
+    if spec.subdir.is_empty() {
+        state.cfg.firmware_dir.clone()
+    } else {
+        state.cfg.firmware_dir.join(spec.subdir)
+    }
+}
+
+fn ota_firmware_info(
+    state: &AppState,
+    channel: &str,
+    board_id: Option<&str>,
+) -> Option<(PathBuf, String, String, String, usize, String)> {
+    let spec = resolve_board_spec(board_id);
     let chan = if channel == "canary" { "canary" } else { "stable" };
     let ota_dir = state.cfg.data_dir.join("ota");
-    let staged_bin = ota_dir.join(format!("{chan}.bin"));
-    let staged_meta = ota_dir.join(format!("{chan}.json"));
+    let staged_bin = ota_dir.join(format!("{}_{chan}.bin", spec.key));
+    let staged_meta = ota_dir.join(format!("{}_{chan}.json", spec.key));
     if staged_bin.is_file() && staged_meta.is_file() {
         if let (Ok(meta_txt), Ok(raw)) = (fs::read_to_string(&staged_meta), fs::read(&staged_bin)) {
             if let Ok(meta) = serde_json::from_str::<Value>(&meta_txt) {
@@ -168,20 +183,20 @@ fn ota_firmware_info(state: &AppState, channel: &str) -> Option<(PathBuf, String
                 let board = meta
                     .get("board")
                     .and_then(|v| v.as_str())
-                    .unwrap_or(FIRMWARE_BOARD_ID)
+                    .unwrap_or(spec.board_id)
                     .to_string();
                 let sha = hex::encode(Sha256::digest(&raw));
                 return Some((staged_bin, ver, board, chan.to_string(), raw.len(), sha));
             }
         }
     }
-    let fw_path = state.cfg.firmware_dir.join("firmware.bin");
+    let fw_path = board_fw_dir(state, spec).join("firmware.bin");
     let raw = fs::read(&fw_path).ok()?;
     let sha = hex::encode(Sha256::digest(&raw));
     Some((
         fw_path,
         FIRMWARE_VERSION.to_string(),
-        FIRMWARE_BOARD_ID.to_string(),
+        spec.board_id.to_string(),
         chan.to_string(),
         raw.len(),
         sha,
@@ -1729,7 +1744,7 @@ pub async fn device_manifest(
     let photos = state.db.list_photos(&frame.id).map_err(db_err)?;
     let base = auth::request_base_url(&headers, &state.cfg);
     let wifi_list = state.db.list_frame_wifi(&frame.id, true).map_err(db_err)?;
-    let fw_info = ota_firmware_info(&state, &frame.firmware_channel);
+    let fw_info = ota_firmware_info(&state, &frame.firmware_channel, frame.board_id.as_deref());
 
     let wifi_json: Vec<Value> = wifi_list
         .into_iter()
@@ -1832,8 +1847,9 @@ pub async fn device_firmware_ota(
     Query(q): Query<TokenQuery>,
 ) -> Result<Response, ApiError> {
     let frame = auth_device(&state, &slug, &headers, q.token.as_deref())?;
-    let (path, ver, _board, _chan, _size, sha) = ota_firmware_info(&state, &frame.firmware_channel)
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "OTA firmware binary unavailable"))?;
+    let (path, ver, _board, _chan, _size, sha) =
+        ota_firmware_info(&state, &frame.firmware_channel, frame.board_id.as_deref())
+            .ok_or_else(|| err(StatusCode::NOT_FOUND, "OTA firmware binary unavailable"))?;
     let bytes = fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "OTA binary missing"))?;
     Ok((
         [
@@ -1917,81 +1933,115 @@ pub async fn device_telemetry(
     })))
 }
 
-// ---------- Browser USB Flasher ----------
+// ---------- Browser USB Flasher (Multi-Board ESP Web Tools) ----------
+
+#[derive(Deserialize)]
+pub struct BoardQuery {
+    pub board: Option<String>,
+}
 
 pub async fn firmware_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(q): Query<BoardQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let spec = resolve_board_spec(q.board.as_deref());
+    let dir = board_fw_dir(&state, spec);
     let mut present = Vec::new();
     let mut missing = Vec::new();
-    for &(name, _) in FIRMWARE_PARTS {
-        if state.cfg.firmware_dir.join(name).is_file() {
+    for &(name, _) in spec.parts {
+        if dir.join(name).is_file() {
             present.push(name);
         } else {
             missing.push(name);
         }
     }
-    let fw_bytes = fs::metadata(state.cfg.firmware_dir.join("firmware.bin"))
+    let fw_bytes = fs::metadata(dir.join("firmware.bin"))
         .map(|m| m.len())
         .unwrap_or(0);
+
+    let boards: Vec<Value> = BOARD_SPECS
+        .iter()
+        .map(|b| {
+            let bd = board_fw_dir(&state, b);
+            let ok = b.parts.iter().all(|(n, _)| bd.join(n).is_file());
+            json!({
+                "key": b.key,
+                "board_id": b.board_id,
+                "name": b.name,
+                "chip_family": b.chip_family,
+                "available": ok,
+            })
+        })
+        .collect();
+
     Ok(Json(json!({
         "available": missing.is_empty(),
         "version": FIRMWARE_VERSION,
-        "board": "Waveshare ESP32-S3-PhotoPainter 7.3\" (16MB Flash + MicroSD + AXP2101)",
+        "board_key": spec.key,
+        "board_id": spec.board_id,
+        "board": spec.name,
+        "chip_family": spec.chip_family,
         "present": present,
         "missing": missing,
         "firmware_bytes": fw_bytes,
+        "boards": boards,
     })))
 }
 
 pub async fn firmware_manifest(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(q): Query<BoardQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
-    let missing: Vec<&str> = FIRMWARE_PARTS
+    let spec = resolve_board_spec(q.board.as_deref());
+    let dir = board_fw_dir(&state, spec);
+    let missing: Vec<&str> = spec
+        .parts
         .iter()
-        .filter(|(name, _)| !state.cfg.firmware_dir.join(name).is_file())
+        .filter(|(name, _)| !dir.join(name).is_file())
         .map(|(name, _)| *name)
         .collect();
     if !missing.is_empty() {
         return Err(err(
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("Compiled firmware binaries missing: {}", missing.join(", ")),
+            format!("Compiled firmware binaries missing for {}: {}", spec.key, missing.join(", ")),
         ));
     }
-    let parts: Vec<Value> = FIRMWARE_PARTS
+    let parts: Vec<Value> = spec
+        .parts
         .iter()
         .map(|(name, offset)| {
             json!({
-                "path": format!("/api/firmware/files/{name}"),
+                "path": format!("/api/firmware/files/{}/{name}", spec.key),
                 "offset": offset,
             })
         })
         .collect();
     Ok(Json(json!({
-        "name": "FrameHub Spectra 6 (Waveshare PhotoPainter 7.3\")",
+        "name": format!("FrameHub — {}", spec.name),
         "version": FIRMWARE_VERSION,
         "new_install_prompt_erase": false,
         "builds": [{
-            "chipFamily": "ESP32-S3",
+            "chipFamily": spec.chip_family,
             "parts": parts,
         }],
     })))
 }
 
-pub async fn firmware_file(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(filename): Path<String>,
+fn serve_board_firmware_file(
+    state: &AppState,
+    board_key: Option<&str>,
+    filename: &str,
 ) -> Result<Response, ApiError> {
-    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
-    if !FIRMWARE_PARTS.iter().any(|(n, _)| *n == filename) {
+    let spec = resolve_board_spec(board_key);
+    if !spec.parts.iter().any(|(n, _)| *n == filename) {
         return Err(err(StatusCode::NOT_FOUND, "Firmware file not found"));
     }
-    let path = safe_join(&state.cfg.firmware_dir, &filename)?;
+    let dir = board_fw_dir(state, spec);
+    let path = safe_join(&dir, filename)?;
     let bytes = fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "Firmware binary missing"))?;
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -2000,4 +2050,22 @@ pub async fn firmware_file(
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(bytes))
         .unwrap())
+}
+
+pub async fn firmware_file(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(filename): Path<String>,
+) -> Result<Response, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    serve_board_firmware_file(&state, None, &filename)
+}
+
+pub async fn firmware_board_file(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((board_key, filename)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    serve_board_firmware_file(&state, Some(&board_key), &filename)
 }

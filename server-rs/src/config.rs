@@ -1,18 +1,66 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-pub const FIRMWARE_VERSION: &str = "2.3.0";
+pub const FIRMWARE_VERSION: &str = "2.4.0";
 pub const FIRMWARE_BOARD_ID: &str = "waveshare-photopainter-73";
 pub const MAX_UPLOAD_BYTES: usize = 15 * 1024 * 1024; // 15 MiB hard cap
 pub const MAX_IMAGE_PIXELS: u64 = 40_000_000; // 40 MP decompression-bomb cap
 pub const MAX_IMAGE_DIM: u32 = 12_000;
 
-pub const FIRMWARE_PARTS: &[(&str, u32)] = &[
+#[derive(Clone, Copy)]
+pub struct BoardFirmwareSpec {
+    pub key: &'static str,
+    pub board_id: &'static str,
+    pub name: &'static str,
+    pub chip_family: &'static str,
+    pub subdir: &'static str,
+    pub parts: &'static [(&'static str, u32)],
+}
+
+pub const FIRMWARE_PARTS_S3: &[(&str, u32)] = &[
     ("bootloader.bin", 0x0000),
     ("partitions.bin", 0x8000),
     ("boot_app0.bin", 0xE000),
     ("firmware.bin", 0x10000),
 ];
+
+pub const FIRMWARE_PARTS_S2: &[(&str, u32)] = &[
+    ("bootloader.bin", 0x1000),
+    ("partitions.bin", 0x8000),
+    ("boot_app0.bin", 0xE000),
+    ("firmware.bin", 0x10000),
+];
+
+pub const BOARD_SPECS: &[BoardFirmwareSpec] = &[
+    BoardFirmwareSpec {
+        key: "photopainter_73",
+        board_id: "waveshare-photopainter-73",
+        name: "Waveshare ESP32-S3-PhotoPainter 7.3\" (16MB Flash + MicroSD + AXP2101)",
+        chip_family: "ESP32-S3",
+        subdir: "",
+        parts: FIRMWARE_PARTS_S3,
+    },
+    BoardFirmwareSpec {
+        key: "inky_feather_s2",
+        board_id: "inky-impression-73-feather-s2",
+        name: "Pimoroni Inky Impression 7.3\" + Adafruit ESP32-S2 Feather (4MB + MAX17048)",
+        chip_family: "ESP32-S2",
+        subdir: "inky_feather_s2",
+        parts: FIRMWARE_PARTS_S2,
+    },
+];
+
+pub fn resolve_board_spec(key_or_id: Option<&str>) -> &'static BoardFirmwareSpec {
+    if let Some(q) = key_or_id {
+        if let Some(b) = BOARD_SPECS
+            .iter()
+            .find(|b| b.key == q || b.board_id == q)
+        {
+            return b;
+        }
+    }
+    &BOARD_SPECS[0]
+}
 
 #[derive(Clone)]
 pub struct AppConfig {

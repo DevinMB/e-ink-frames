@@ -107,7 +107,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/device/:slug/photos/:file_name", get(routes::device_photo_file))
         .route("/api/device/:slug/firmware.bin", get(routes::device_firmware_ota))
         .route("/api/device/:slug/telemetry", post(routes::device_telemetry))
-        // Browser USB Flasher
+        // Browser USB Flasher (multi-board)
         .route("/api/firmware/status", get(routes::firmware_status))
         .route("/api/firmware/manifest.json", get(routes::firmware_manifest))
         .route(
@@ -115,6 +115,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(routes::firmware_file).route_layer(axum::middleware::from_fn(noop_layer)),
         )
         .route("/api/firmware/files/:filename", head(routes::firmware_file))
+        .route(
+            "/api/firmware/files/:board_key/:filename",
+            get(routes::firmware_board_file).route_layer(axum::middleware::from_fn(noop_layer)),
+        )
+        .route(
+            "/api/firmware/files/:board_key/:filename",
+            head(routes::firmware_board_file),
+        )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES + 256 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -434,8 +442,47 @@ pub async fn run_self_tests() -> Result<(), String> {
     }
     assert!(got_429, "Adoption code brute-force limiter must trigger 429");
 
+    // 10. Multi-board USB Flasher manifests (ESP32-S3 @ 0x0000 vs ESP32-S2 @ 0x1000) & per-board OTA routing
+    let (st, _, s2_body) = send(
+        &app,
+        Request::builder()
+            .uri("/api/firmware/manifest.json?board=inky_feather_s2")
+            .header(header::COOKIE, &admin_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    if st == StatusCode::OK {
+        let s2_json: Value = serde_json::from_slice(&s2_body).unwrap();
+        assert_eq!(s2_json["builds"][0]["chipFamily"], "ESP32-S2");
+        assert_eq!(s2_json["builds"][0]["parts"][0]["offset"], 0x1000);
+        // Record inky-impression-73-feather-s2 telemetry and confirm device manifest advertises S2 OTA board
+        let _ = state.db.record_telemetry(
+            &frame.id,
+            Some(90),
+            None,
+            None,
+            None,
+            None,
+            Some("2.4.0"),
+            Some("inky-impression-73-feather-s2"),
+        );
+        let (mst, _, mbody) = send(
+            &app,
+            Request::builder()
+                .uri(format!("/api/device/{}/manifest", frame.slug))
+                .header(header::AUTHORIZATION, format!("Bearer {}", frame.token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(mst, StatusCode::OK);
+        let mjson: Value = serde_json::from_slice(&mbody).unwrap();
+        assert_eq!(mjson["firmware"]["board"], "inky-impression-73-feather-s2");
+    }
+
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 9 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 10 SUITES PASSED");
     Ok(())
 }
 

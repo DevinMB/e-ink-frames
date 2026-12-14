@@ -18,12 +18,14 @@
 #include <HTTPClient.h>
 #include <LittleFS.h>
 #include <Preferences.h>
+#ifndef BOARD_INKY_FEATHER_S2
 #include <SD_MMC.h>
+#include <XPowersLib.h>
+#endif
 #include <Update.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <Wire.h>
-#include <XPowersLib.h>
 #include <algorithm>
 #include <driver/rtc_io.h>
 #include <esp_ota_ops.h>
@@ -35,12 +37,17 @@
 #include "root_cas.h"
 #include "spectra6_epd.h"
 
-static constexpr const char *FW_VERSION = "2.3.0";
+static constexpr const char *FW_VERSION = "2.4.0";
+#ifdef BOARD_INKY_FEATHER_S2
+static constexpr const char *BOARD_ID   = "inky-impression-73-feather-s2";
+static constexpr size_t MAX_PHOTOS_LITTLEFS = 4;  // 4MB flash dual-OTA layout (~896KB LittleFS)
+#else
 static constexpr const char *BOARD_ID   = "waveshare-photopainter-73";
+static constexpr size_t MAX_PHOTOS_LITTLEFS = 56;
+#endif
 static constexpr int MAX_WIFI_NETS = 5;
 static constexpr int LOW_BATTERY_PCT = 20;
 static constexpr int OTA_MIN_BATTERY_PCT = 40;
-static constexpr size_t MAX_PHOTOS_LITTLEFS = 56;
 static constexpr size_t MAX_PHOTOS_SDCARD   = 500;
 
 FS *photoFs = &LittleFS;
@@ -75,10 +82,90 @@ struct BatteryReading {
 
 Preferences prefs;
 FrameConfig cfg;
+#ifndef BOARD_INKY_FEATHER_S2
 XPowersAXP2101 pmu;
+#endif
 bool pmuOk = false;
 photopainter::Spectra6Display display;
 
+#ifdef BOARD_INKY_FEATHER_S2
+// ---------- Feather S2 HAL: Onboard NeoPixel LED + MAX17048 I2C Fuel Gauge ----------
+
+void setLeds(bool green, bool red) {
+  pinMode(photopainter::PIN_I2C_POWER_PIN, OUTPUT);
+  digitalWrite(photopainter::PIN_I2C_POWER_PIN, HIGH);
+  pinMode(photopainter::PIN_NEOPIXEL_PWR, OUTPUT);
+  digitalWrite(photopainter::PIN_NEOPIXEL_PWR, (green || red) ? HIGH : LOW);
+  if (green || red) {
+    delay(2);
+    neopixelWrite(photopainter::PIN_NEOPIXEL_DATA, red ? 28 : 0, green ? 28 : 0, 0);
+  } else {
+    neopixelWrite(photopainter::PIN_NEOPIXEL_DATA, 0, 0, 0);
+  }
+  pinMode(photopainter::PIN_LED_BUILTIN, OUTPUT);
+  digitalWrite(photopainter::PIN_LED_BUILTIN, red ? HIGH : LOW);
+}
+
+static bool max17048Read16(uint8_t reg, uint16_t &out) {
+  Wire.beginTransmission(0x36);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(static_cast<uint8_t>(0x36), static_cast<uint8_t>(2)) != 2) return false;
+  uint8_t msb = Wire.read();
+  uint8_t lsb = Wire.read();
+  out = (static_cast<uint16_t>(msb) << 8) | lsb;
+  return true;
+}
+
+bool initPmu() {
+  pinMode(photopainter::PIN_I2C_POWER_PIN, OUTPUT);
+  digitalWrite(photopainter::PIN_I2C_POWER_PIN, HIGH);
+  delay(20);
+  Wire.begin(photopainter::PIN_I2C_SDA, photopainter::PIN_I2C_SCL, 100000);
+  uint16_t ver = 0;
+  if (max17048Read16(0x08, ver)) {
+    Serial.printf("[pmu] Feather S2 MAX17048 fuel gauge ready (ver=0x%04X).\n", ver);
+    return true;
+  }
+  Serial.println("[pmu] MAX17048 not detected; continuing without battery telemetry.");
+  return false;
+}
+
+void setEpdPower(bool on) {
+  (void)on;  // PIM773 is powered directly from Feather 3V rail; panel deep-sleeps via CMD 0x07
+}
+
+BatteryReading readBattery() {
+  if (!pmuOk) {
+    bool usb = static_cast<bool>(Serial);
+    return {0, 0, usb, false};
+  }
+  uint16_t rawV = 0, rawSoc = 0, rawRate = 0;
+  if (!max17048Read16(0x02, rawV) || !max17048Read16(0x04, rawSoc)) {
+    return {0, 0, static_cast<bool>(Serial), false};
+  }
+  // MAX17048 VCELL = 78.125 uV/LSB; SOC = 1/256 %/LSB; CRATE = signed 0.208 %/hr/LSB
+  int mv = static_cast<int>((static_cast<uint32_t>(rawV) * 78125UL) / 1000000UL);
+  int pct = constrain(static_cast<int>(rawSoc >> 8), 0, 100);
+  int16_t crate = 0;
+  if (max17048Read16(0x16, rawRate)) {
+    crate = static_cast<int16_t>(rawRate);
+  }
+  bool usb = static_cast<bool>(Serial) || (crate > 2) || (mv >= 4180);
+  bool full = usb && (pct >= 98 || mv >= 4170);
+  return {mv, pct, usb, full};
+}
+
+bool isLowBattery(const BatteryReading &bat) {
+  return !bat.usbCharging && bat.mv > 2500 && bat.pct <= LOW_BATTERY_PCT;
+}
+
+void preparePmuForDeepSleep() {
+  setLeds(false, false);
+  // Power down Feather S2 STEMMA/I2C/NeoPixel rail for ultra-low deep-sleep draw
+  digitalWrite(photopainter::PIN_I2C_POWER_PIN, LOW);
+}
+#else
 // ---------- Status LEDs (active-low on PhotoPainter) ----------
 
 void setLeds(bool green, bool red) {
@@ -220,6 +307,7 @@ void preparePmuForDeepSleep() {
   pmu.disableDLDO1();
   pmu.disableDLDO2();
 }
+#endif
 
 // ---------- NVS Config Persistence ----------
 
@@ -280,6 +368,7 @@ bool isConfigured() {
 // ---------- Local Photo Storage (MicroSD SDIO if present, else 16MB LittleFS) ----------
 
 void initPhotoStorage() {
+#ifndef BOARD_INKY_FEATHER_S2
   // Try 4-bit SDIO microSD card first (gives 500+ offline cached photos for van life!)
   SD_MMC.setPins(
       photopainter::PIN_SD_CLK,
@@ -299,8 +388,9 @@ void initPhotoStorage() {
     }
     SD_MMC.end();
   }
+#endif
 
-  // Fallback: 16MB internal LittleFS (~56 full-res Spectra 6 photos, zero SD card required)
+  // Internal LittleFS photo cache (56 photos on 16MB PhotoPainter, 4 photos on 4MB Feather S2)
   if (!LittleFS.begin(true)) {
     Serial.println("[fs] LittleFS mount failed!");
   }
@@ -308,7 +398,7 @@ void initPhotoStorage() {
   usingSdCard = false;
   maxCachedPhotos = MAX_PHOTOS_LITTLEFS;
   if (!photoFs->exists("/photos")) photoFs->mkdir("/photos");
-  Serial.println("[fs] Using internal 16MB LittleFS (/photos).");
+  Serial.println("[fs] Using internal LittleFS (/photos).");
 }
 
 std::vector<String> listCachedPhotoIds() {
@@ -967,8 +1057,11 @@ void goToDeepSleep() {
   setLeds(false, false);
   preparePmuForDeepSleep();
 
-  // Wake on RTC timer, KEY (GPIO4) / BOOT (GPIO0) buttons, or AXP2101 VBUS plug-in IRQ (GPIO21)
+  // Wake on RTC timer + button (and AXP2101 VBUS IRQ on PhotoPainter)
   esp_sleep_enable_timer_wakeup(sleepUs);
+#ifdef BOARD_INKY_FEATHER_S2
+  esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(photopainter::PIN_BTN_BOOT), 0);
+#else
   uint64_t wakeMask = (1ULL << photopainter::PIN_BTN_KEY) | (1ULL << photopainter::PIN_BTN_BOOT);
 
   pinMode(photopainter::PIN_PMU_IRQ, INPUT_PULLUP);
@@ -982,6 +1075,7 @@ void goToDeepSleep() {
   }
 
   esp_sleep_enable_ext1_wakeup(wakeMask, ESP_EXT1_WAKEUP_ANY_LOW);
+#endif
   esp_deep_sleep_start();
 }
 
@@ -1061,19 +1155,27 @@ void monitorUsbCharging() {
 
 void setup() {
   Serial.begin(115200);
+#ifndef BOARD_INKY_FEATHER_S2
   rtc_gpio_deinit(static_cast<gpio_num_t>(photopainter::PIN_PMU_IRQ));
+#endif
   pinMode(photopainter::PIN_BTN_BOOT, INPUT_PULLUP);
   pinMode(photopainter::PIN_BTN_KEY, INPUT_PULLUP);
   setLeds(false, false);
 
   auto wakeCause = esp_sleep_get_wakeup_cause();
+#ifndef BOARD_INKY_FEATHER_S2
   uint64_t ext1Status = (wakeCause == ESP_SLEEP_WAKEUP_EXT1) ? esp_sleep_get_ext1_wakeup_status() : 0;
   bool wokeFromPmuIrq = (ext1Status & (1ULL << photopainter::PIN_PMU_IRQ)) != 0;
+#else
+  bool wokeFromPmuIrq = false;
+#endif
 
   pmuOk = initPmu();
+#ifndef BOARD_INKY_FEATHER_S2
   if (pmuOk) {
     pmu.clearIrqStatus();
   }
+#endif
   initPhotoStorage();
   confirmRunningOtaIfPending();
 
