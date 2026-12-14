@@ -634,6 +634,25 @@ pub async fn auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap)
     resp
 }
 
+#[derive(Deserialize)]
+pub struct TourStateIn {
+    #[serde(default = "default_true")]
+    pub completed: bool,
+}
+
+pub async fn api_update_my_tour(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<TourStateIn>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    state
+        .db
+        .set_user_tour_completed(&user.id, body.completed)
+        .map_err(db_err)?;
+    Ok(Json(json!({ "tour_completed": body.completed })))
+}
+
 // ---------- Protected Media ----------
 
 pub async fn serve_media(

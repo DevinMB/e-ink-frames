@@ -80,6 +80,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/auth/google/callback", get(routes::auth_google_callback))
         .route("/api/auth/login", post(routes::auth_login))
         .route("/api/auth/logout", post(routes::auth_logout))
+        .route("/api/me/tour", post(routes::api_update_my_tour))
         // Protected Media
         .route("/media/*rel_path", get(routes::serve_media))
         // Frames & Encrypted Wi-Fi
@@ -1554,10 +1555,54 @@ pub async fn run_self_tests() -> Result<(), String> {
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN, "Previous owner must lose access immediately on adoption handoff");
+
+        // 22. Guided Onboarding Tour state persisted per-user via /api/auth/status & POST /api/me/tour
+        let (st, _, s1) = send(
+            &app,
+            Request::builder()
+                .uri("/api/auth/status")
+                .header(header::COOKIE, &nf_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&s1).unwrap()["user"]["tour_completed"],
+            false
+        );
+
+        let (st, _, _) = send(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/me/tour")
+                .header(header::COOKIE, &nf_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"completed":true}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, s2) = send(
+            &app,
+            Request::builder()
+                .uri("/api/auth/status")
+                .header(header::COOKIE, &nf_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&s2).unwrap()["user"]["tour_completed"],
+            true
+        );
     }
 
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 21 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 22 SUITES PASSED");
     Ok(())
 }
 

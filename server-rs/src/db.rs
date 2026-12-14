@@ -186,6 +186,7 @@ pub struct UserRow {
     pub role: String,
     pub is_active: bool,
     pub social_enabled: bool,
+    pub tour_completed: bool,
     pub created_at: String,
     pub last_login_at: Option<String>,
     #[serde(default)]
@@ -474,6 +475,7 @@ fn map_user_row(row: &Row<'_>) -> rusqlite::Result<UserRow> {
         role: row.get::<_, Option<String>>("role")?.unwrap_or_else(|| "user".to_string()),
         is_active: row.get::<_, Option<i64>>("is_active")?.unwrap_or(1) != 0,
         social_enabled: row.get::<_, Option<i64>>("social_enabled")?.unwrap_or(1) != 0,
+        tour_completed: row.get::<_, Option<String>>("tour_completed_at").ok().flatten().is_some(),
         created_at: row.get("created_at")?,
         last_login_at: row.get("last_login_at")?,
         frames: Vec::new(),
@@ -781,6 +783,13 @@ impl Database {
         if !user_cols.contains("social_enabled") {
             conn.execute(
                 "ALTER TABLE users ADD COLUMN social_enabled INTEGER NOT NULL DEFAULT 1",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if !user_cols.contains("tour_completed_at") {
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN tour_completed_at TEXT",
                 [],
             )
             .map_err(|e| e.to_string())?;
@@ -1875,6 +1884,20 @@ impl Database {
             }
         }
         self.get_user(user_id)
+    }
+
+    pub fn set_user_tour_completed(&self, user_id: &str, completed: bool) -> Result<(), String> {
+        if user_id == "local-admin" {
+            return Ok(());
+        }
+        let val = if completed { Some(utc_now_iso()) } else { None };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE users SET tour_completed_at = ?1 WHERE id = ?2",
+            params![val, user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn list_users_with_memberships(&self) -> Result<Vec<UserRow>, String> {
