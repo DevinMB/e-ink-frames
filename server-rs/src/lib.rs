@@ -47,7 +47,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/health", get(routes::health))
         .route("/api/health", get(routes::health))
         .route("/api/displays", get(routes::api_displays))
-        // Auth & Google SSO
+        // Auth & Google SSO (invite-only)
+        .route("/invite/:token", get(routes::auth_invite_landing))
         .route("/api/auth/status", get(routes::auth_status))
         .route("/api/auth/google/start", get(routes::auth_google_start))
         .route("/api/auth/google/callback", get(routes::auth_google_callback))
@@ -73,6 +74,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/wifi/presets/:preset_id", delete(routes::api_delete_wifi_preset))
         // Admin Console
         .route("/api/admin/overview", get(routes::api_admin_overview))
+        .route(
+            "/api/admin/invites",
+            get(routes::api_admin_list_invites).post(routes::api_admin_create_invite),
+        )
+        .route("/api/admin/invites/:invite_id", delete(routes::api_admin_delete_invite))
         .route(
             "/api/admin/circles",
             get(routes::api_admin_list_circles).post(routes::api_admin_create_circle),
@@ -482,8 +488,71 @@ pub async fn run_self_tests() -> Result<(), String> {
         assert_eq!(mjson["firmware"]["board"], "inky-impression-73-feather-s2");
     }
 
+    // 11. Invite-Only Links: admin generates Circle+Social+Frame invite -> landing sets signed cookie -> single-use burn -> revoke
+    let circles2 = state.db.list_circles()?;
+    let fam2 = circles2.iter().find(|c| c.name == "Family").unwrap().id.clone();
+    let (st, _, inv_body) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/admin/invites")
+            .header(header::COOKIE, &admin_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "label": "Parents Invite",
+                    "circle_id": fam2,
+                    "frame_id": frame.id,
+                    "frame_role": "editor",
+                    "social_enabled": false,
+                    "max_uses": 1,
+                    "expires_days": 7
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let inv_json: Value = serde_json::from_slice(&inv_body).unwrap();
+    let inv_tok = inv_json["invite"]["token"].as_str().unwrap().to_string();
+    let inv_id = inv_json["invite"]["id"].as_str().unwrap().to_string();
+
+    // Valid invite link redirects to /?invite=1 with signed HttpOnly cookie
+    let (st, hdrs, _) = send(
+        &app,
+        Request::builder()
+            .uri(format!("/invite/{inv_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(hdrs.get(header::LOCATION).unwrap(), "/?invite=1");
+    assert!(hdrs.get(header::SET_COOKIE).unwrap().to_str().unwrap().contains("framehub_invite="));
+
+    // Consuming the single-use invite assigns Family circle + social_enabled=false + frame access, then burns it!
+    let mom = state.db.upsert_google_user("mom@example.com", "Mom", "", "sub-mom", false)?;
+    assert!(state.db.consume_invite_for_user(&inv_id, &mom.id)?);
+    let mom_refreshed = state.db.list_users_with_memberships()?.into_iter().find(|u| u.id == mom.id).unwrap();
+    assert!(!mom_refreshed.social_enabled);
+    assert!(mom_refreshed.circles.iter().any(|c| c.name == "Family"));
+    assert!(mom_refreshed.frames.iter().any(|f| f.frame_id == frame.id));
+    // Second person CANNOT reuse the burned 1/1 invite link!
+    assert!(state.db.get_valid_invite_by_token(&inv_tok)?.is_none());
+    let (st, hdrs, _) = send(
+        &app,
+        Request::builder()
+            .uri(format!("/invite/{inv_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(hdrs.get(header::LOCATION).unwrap(), "/?auth_error=invite_invalid");
+
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 10 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 11 SUITES PASSED");
     Ok(())
 }
 

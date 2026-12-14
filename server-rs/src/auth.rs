@@ -14,8 +14,10 @@ use crate::db;
 
 pub const SESSION_COOKIE: &str = "framehub_session";
 pub const OAUTH_COOKIE: &str = "framehub_oauth";
+pub const INVITE_COOKIE: &str = "framehub_invite";
 pub const SESSION_TTL_SECS: i64 = 30 * 24 * 3600;
 pub const OAUTH_TTL_SECS: i64 = 600;
+pub const INVITE_TTL_SECS: i64 = 900;
 
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -137,7 +139,11 @@ pub fn request_base_url(headers: &HeaderMap, cfg: &AppConfig) -> String {
     format!("{proto}://{host}")
 }
 
-pub fn build_google_authorize_request(headers: &HeaderMap, cfg: &AppConfig) -> (String, String) {
+pub fn build_google_authorize_request(
+    headers: &HeaderMap,
+    cfg: &AppConfig,
+    invite_token: Option<&str>,
+) -> (String, String) {
     let state = crypto::random_token_urlsafe(24);
     let verifier = crypto::random_token_urlsafe(48);
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -157,6 +163,7 @@ pub fn build_google_authorize_request(headers: &HeaderMap, cfg: &AppConfig) -> (
             "state": state,
             "verifier": verifier,
             "redirect_uri": redirect_uri,
+            "invite": invite_token.unwrap_or(""),
             "exp": now_unix() + OAUTH_TTL_SECS
         }),
     );

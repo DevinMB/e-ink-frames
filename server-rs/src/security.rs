@@ -144,7 +144,7 @@ pub async fn security_middleware(
 
     // 2. Per-IP Rate Limiting (strict brute-force protection on login & adoption claim codes!)
     if !state.disable_rate_limit {
-        let limited = if path == "/api/auth/login" || path == "/api/frames/adopt" {
+        let limited = if path == "/api/auth/login" || path == "/api/frames/adopt" || path.starts_with("/invite/") {
             !state
                 .limiter
                 .check(&format!("sensitive:{path}:{ip}"), 8, Duration::from_secs(300))
