@@ -108,7 +108,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/photos/preview", post(routes::api_preview_photo))
         .route("/api/photos/upload", post(routes::api_upload_photo))
         .route("/api/frames/:frame_id/photos/:photo_id/pin", post(routes::api_pin_photo))
-        .route("/api/frames/:frame_id/photos/:photo_id", delete(routes::api_delete_photo))
+        .route(
+            "/api/frames/:frame_id/photos/:photo_id",
+            put(routes::api_edit_photo).delete(routes::api_delete_photo),
+        )
         // ESP32 Device Sync API
         .route("/api/device/:slug/manifest", get(routes::device_manifest))
         .route("/api/device/:slug/photos/:file_name", get(routes::device_photo_file))
@@ -594,8 +597,96 @@ pub async fn run_self_tests() -> Result<(), String> {
     let sanitized_fw = state.db.get_frame(&frame.id)?.unwrap().firmware_version.unwrap_or_default();
     assert!(!sanitized_fw.contains('<') && !sanitized_fw.contains('>'));
 
+    // 13. Photo Rotate (90/180/270), Matte Border Fit (contain + white/black border), and Editor Reposition PUT
+    let mut tall = RgbImage::new(300, 600);
+    for (_, _, px) in tall.enumerate_pixels_mut() {
+        *px = Rgb([195, 42, 34]); // solid red portrait photo
+    }
+    let mut tall_jpg = Vec::new();
+    JpegEncoder::new_with_quality(&mut tall_jpg, 90)
+        .encode(tall.as_raw(), 300, 600, ColorType::Rgb8.into())
+        .unwrap();
+
+    // Auto matte puts a crisp white border on the sides when fitting a portrait photo into a landscape 800x480 frame
+    let matte_opts = imaging::ProcessOptions {
+        orientation: "landscape".to_string(),
+        fit_mode: "auto".to_string(),
+        matte_color: "white".to_string(),
+        ..Default::default()
+    };
+    let matted = imaging::process_photo_bytes(&tall_jpg, &matte_opts)?;
+    let matted_png = image::load_from_memory(&matted.preview_png).unwrap().to_rgb8();
+    // Left border pixel (4, 240) must be warm white matte, center (400, 240) must be red photo!
+    assert!(matted_png.get_pixel(4, 240)[0] > 220 && matted_png.get_pixel(4, 240)[2] > 200);
+    assert!(matted_png.get_pixel(400, 240)[0] > 150 && matted_png.get_pixel(400, 240)[2] < 80);
+
+    // Rotate 90 degrees turns the 300x600 portrait into a 600x300 landscape (fills 800x480 with red at x=4!)
+    let rot_opts = imaging::ProcessOptions {
+        orientation: "landscape".to_string(),
+        rotate_deg: 90,
+        fit_mode: "fill".to_string(),
+        ..Default::default()
+    };
+    let rotated = imaging::process_photo_bytes(&tall_jpg, &rot_opts)?;
+    let rotated_png = image::load_from_memory(&rotated.preview_png).unwrap().to_rgb8();
+    assert!(rotated_png.get_pixel(4, 240)[0] > 150 && rotated_png.get_pixel(4, 240)[2] < 80);
+
+    // Non-admin editor (Buddy1) can edit/rotate/matte an already-uploaded photo via PUT!
+    let pid = uuid::Uuid::new_v4().to_string();
+    let frame_dir = cfg.media_dir.join(&frame.slug);
+    std::fs::create_dir_all(&frame_dir).unwrap();
+    let orig_rel = format!("{}/{}_orig.jpg", frame.slug, pid);
+    let prev_rel = format!("{}/{}_eink.png", frame.slug, pid);
+    let bin_rel = format!("{}/{}.bin", frame.slug, pid);
+    let gz_rel = format!("{}/{}.bin.gz", frame.slug, pid);
+    std::fs::write(cfg.media_dir.join(&orig_rel), &matted.original_jpeg).unwrap();
+    std::fs::write(cfg.media_dir.join(&prev_rel), &matted.preview_png).unwrap();
+    std::fs::write(cfg.media_dir.join(&bin_rel), &matted.eink_bin).unwrap();
+    std::fs::write(cfg.media_dir.join(&gz_rel), &matted.eink_gz).unwrap();
+    state.db.insert_photo(&db::PhotoRow {
+        id: pid.clone(),
+        frame_id: frame.id.clone(),
+        caption: "Before edit".to_string(),
+        sha256: matted.sha256.clone(),
+        orientation: "landscape".to_string(),
+        width: 800,
+        height: 480,
+        original_rel: orig_rel,
+        preview_rel: prev_rel,
+        bin_rel,
+        gz_rel,
+        bytes_raw: matted.eink_bin.len() as i64,
+        bytes_gz: matted.eink_gz.len() as i64,
+        pinned: false,
+        created_at: db::utc_now_iso(),
+    })?;
+    let (st, _, edit_body) = send(
+        &app,
+        Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/api/frames/{}/photos/{}", frame.id, pid))
+            .header(header::COOKIE, &buddy1_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "caption": "Rotated & framed!",
+                    "orientation": "landscape",
+                    "rotate_deg": 90,
+                    "fit_mode": "contain",
+                    "matte_color": "black"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ej: Value = serde_json::from_slice(&edit_body).unwrap();
+    assert_eq!(ej["photo"]["caption"], "Rotated & framed!");
+    assert_ne!(ej["photo"]["sha256"], matted.sha256);
+
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 12 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 13 SUITES PASSED");
     Ok(())
 }
 

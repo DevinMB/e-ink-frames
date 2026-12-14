@@ -1665,11 +1665,28 @@ fn parse_opts(fields: &HashMap<String, String>) -> ProcessOptions {
             .filter(|v| v.is_finite())
             .unwrap_or(def)
     };
+    let raw_rot: i32 = fields
+        .get("rotate_deg")
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(0);
+    let rotate_deg = (raw_rot.rem_euclid(360) as u16 / 90) * 90;
+    let fit_mode = match fields.get("fit_mode").map(|s| s.as_str()) {
+        Some("contain") => "contain",
+        Some("auto") => "auto",
+        _ => "fill",
+    };
+    let matte_color = match fields.get("matte_color").map(|s| s.as_str()) {
+        Some("black") => "black",
+        _ => "white",
+    };
     ProcessOptions {
         orientation: fields
             .get("orientation")
             .cloned()
             .unwrap_or_else(|| "landscape".to_string()),
+        rotate_deg,
+        fit_mode: fit_mode.to_string(),
+        matte_color: matte_color.to_string(),
         crop_x: f("crop_x", 0.0),
         crop_y: f("crop_y", 0.0),
         crop_w: f("crop_w", 1.0),
@@ -1851,6 +1868,150 @@ pub async fn api_upload_photo(
     }
 
     Ok((StatusCode::CREATED, Json(json!({ "photos": created }))))
+}
+
+#[derive(Deserialize)]
+pub struct PhotoEditIn {
+    pub caption: Option<String>,
+    #[serde(default = "default_landscape")]
+    pub orientation: String,
+    #[serde(default)]
+    pub rotate_deg: i32,
+    #[serde(default = "default_fill")]
+    pub fit_mode: String,
+    #[serde(default = "default_white")]
+    pub matte_color: String,
+    #[serde(default)]
+    pub crop_x: f64,
+    #[serde(default)]
+    pub crop_y: f64,
+    #[serde(default = "default_one_f64")]
+    pub crop_w: f64,
+    #[serde(default = "default_one_f64")]
+    pub crop_h: f64,
+    #[serde(default = "default_one_f64")]
+    pub brightness: f64,
+    #[serde(default = "default_contrast")]
+    pub contrast: f64,
+    #[serde(default = "default_saturation")]
+    pub saturation: f64,
+}
+
+fn default_fill() -> String {
+    "fill".to_string()
+}
+fn default_white() -> String {
+    "white".to_string()
+}
+fn default_one_f64() -> f64 {
+    1.0
+}
+fn default_contrast() -> f64 {
+    1.08
+}
+fn default_saturation() -> f64 {
+    1.25
+}
+
+pub async fn api_edit_photo(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((frame_id, photo_id)): Path<(String, String)>,
+    Json(body): Json<PhotoEditIn>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let frame = state
+        .db
+        .get_frame(&frame_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    auth::require_frame_access(&user, &frame_id, "editor", &state.db).map_err(from_auth_err)?;
+    let photo = state
+        .db
+        .get_photo(&frame_id, &photo_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Photo not found"))?;
+
+    let orig_path = safe_join(&state.cfg.media_dir, &photo.original_rel)?;
+    let raw_orig = fs::read(&orig_path)
+        .map_err(|_| err(StatusCode::NOT_FOUND, "Original source photo missing"))?;
+
+    // Preserve any active on-screen board note placard attached to this photo
+    let active_note_text = state
+        .db
+        .list_frame_notes(&frame_id)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|n| n.show_on_screen && n.photo_id.as_deref() == Some(photo.id.as_str()))
+        .map(|n| format!("{} - {}", n.body, n.author_name))
+        .unwrap_or_default();
+
+    let orient = if body.orientation == "portrait" {
+        "portrait".to_string()
+    } else {
+        "landscape".to_string()
+    };
+    let rotate_deg = (body.rotate_deg.rem_euclid(360) as u16 / 90) * 90;
+    let fit_mode = match body.fit_mode.as_str() {
+        "contain" => "contain",
+        "auto" => "auto",
+        _ => "fill",
+    };
+    let matte_color = if body.matte_color == "black" {
+        "black"
+    } else {
+        "white"
+    };
+
+    let opts = ProcessOptions {
+        orientation: orient.clone(),
+        rotate_deg,
+        fit_mode: fit_mode.to_string(),
+        matte_color: matte_color.to_string(),
+        crop_x: if body.crop_x.is_finite() { body.crop_x } else { 0.0 },
+        crop_y: if body.crop_y.is_finite() { body.crop_y } else { 0.0 },
+        crop_w: if body.crop_w.is_finite() { body.crop_w } else { 1.0 },
+        crop_h: if body.crop_h.is_finite() { body.crop_h } else { 1.0 },
+        brightness: if body.brightness.is_finite() { body.brightness } else { 1.0 },
+        contrast: if body.contrast.is_finite() { body.contrast } else { 1.08 },
+        saturation: if body.saturation.is_finite() { body.saturation } else { 1.25 },
+        display_profile: frame.display_profile.clone(),
+        note_text: active_note_text,
+    };
+
+    let processed = tokio::task::spawn_blocking(move || imaging::process_photo_bytes(&raw_orig, &opts))
+        .await
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Image worker failed"))?
+        .map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
+
+    fs::write(state.cfg.media_dir.join(&photo.preview_rel), &processed.preview_png)
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Write failed"))?;
+    fs::write(state.cfg.media_dir.join(&photo.bin_rel), &processed.eink_bin)
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Write failed"))?;
+    fs::write(state.cfg.media_dir.join(&photo.gz_rel), &processed.eink_gz)
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Write failed"))?;
+
+    state
+        .db
+        .update_photo_edit(
+            &photo.id,
+            body.caption.as_deref(),
+            &orient,
+            processed.width as i64,
+            processed.height as i64,
+            &processed.sha256,
+            processed.eink_bin.len() as i64,
+            processed.eink_gz.len() as i64,
+        )
+        .map_err(db_err)?;
+
+    let updated = state
+        .db
+        .get_photo(&frame_id, &photo_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Photo not found"))?;
+
+    Ok(Json(json!({ "photo": serialize_photo(&updated) })))
 }
 
 pub async fn api_pin_photo(

@@ -1,28 +1,45 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
-  <!-- Clean crisp off-white circular badge -->
-  <circle cx="256" cy="256" r="246" fill="#f5f5f4" stroke="#e4e4e7" stroke-width="10"/>
+  <defs>
+    <linearGradient id="frameOuter" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#27272a"/>
+      <stop offset="100%" stop-color="#111113"/>
+    </linearGradient>
+    <linearGradient id="brassTrim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#e2bd73"/>
+      <stop offset="50%" stop-color="#bc8939"/>
+      <stop offset="100%" stop-color="#8b5f1e"/>
+    </linearGradient>
+  </defs>
 
-  <!-- Cult key sigil (crisp charcoal vector) -->
-  <g fill="#262626">
-    <!-- Top ring (outer r=82, inner r=48, stroke=34) -->
+  <!-- Crisp dark rounded-square frame body -->
+  <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#frameOuter)"/>
+
+  <!-- Brushed-brass picture frame molding -->
+  <rect x="44" y="44" width="424" height="424" rx="76" fill="none" stroke="url(#brassTrim)" stroke-width="18"/>
+  <!-- Inner fine fillet -->
+  <rect x="64" y="64" width="384" height="384" rx="60" fill="#f5f5f4" stroke="#18181b" stroke-width="5"/>
+
+  <!-- Subtle inset mat hairline -->
+  <rect x="82" y="82" width="348" height="348" rx="46" fill="none" stroke="#d4d4d8" stroke-width="3"/>
+
+  <!-- Cult key sigil centered inside the picture frame -->
+  <g fill="#222224">
+    <!-- Top ring -->
     <path fill-rule="evenodd" d="
-      M 256 68
-      A 82 82 0 1 0 256 232
-      A 82 82 0 1 0 256 68 Z
-      M 256 102
-      A 48 48 0 1 1 256 198
-      A 48 48 0 1 1 256 102 Z
+      M 256 108
+      A 66 66 0 1 0 256 240
+      A 66 66 0 1 0 256 108 Z
+      M 256 135
+      A 39 39 0 1 1 256 213
+      A 39 39 0 1 1 256 135 Z
     "/>
-
     <!-- Vertical shaft -->
-    <rect x="234" y="216" width="44" height="202" rx="10"/>
-
+    <rect x="238" y="226" width="36" height="172" rx="9"/>
     <!-- Right staggered pair (higher) -->
-    <rect x="292" y="330" width="46" height="19" rx="9.5"/>
-    <rect x="292" y="360" width="46" height="19" rx="9.5"/>
-
+    <rect x="286" y="322" width="38" height="16" rx="8"/>
+    <rect x="286" y="347" width="38" height="16" rx="8"/>
     <!-- Left staggered pair (lower, flush with shaft base) -->
-    <rect x="174" y="362" width="46" height="19" rx="9.5"/>
-    <rect x="174" y="392" width="46" height="19" rx="9.5"/>
+    <rect x="188" y="349" width="38" height="16" rx="8"/>
+    <rect x="188" y="374" width="38" height="16" rx="8"/>
   </g>
 </svg>

@@ -1194,6 +1194,36 @@ impl Database {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_photo_edit(
+        &self,
+        photo_id: &str,
+        caption: Option<&str>,
+        orientation: &str,
+        width: i64,
+        height: i64,
+        sha256: &str,
+        bytes_raw: i64,
+        bytes_gz: i64,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cap) = caption {
+            let clean_cap: String = cap.trim().chars().take(140).collect();
+            conn.execute(
+                "UPDATE photos SET caption = ?1, orientation = ?2, width = ?3, height = ?4, sha256 = ?5, bytes_raw = ?6, bytes_gz = ?7 WHERE id = ?8",
+                params![clean_cap, orientation, width, height, sha256, bytes_raw, bytes_gz, photo_id],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "UPDATE photos SET orientation = ?1, width = ?2, height = ?3, sha256 = ?4, bytes_raw = ?5, bytes_gz = ?6 WHERE id = ?7",
+                params![orientation, width, height, sha256, bytes_raw, bytes_gz, photo_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     pub fn delete_photo(&self, frame_id: &str, photo_id: &str) -> Result<Option<PhotoRow>, String> {
         let existing = self.get_photo(frame_id, photo_id)?;
         let Some(p) = existing else {

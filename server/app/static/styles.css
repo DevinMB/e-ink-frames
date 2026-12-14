@@ -80,12 +80,12 @@ html, body {
 .brand-mark {
   width: 38px;
   height: 38px;
-  border-radius: 50%;
+  border-radius: 10px;
   overflow: hidden;
   flex-shrink: 0;
   display: grid;
   place-items: center;
-  box-shadow: 0 2px 6px rgba(17, 24, 39, 0.1);
+  box-shadow: 0 2px 6px rgba(17, 24, 39, 0.14);
 }
 
 .brand-mark img {
@@ -824,7 +824,7 @@ html, body {
 .modal-sub {
   margin: 4px 0 0;
   font-size: 13px;
-  color: var(--ink-muted);
+  color: #4b5563;
 }
 
 .modal-footer {
@@ -890,7 +890,52 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  margin-bottom: 10px;
+}
+
+.studio-controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-bottom: 12px;
+}
+
+.rotate-group,
+.fit-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.tool-pill-btn,
+.fit-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.tool-pill-btn:hover,
+.fit-pill-btn:hover {
+  background: var(--bg-subtle);
+}
+
+.fit-pill-btn.active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: #fff;
 }
 
 .orientation-pills {
@@ -1901,9 +1946,9 @@ html, body {
 .brand-mark-lg {
   width: 56px;
   height: 56px;
-  border-radius: 50%;
+  border-radius: 14px;
   margin: 0 auto 14px;
-  box-shadow: 0 8px 20px rgba(17, 24, 39, 0.12);
+  box-shadow: 0 8px 20px rgba(17, 24, 39, 0.16);
 }
 
 .brand-mark-lg .dot {

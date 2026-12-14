@@ -10,7 +10,8 @@ use flate2::Compression;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
-use image::{ColorType, ImageEncoder, ImageFormat, ImageReader, Rgb, RgbImage};
+use image::metadata::Orientation;
+use image::{ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Rgb, RgbImage};
 use sha2::{Digest, Sha256};
 use std::io::{Cursor, Write};
 
@@ -30,6 +31,9 @@ pub struct ProcessedPhoto {
 #[derive(Clone, Debug)]
 pub struct ProcessOptions {
     pub orientation: String,
+    pub rotate_deg: u16,     // 0, 90, 180, 270 clockwise
+    pub fit_mode: String,    // "fill" | "contain" | "auto"
+    pub matte_color: String, // "white" | "black"
     pub crop_x: f64,
     pub crop_y: f64,
     pub crop_w: f64,
@@ -45,6 +49,9 @@ impl Default for ProcessOptions {
     fn default() -> Self {
         Self {
             orientation: "landscape".to_string(),
+            rotate_deg: 0,
+            fit_mode: "fill".to_string(),
+            matte_color: "white".to_string(),
             crop_x: 0.0,
             crop_y: 0.0,
             crop_w: 1.0,
@@ -111,10 +118,42 @@ pub fn process_photo_bytes(raw_bytes: &[u8], opts: &ProcessOptions) -> Result<Pr
 
     let mut reader2 = ImageReader::new(Cursor::new(raw_bytes));
     reader2.set_format(fmt);
-    let dyn_img = reader2
-        .decode()
+    let mut decoder = reader2
+        .into_decoder()
+        .map_err(|_| "Could not decode image header".to_string())?;
+    let exif_orient = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut dyn_img = DynamicImage::from_decoder(decoder)
         .map_err(|_| "Could not decode image pixels".to_string())?;
-    let rgb = dyn_img.to_rgb8();
+    // Auto-apply camera/phone EXIF orientation so sideways phone photos import upright!
+    dyn_img.apply_orientation(exif_orient);
+
+    // Save clean EXIF-stripped, upright, UNCROPPED source JPEG (max 1600px) so users can
+    // always re-crop, reposition, or rotate the photo later without losing edges.
+    let source_for_save = if dyn_img.width() > 1600 || dyn_img.height() > 1600 {
+        dyn_img.resize(1600, 1600, FilterType::Lanczos3).to_rgb8()
+    } else {
+        dyn_img.to_rgb8()
+    };
+    let mut original_jpeg = Vec::new();
+    {
+        let mut enc = JpegEncoder::new_with_quality(&mut original_jpeg, 90);
+        enc.encode(
+            source_for_save.as_raw(),
+            source_for_save.width(),
+            source_for_save.height(),
+            ColorType::Rgb8.into(),
+        )
+        .map_err(|e| format!("JPEG encode error: {e}"))?;
+    }
+
+    // Apply user's explicit clockwise rotation (0, 90, 180, 270)
+    let rotated = match opts.rotate_deg % 360 {
+        90 => dyn_img.rotate90(),
+        180 => dyn_img.rotate180(),
+        270 => dyn_img.rotate270(),
+        _ => dyn_img,
+    };
+    let rgb = rotated.to_rgb8();
 
     let profile = displays::get_profile(Some(&opts.display_profile));
     let is_portrait = opts.orientation == "portrait";
@@ -124,28 +163,37 @@ pub fn process_photo_bytes(raw_bytes: &[u8], opts: &ProcessOptions) -> Result<Pr
         (profile.width, profile.height)
     };
 
-    let fitted = crop_and_resize(
-        &rgb,
-        target_w,
-        target_h,
-        opts.crop_x,
-        opts.crop_y,
-        opts.crop_w,
-        opts.crop_h,
-    );
+    let use_contain = match opts.fit_mode.as_str() {
+        "contain" => true,
+        "auto" => {
+            let src_is_portrait = rgb.height() > rgb.width();
+            src_is_portrait != is_portrait
+        }
+        _ => false,
+    };
 
-    // Save clean EXIF-stripped RGB JPEG
-    let mut original_jpeg = Vec::new();
-    {
-        let mut enc = JpegEncoder::new_with_quality(&mut original_jpeg, 90);
-        enc.encode(
-            fitted.as_raw(),
-            fitted.width(),
-            fitted.height(),
-            ColorType::Rgb8.into(),
+    let fitted = if use_contain {
+        fit_with_matte(
+            &rgb,
+            target_w,
+            target_h,
+            &opts.matte_color,
+            opts.crop_x,
+            opts.crop_y,
+            opts.crop_w,
+            opts.crop_h,
         )
-        .map_err(|e| format!("JPEG encode error: {e}"))?;
-    }
+    } else {
+        crop_and_resize(
+            &rgb,
+            target_w,
+            target_h,
+            opts.crop_x,
+            opts.crop_y,
+            opts.crop_w,
+            opts.crop_h,
+        )
+    };
 
     let mut tuned = apply_enhancements(
         &fitted,
@@ -247,6 +295,49 @@ fn crop_and_resize(
     };
 
     image::imageops::resize(&cover, target_w, target_h, FilterType::Lanczos3)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_with_matte(
+    img: &RgbImage,
+    target_w: u32,
+    target_h: u32,
+    matte_color: &str,
+    crop_x: f64,
+    crop_y: f64,
+    crop_w: f64,
+    crop_h: f64,
+) -> RgbImage {
+    let iw = img.width() as f64;
+    let ih = img.height() as f64;
+    let cx = crop_x.clamp(0.0, 0.99);
+    let cy = crop_y.clamp(0.0, 0.99);
+    let cw = crop_w.clamp(0.02, 1.0 - cx);
+    let ch = crop_h.clamp(0.02, 1.0 - cy);
+
+    let left = (cx * iw).round() as u32;
+    let top = (cy * ih).round() as u32;
+    let right = ((cx + cw) * iw).round().clamp((left + 1) as f64, iw) as u32;
+    let bottom = ((cy + ch) * ih).round().clamp((top + 1) as f64, ih) as u32;
+    let sub = image::imageops::crop_imm(img, left, top, right - left, bottom - top).to_image();
+
+    let bg = if matte_color == "black" {
+        Rgb([20, 20, 20])
+    } else {
+        Rgb([242, 240, 234]) // Spectra 6 archival warm paper white
+    };
+    let mut canvas = RgbImage::from_pixel(target_w, target_h, bg);
+
+    // Scale proportionally to fit cleanly inside target_w x target_h
+    let scale = (target_w as f64 / sub.width() as f64).min(target_h as f64 / sub.height() as f64);
+    let new_w = ((sub.width() as f64) * scale).round().clamp(1.0, target_w as f64) as u32;
+    let new_h = ((sub.height() as f64) * scale).round().clamp(1.0, target_h as f64) as u32;
+    let resized = image::imageops::resize(&sub, new_w, new_h, FilterType::Lanczos3);
+
+    let off_x = (target_w - new_w) / 2;
+    let off_y = (target_h - new_h) / 2;
+    image::imageops::overlay(&mut canvas, &resized, off_x as i64, off_y as i64);
+    canvas
 }
 
 fn apply_enhancements(img: &RgbImage, brightness: f32, contrast: f32, saturation: f32) -> RgbImage {
