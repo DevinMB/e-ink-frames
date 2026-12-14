@@ -3094,7 +3094,49 @@ function renderAdminKpis(s) {
 function renderAdminFleet(frames) {
   const tbody = $("#adminFleetBody");
   tbody.innerHTML = "";
-  for (const f of frames) {
+  const q = ($("#adminFleetSearch")?.value || "").trim().toLowerCase();
+  const statusFilter = $("#adminFleetStatusFilter")?.value || "all";
+  const nowMs = Date.now();
+  const isOnline = (f) => {
+    if (!f.last_seen_at) return false;
+    const maxSecs = Math.max((f.refresh_hours || 24) * 3600 * 2, 36 * 3600);
+    return (nowMs - new Date(f.last_seen_at).getTime()) / 1000 <= maxSecs;
+  };
+
+  const filtered = (frames || []).filter((f) => {
+    if (statusFilter === "online" && !isOnline(f)) return false;
+    if (statusFilter === "low_battery" && !(f.battery_pct != null && f.battery_pct <= 20)) return false;
+    if (statusFilter === "adoptable" && !f.adoptable) return false;
+    if (statusFilter === "unpaired" && Boolean(f.last_seen_at)) return false;
+    if (statusFilter === "nsfw" && !f.is_nsfw) return false;
+    if (q) {
+      const hay = `${f.name} ${f.subtitle || ""} ${f.slug || ""} ${f.display_name || ""} ${f.adoption_code || ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const countEl = $("#adminFleetCount");
+  if (countEl) {
+    countEl.textContent =
+      filtered.length === (frames || []).length
+        ? `${filtered.length} frame${filtered.length === 1 ? "" : "s"}`
+        : `${filtered.length} of ${(frames || []).length} frames`;
+  }
+
+  if (!filtered.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 5;
+    td.className = "field-hint";
+    td.style.padding = "16px";
+    td.textContent = "No frames match this filter.";
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+
+  for (const f of filtered) {
     const tr = document.createElement("tr");
     const batt = f.battery_pct != null ? `${f.battery_pct}%` : "—";
     const fw = f.firmware_version ? `v${f.firmware_version}` : "Unreported";
@@ -3174,11 +3216,58 @@ function renderAdminFleet(frames) {
 function renderAdminUsers(users, frames, circles = []) {
   const wrap = $("#adminUsersList");
   wrap.innerHTML = "";
+
+  // Populate Circle filter dropdown (preserving selection)
+  const cfSel = $("#adminUserCircleFilter");
+  if (cfSel) {
+    const prev = cfSel.value || "all";
+    cfSel.innerHTML = `<option value="all">All Circles</option><option value="none">No Circle</option>`;
+    for (const c of circles) {
+      const o = document.createElement("option");
+      o.value = c.id;
+      o.textContent = c.name;
+      cfSel.appendChild(o);
+    }
+    if (Array.from(cfSel.options).some((o) => o.value === prev)) cfSel.value = prev;
+  }
+
   if (!users.length) {
+    if ($("#adminUsersCount")) $("#adminUsersCount").textContent = "0 users";
     wrap.innerHTML = `<p class="field-hint">No Google SSO users yet. Pre-invite a Gmail above or have family sign in with Google and adopt a frame.</p>`;
     return;
   }
-  for (const u of users) {
+
+  const q = ($("#adminUserSearch")?.value || "").trim().toLowerCase();
+  const circleFilter = cfSel?.value || "all";
+
+  const filtered = users.filter((u) => {
+    const uCircles = u.circles || [];
+    if (circleFilter === "none" && uCircles.length > 0) return false;
+    if (circleFilter !== "all" && circleFilter !== "none" && !uCircles.some((c) => c.id === circleFilter)) {
+      return false;
+    }
+    if (q) {
+      const frameNames = (u.frames || []).map((m) => m.frame_name).join(" ");
+      const hay = `${u.name || ""} ${u.email || ""} ${frameNames}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const countEl = $("#adminUsersCount");
+  if (countEl) {
+    countEl.textContent =
+      filtered.length === users.length
+        ? `${filtered.length} user${filtered.length === 1 ? "" : "s"}`
+        : `${filtered.length} of ${users.length} users`;
+  }
+
+  if (!filtered.length) {
+    wrap.innerHTML = `<p class="field-hint">No users match this filter.</p>`;
+    return;
+  }
+
+  for (const u of filtered) {
     const card = document.createElement("div");
     card.className = "admin-user-card";
     const assigned = new Map((u.frames || []).map((m) => [m.frame_id, m.role]));
@@ -3263,34 +3352,81 @@ function renderAdminUsers(users, frames, circles = []) {
     }
 
     const matrix = card.querySelector(".admin-frame-matrix");
-    for (const f of frames) {
-      const curRole = assigned.get(f.id) || "none";
-      const pill = document.createElement("label");
-      pill.className = "matrix-pill";
-      const span = document.createElement("span");
-      span.textContent = f.name;
-      const sel = document.createElement("select");
-      sel.innerHTML = `
-        <option value="none" ${curRole === "none" ? "selected" : ""}>No access</option>
-        <option value="owner" ${curRole === "owner" ? "selected" : ""}>Owner</option>
-        <option value="editor" ${curRole === "editor" ? "selected" : ""}>Editor</option>
-        <option value="viewer" ${curRole === "viewer" ? "selected" : ""}>Viewer</option>
-      `;
-      sel.addEventListener("change", async () => {
-        if (sel.value === "none") assigned.delete(f.id);
-        else assigned.set(f.id, sel.value);
-        const memberships = Array.from(assigned.entries()).map(([frame_id, role]) => ({ frame_id, role }));
-        await api(`/api/admin/users/${u.id}/frames`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ memberships }),
-        });
-        toast(`Saved frame access for ${u.email}`);
-        await refreshAdminConsole();
+    const saveMemberships = async () => {
+      const memberships = Array.from(assigned.entries()).map(([frame_id, role]) => ({ frame_id, role }));
+      await api(`/api/admin/users/${u.id}/frames`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ memberships }),
       });
-      pill.append(span, sel);
-      matrix.appendChild(pill);
+      toast(`Saved frame access for ${u.email}`);
+      await refreshAdminConsole();
+    };
+
+    const assignedFrames = frames.filter((f) => assigned.has(f.id));
+    const unassignedFrames = frames.filter((f) => !assigned.has(f.id));
+
+    if (!assignedFrames.length) {
+      const emptyTag = document.createElement("span");
+      emptyTag.className = "field-hint";
+      emptyTag.style.margin = "0 4px 0 0";
+      emptyTag.textContent = "No frames assigned";
+      matrix.appendChild(emptyTag);
+    } else {
+      for (const f of assignedFrames) {
+        const curRole = assigned.get(f.id) || "editor";
+        const pill = document.createElement("div");
+        pill.className = "matrix-pill matrix-pill-assigned";
+        const span = document.createElement("span");
+        span.textContent = f.name;
+        const sel = document.createElement("select");
+        sel.setAttribute("aria-label", `Role on ${f.name}`);
+        sel.innerHTML = `
+          <option value="owner" ${curRole === "owner" ? "selected" : ""}>Owner</option>
+          <option value="editor" ${curRole === "editor" ? "selected" : ""}>Editor</option>
+          <option value="viewer" ${curRole === "viewer" ? "selected" : ""}>Viewer</option>
+        `;
+        sel.addEventListener("change", async () => {
+          assigned.set(f.id, sel.value);
+          await saveMemberships();
+        });
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.className = "matrix-pill-remove";
+        rm.title = `Remove access to ${f.name}`;
+        rm.setAttribute("aria-label", `Remove ${f.name}`);
+        rm.textContent = "×";
+        rm.addEventListener("click", async () => {
+          assigned.delete(f.id);
+          await saveMemberships();
+        });
+        pill.append(span, sel, rm);
+        matrix.appendChild(pill);
+      }
     }
+
+    if (unassignedFrames.length) {
+      const grantSel = document.createElement("select");
+      grantSel.className = "grant-frame-select";
+      grantSel.setAttribute("aria-label", `Grant frame access to ${u.email}`);
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "+ Grant frame...";
+      grantSel.appendChild(placeholder);
+      for (const f of unassignedFrames) {
+        const opt = document.createElement("option");
+        opt.value = f.id;
+        opt.textContent = f.name;
+        grantSel.appendChild(opt);
+      }
+      grantSel.addEventListener("change", async () => {
+        if (!grantSel.value) return;
+        assigned.set(grantSel.value, "editor");
+        await saveMemberships();
+      });
+      matrix.appendChild(grantSel);
+    }
+
     wrap.appendChild(card);
   }
 }
@@ -3624,6 +3760,18 @@ function bindEvents() {
   $("#frameSearchInput").addEventListener("input", (e) => {
     state.frameFilter = e.target.value;
     renderSidebar();
+  });
+  $("#adminFleetSearch")?.addEventListener("input", () => {
+    if (state.adminData) renderAdminFleet(state.adminData.frames || []);
+  });
+  $("#adminFleetStatusFilter")?.addEventListener("change", () => {
+    if (state.adminData) renderAdminFleet(state.adminData.frames || []);
+  });
+  $("#adminUserSearch")?.addEventListener("input", () => {
+    if (state.adminData) renderAdminUsers(state.adminData.users || [], state.adminData.frames || [], state.adminData.circles || []);
+  });
+  $("#adminUserCircleFilter")?.addEventListener("change", () => {
+    if (state.adminData) renderAdminUsers(state.adminData.users || [], state.adminData.frames || [], state.adminData.circles || []);
   });
   $$("[data-admin-tab]").forEach((btn) => {
     btn.addEventListener("click", () => setAdminTab(btn.dataset.adminTab));
