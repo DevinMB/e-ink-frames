@@ -9,13 +9,13 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="FrameHub" />
   <link rel="manifest" href="/manifest.webmanifest" />
-  <link rel="icon" type="image/svg+xml" href="/static/icons/icon.svg?v=12" />
-  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=12" />
-  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png?v=12" />
+  <link rel="icon" type="image/svg+xml" href="/static/icons/icon.svg?v=13" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=13" />
+  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png?v=13" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=12" />
+  <link rel="stylesheet" href="/static/styles.css?v=13" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -25,7 +25,7 @@
       <div class="sidebar-top">
         <div class="brand">
           <div class="brand-mark" aria-hidden="true">
-            <img src="/static/icons/icon.svg?v=12" alt="" width="38" height="38" />
+            <img src="/static/icons/icon.svg?v=13" alt="" width="38" height="38" />
           </div>
           <div>
             <div class="brand-name">FrameHub</div>
@@ -212,16 +212,25 @@
         <div class="batch-thumbs" id="batchThumbs"></div>
         <div class="form-row-2">
           <div class="form-group">
-            <label for="batchOrientation">Orientation for batch</label>
+            <label for="batchOrientation">Frame orientation</label>
             <select id="batchOrientation">
               <option value="landscape">Landscape</option>
               <option value="portrait">Portrait</option>
             </select>
           </div>
           <div class="form-group">
-            <label>Send batch to frame albums</label>
-            <div class="frame-checkboxes" id="batchFrameCheckboxes"></div>
+            <label for="batchFitMode">Fit &amp; border mode</label>
+            <select id="batchFitMode">
+              <option value="auto" selected>Auto — white border for opposite orientation</option>
+              <option value="fill">Fill frame (crop to edges)</option>
+              <option value="contain_white">Fit whole photo — white border</option>
+              <option value="contain_black">Fit whole photo — black border</option>
+            </select>
           </div>
+        </div>
+        <div class="form-group" style="margin-top:12px;">
+          <label>Send batch to frame albums</label>
+          <div class="frame-checkboxes" id="batchFrameCheckboxes"></div>
         </div>
         <div class="batch-progress hidden" id="batchProgressWrap">
           <div class="storage-row">
@@ -249,10 +258,22 @@
             <button class="link-btn" id="changeImageBtn" type="button">Use another image</button>
           </div>
 
+          <div class="studio-controls-row">
+            <div class="rotate-group" role="group" aria-label="Rotate photo">
+              <button class="tool-pill-btn" id="rotateLeftBtn" type="button" title="Rotate 90° counter-clockwise">↺ 90°</button>
+              <button class="tool-pill-btn" id="rotateRightBtn" type="button" title="Rotate 90° clockwise">↻ 90°</button>
+            </div>
+            <div class="fit-pills" role="group" aria-label="Fit and border mode">
+              <button class="fit-pill-btn active" data-fit="fill" type="button">Fill frame</button>
+              <button class="fit-pill-btn" data-fit="contain_white" type="button">White border</button>
+              <button class="fit-pill-btn" data-fit="contain_black" type="button">Black border</button>
+            </div>
+          </div>
+
           <div class="crop-stage" id="cropStage">
             <canvas id="cropCanvas"></canvas>
             <div class="crop-grid-overlay" aria-hidden="true"></div>
-            <div class="crop-hint">Drag to pan · Scroll or slide to zoom</div>
+            <div class="crop-hint" id="cropHint">Drag to reposition · Scroll or slide to zoom</div>
           </div>
 
           <div class="zoom-row">
@@ -294,12 +315,12 @@
             <input type="text" id="captionInput" placeholder="Weekend hike in the mountains..." maxlength="140" />
           </div>
 
-          <div class="form-group">
+          <div class="form-group" id="uploadTargetsGroup">
             <label>Send to frame albums</label>
             <div class="frame-checkboxes" id="frameCheckboxes"></div>
           </div>
 
-          <label class="checkbox-inline">
+          <label class="checkbox-inline" id="pinImmediateLabel">
             <input type="checkbox" id="pinImmediateCheckbox" />
             <span>Pin to show first on next wakeup</span>
           </label>
@@ -336,6 +357,7 @@
           <button class="seg-btn" id="lbOrigBtn" type="button">Original</button>
         </div>
         <div class="lightbox-actions">
+          <button class="btn-secondary" id="lbEditBtn" type="button">Edit / Reframe</button>
           <button class="btn-secondary" id="lbPinBtn" type="button">Pin next</button>
           <button class="btn-danger" id="lbDeleteBtn" type="button">Delete</button>
         </div>
@@ -811,7 +833,7 @@
     <div class="signin-card">
       <div class="signin-brand">
         <div class="brand-mark brand-mark-lg" aria-hidden="true">
-          <img src="/static/icons/icon.svg?v=12" alt="" width="56" height="56" />
+          <img src="/static/icons/icon.svg?v=13" alt="" width="56" height="56" />
         </div>
         <h1>Welcome to FrameHub</h1>
         <p class="signin-sub" id="loginSubtitle">Sign in to manage your e-ink photo frames and share memories.</p>
@@ -836,6 +858,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=12"></script>
+  <script src="/static/app.js?v=13"></script>
 </body>
 </html>

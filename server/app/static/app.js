@@ -77,8 +77,13 @@ const PREVIEW_PALETTE = [
 // Interactive Crop Studio state
 const crop = {
   file: null,
+  editingPhoto: null,
   img: null,
+  rotatedCanvas: null,
   orientation: "landscape",
+  rotateDeg: 0,
+  fitMode: "fill", // "fill" | "contain"
+  matteColor: "white", // "white" | "black"
   zoom: 1.0,
   offsetX: 0, // normalized pan offset (-0.5..0.5)
   offsetY: 0,
@@ -443,7 +448,8 @@ function renderStage() {
   for (const photo of state.photos) {
     const card = document.createElement("article");
     card.className = "photo-card";
-    const imgSrc = state.viewMode === "eink" ? photo.preview_url : photo.original_url;
+    const bust = photo.sha256 ? `?v=${encodeURIComponent(photo.sha256.slice(0, 12))}` : "";
+    const imgSrc = (state.viewMode === "eink" ? photo.preview_url : photo.original_url) + bust;
     const isPort = photo.orientation === "portrait";
     const shielded = isNsfw && !nsfwRevealed;
     const dateStr = new Date(photo.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
@@ -454,10 +460,11 @@ function renderStage() {
           <img src="${imgSrc}" alt="" loading="lazy" />
           ${shielded ? `<div class="nsfw-cover"><span>18+ NSFW</span><small>Click to reveal</small></div>` : ""}
           ${photo.pinned ? `<span class="pinned-badge">Next up</span>` : ""}
-          <div class="card-hover-actions">
+          ${canEdit ? `<div class="card-hover-actions">
+            <button class="card-action-btn edit-btn" type="button">Edit</button>
             <button class="card-action-btn pin-btn" type="button">${photo.pinned ? "Unpin" : "Show next"}</button>
             <button class="card-action-btn del del-btn" type="button">Delete</button>
-          </div>
+          </div>` : ""}
         </div>
       </div>
       <div class="photo-card-body">
@@ -479,8 +486,9 @@ function renderStage() {
       }
       openLightbox(photo);
     });
-    card.querySelector(".pin-btn").addEventListener("click", () => togglePin(photo));
-    card.querySelector(".del-btn").addEventListener("click", () => deletePhoto(photo));
+    card.querySelector(".edit-btn")?.addEventListener("click", () => openEditPhotoModal(photo));
+    card.querySelector(".pin-btn")?.addEventListener("click", () => togglePin(photo));
+    card.querySelector(".del-btn")?.addEventListener("click", () => deletePhoto(photo));
     grid.appendChild(card);
   }
 }
@@ -518,12 +526,17 @@ function openLightbox(photo) {
 function updateLightboxView() {
   const p = state.lightboxPhoto;
   if (!p) return;
+  const bust = p.sha256 ? `?v=${encodeURIComponent(p.sha256.slice(0, 12))}` : "";
   $("#lightboxTitle").textContent = p.caption || "Photo preview";
   $("#lightboxMeta").textContent = `${p.width}×${p.height} · ${fmtBytes(p.bytes_gz)} compressed (${fmtBytes(p.bytes_raw)} raw E6)`;
-  $("#lightboxImg").src = state.lightboxMode === "eink" ? p.preview_url : p.original_url;
+  $("#lightboxImg").src = (state.lightboxMode === "eink" ? p.preview_url : p.original_url) + bust;
   $("#lbEinkBtn").classList.toggle("active", state.lightboxMode === "eink");
   $("#lbOrigBtn").classList.toggle("active", state.lightboxMode === "original");
   $("#lbPinBtn").textContent = p.pinned ? "Unpin" : "Pin to show next";
+  const canEdit = canEditActiveFrame();
+  $("#lbEditBtn")?.classList.toggle("hidden", !canEdit);
+  $("#lbPinBtn")?.classList.toggle("hidden", !canEdit);
+  $("#lbDeleteBtn")?.classList.toggle("hidden", !canEdit);
 }
 
 // ---------- Upload & Interactive Crop Studio ----------
@@ -542,14 +555,23 @@ function openUploadModal(preloadedFiles = null) {
 
 function resetCropStudio() {
   crop.file = null;
+  crop.editingPhoto = null;
   crop.img = null;
+  crop.rotatedCanvas = null;
   state.batchFiles = [];
+  crop.rotateDeg = 0;
+  crop.fitMode = "fill";
+  crop.matteColor = "white";
   crop.zoom = 1.0;
   crop.offsetX = 0;
   crop.offsetY = 0;
   crop.brightness = 1.0;
   crop.contrast = 1.08;
   crop.saturation = 1.25;
+  $("#uploadModalTitle").textContent = "Upload & frame photo";
+  $("#uploadTargetsGroup")?.classList.remove("hidden");
+  $("#pinImmediateLabel")?.classList.remove("hidden");
+  $("#changeImageBtn")?.classList.remove("hidden");
   $("#zoomSlider").value = "1";
   $("#brightnessSlider").value = "1.0";
   $("#contrastSlider").value = "1.08";
@@ -560,12 +582,132 @@ function resetCropStudio() {
   $("#captionInput").value = "";
   $("#pinImmediateCheckbox").checked = false;
   $("#fileInput").value = "";
+  updateFitPillsUi();
   $("#uploadDropzone").classList.remove("hidden");
   $("#cropStudio").classList.add("hidden");
   $("#batchStudio").classList.add("hidden");
   $("#batchProgressWrap").classList.add("hidden");
   $("#submitUploadBtn").disabled = true;
   $("#submitUploadBtn").textContent = "Upload to frames";
+}
+
+function updateFitPillsUi() {
+  const activeKey =
+    crop.fitMode === "contain"
+      ? crop.matteColor === "black"
+        ? "contain_black"
+        : "contain_white"
+      : "fill";
+  $$(".fit-pill-btn").forEach((b) => b.classList.toggle("active", b.dataset.fit === activeKey));
+  const hint = $("#cropHint");
+  if (hint) {
+    hint.textContent =
+      crop.fitMode === "contain"
+        ? "Whole photo fitted with matte border · Zoom to reframe"
+        : "Drag to reposition · Scroll or slide to zoom";
+  }
+}
+
+function setFitSelection(key) {
+  if (key === "contain_white") {
+    crop.fitMode = "contain";
+    crop.matteColor = "white";
+  } else if (key === "contain_black") {
+    crop.fitMode = "contain";
+    crop.matteColor = "black";
+  } else {
+    crop.fitMode = "fill";
+    crop.matteColor = "white";
+  }
+  crop.offsetX = 0;
+  crop.offsetY = 0;
+  updateFitPillsUi();
+  if (crop.img) {
+    drawCropCanvas();
+    scheduleEinkPreview();
+  }
+}
+
+function rebuildRotatedSource() {
+  if (!crop.img) {
+    crop.rotatedCanvas = null;
+    return;
+  }
+  const deg = ((crop.rotateDeg % 360) + 360) % 360;
+  const swap = deg === 90 || deg === 270;
+  const c = document.createElement("canvas");
+  c.width = swap ? crop.img.naturalHeight || crop.img.height : crop.img.naturalWidth || crop.img.width;
+  c.height = swap ? crop.img.naturalWidth || crop.img.width : crop.img.naturalHeight || crop.img.height;
+  const ctx = c.getContext("2d");
+  ctx.translate(c.width / 2, c.height / 2);
+  ctx.rotate((deg * Math.PI) / 180);
+  ctx.drawImage(crop.img, -(crop.img.naturalWidth || crop.img.width) / 2, -(crop.img.naturalHeight || crop.img.height) / 2);
+  crop.rotatedCanvas = c;
+}
+
+function rotateCrop(deltaDeg) {
+  if (!crop.img) return;
+  crop.rotateDeg = (crop.rotateDeg + deltaDeg + 360) % 360;
+  crop.offsetX = 0;
+  crop.offsetY = 0;
+  rebuildRotatedSource();
+  drawCropCanvas();
+  scheduleEinkPreview();
+}
+
+function applySmartDefaultFit() {
+  const src = crop.rotatedCanvas || crop.img;
+  if (!src) return;
+  const srcIsPortrait = src.height > src.width;
+  const frameIsPortrait = crop.orientation === "portrait";
+  if (srcIsPortrait !== frameIsPortrait) {
+    crop.fitMode = "contain";
+    crop.matteColor = "white";
+  } else {
+    crop.fitMode = "fill";
+    crop.matteColor = "white";
+  }
+  updateFitPillsUi();
+}
+
+function openEditPhotoModal(photo) {
+  if (!photo || !canEditActiveFrame()) return;
+  resetCropStudio();
+  crop.editingPhoto = photo;
+  $("#uploadModalTitle").textContent = "Edit & reframe photo";
+  $("#uploadTargetsGroup")?.classList.add("hidden");
+  $("#pinImmediateLabel")?.classList.add("hidden");
+  $("#changeImageBtn")?.classList.add("hidden");
+  $("#captionInput").value = photo.caption || "";
+  setOrientation(photo.orientation || activeFrame()?.orientation || "landscape");
+  $("#uploadDropzone").classList.add("hidden");
+  $("#cropStudio").classList.remove("hidden");
+  $("#submitUploadBtn").disabled = true;
+  $("#submitUploadBtn").textContent = "Loading photo...";
+  $("#uploadModal").classList.remove("hidden");
+
+  const img = new Image();
+  img.crossOrigin = "same-origin";
+  img.onload = () => {
+    crop.img = img;
+    crop.rotateDeg = 0;
+    crop.zoom = 1.0;
+    crop.offsetX = 0;
+    crop.offsetY = 0;
+    $("#zoomSlider").value = "1";
+    rebuildRotatedSource();
+    applySmartDefaultFit();
+    $("#submitUploadBtn").disabled = false;
+    $("#submitUploadBtn").textContent = "Save changes";
+    drawCropCanvas();
+    renderEinkPreview();
+  };
+  img.onerror = () => {
+    toast("Could not load source photo for editing");
+    closeModal("uploadModal");
+  };
+  const sep = photo.original_url.includes("?") ? "&" : "?";
+  img.src = `${photo.original_url}${sep}t=${Date.now()}`;
 }
 
 function populateFrameCheckboxes() {
@@ -647,14 +789,19 @@ function handleSelectedFile(file) {
     const img = new Image();
     img.onload = () => {
       crop.file = file;
+      crop.editingPhoto = null;
       crop.img = img;
+      crop.rotateDeg = 0;
       crop.zoom = 1.0;
       crop.offsetX = 0;
       crop.offsetY = 0;
       $("#zoomSlider").value = "1";
+      rebuildRotatedSource();
+      applySmartDefaultFit();
       $("#uploadDropzone").classList.add("hidden");
       $("#cropStudio").classList.remove("hidden");
       $("#submitUploadBtn").disabled = false;
+      $("#submitUploadBtn").textContent = "Upload to frames";
       drawCropCanvas();
       renderEinkPreview();
     };
@@ -664,18 +811,20 @@ function handleSelectedFile(file) {
 }
 
 function computeCropRect() {
-  const img = crop.img;
+  const src = crop.rotatedCanvas || crop.img;
   const prof = activeDisplayProfile();
   const targetRatio = crop.orientation === "portrait" ? prof.height / prof.width : prof.width / prof.height;
-  const imgRatio = img.width / img.height;
+  const imgRatio = src.width / src.height;
 
-  // Base cover rectangle in normalized [0..1] image coordinates
+  // Base rectangle in normalized [0..1] rotated image coordinates
   let baseW = 1.0;
   let baseH = 1.0;
-  if (imgRatio > targetRatio) {
-    baseW = targetRatio / imgRatio;
-  } else {
-    baseH = imgRatio / targetRatio;
+  if (crop.fitMode !== "contain") {
+    if (imgRatio > targetRatio) {
+      baseW = targetRatio / imgRatio;
+    } else {
+      baseH = imgRatio / targetRatio;
+    }
   }
 
   const w = baseW / crop.zoom;
@@ -692,6 +841,34 @@ function computeCropRect() {
   return { x, y, w, h };
 }
 
+function drawFittedToCanvas(ctx, dstW, dstH, filterStr = "none") {
+  const src = crop.rotatedCanvas || crop.img;
+  if (!src) return;
+  const r = computeCropRect();
+  const sx = r.x * src.width;
+  const sy = r.y * src.height;
+  const sw = r.w * src.width;
+  const sh = r.h * src.height;
+
+  ctx.filter = "none";
+  if (crop.fitMode === "contain") {
+    ctx.fillStyle = crop.matteColor === "black" ? "#141414" : "#f2f0ea";
+    ctx.fillRect(0, 0, dstW, dstH);
+    const scale = Math.min(dstW / sw, dstH / sh);
+    const dw = Math.max(1, Math.round(sw * scale));
+    const dh = Math.max(1, Math.round(sh * scale));
+    const dx = Math.round((dstW - dw) / 2);
+    const dy = Math.round((dstH - dh) / 2);
+    ctx.filter = filterStr;
+    ctx.drawImage(src, sx, sy, sw, sh, dx, dy, dw, dh);
+  } else {
+    ctx.clearRect(0, 0, dstW, dstH);
+    ctx.filter = filterStr;
+    ctx.drawImage(src, sx, sy, sw, sh, 0, 0, dstW, dstH);
+  }
+  ctx.filter = "none";
+}
+
 function drawCropCanvas() {
   if (!crop.img) return;
   const prof = activeDisplayProfile();
@@ -705,19 +882,7 @@ function drawCropCanvas() {
   canvas.height = Math.round(rawH * scale);
 
   const ctx = canvas.getContext("2d");
-  const r = computeCropRect();
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(
-    crop.img,
-    r.x * crop.img.width,
-    r.y * crop.img.height,
-    r.w * crop.img.width,
-    r.h * crop.img.height,
-    0,
-    0,
-    canvas.width,
-    canvas.height
-  );
+  drawFittedToCanvas(ctx, canvas.width, canvas.height, "none");
 }
 
 function scheduleEinkPreview() {
@@ -742,21 +907,13 @@ function renderEinkPreview() {
   canvas.height = ph;
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
 
-  const r = computeCropRect();
   const sat = prof.supports_color ? crop.saturation : 0;
-  ctx.filter = `brightness(${crop.brightness}) contrast(${crop.contrast}) saturate(${sat})`;
-  ctx.drawImage(
-    crop.img,
-    r.x * crop.img.width,
-    r.y * crop.img.height,
-    r.w * crop.img.width,
-    r.h * crop.img.height,
-    0,
-    0,
+  drawFittedToCanvas(
+    ctx,
     pw,
-    ph
+    ph,
+    `brightness(${crop.brightness}) contrast(${crop.contrast}) saturate(${sat})`
   );
-  ctx.filter = "none";
 
   const imgData = ctx.getImageData(0, 0, pw, ph);
   const d = imgData.data;
@@ -826,6 +983,9 @@ async function submitBatchUpload() {
 
   const files = state.batchFiles;
   const orient = $("#batchOrientation").value;
+  const batchFitRaw = $("#batchFitMode")?.value || "auto";
+  const batchFitMode = batchFitRaw.startsWith("contain") ? "contain" : batchFitRaw;
+  const batchMatte = batchFitRaw === "contain_black" ? "black" : "white";
   const btn = $("#submitUploadBtn");
   btn.disabled = true;
   $("#batchProgressWrap").classList.remove("hidden");
@@ -843,6 +1003,9 @@ async function submitBatchUpload() {
       form.append("frame_ids", selectedIds.join(","));
       form.append("caption", file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").slice(0, 100));
       form.append("orientation", orient);
+      form.append("rotate_deg", "0");
+      form.append("fit_mode", batchFitMode);
+      form.append("matte_color", batchMatte);
       form.append("crop_x", "0");
       form.append("crop_y", "0");
       form.append("crop_w", "1");
@@ -868,6 +1031,44 @@ async function submitBatchUpload() {
 }
 
 async function submitUpload() {
+  if (crop.editingPhoto) {
+    if (!crop.img) return;
+    const p = crop.editingPhoto;
+    const btn = $("#submitUploadBtn");
+    btn.disabled = true;
+    btn.textContent = "Re-dithering...";
+    try {
+      const r = computeCropRect();
+      await api(`/api/frames/${p.frame_id}/photos/${p.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          caption: $("#captionInput").value.trim(),
+          orientation: crop.orientation,
+          rotate_deg: crop.rotateDeg,
+          fit_mode: crop.fitMode,
+          matte_color: crop.matteColor,
+          crop_x: Number(r.x.toFixed(6)),
+          crop_y: Number(r.y.toFixed(6)),
+          crop_w: Number(r.w.toFixed(6)),
+          crop_h: Number(r.h.toFixed(6)),
+          brightness: Number(crop.brightness.toFixed(2)),
+          contrast: Number(crop.contrast.toFixed(2)),
+          saturation: Number(crop.saturation.toFixed(2)),
+        }),
+      });
+      closeModal("uploadModal");
+      toast("Photo updated & re-dithered for e-ink!");
+      await loadPhotos(state.activeFrameId);
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Save changes";
+    }
+    return;
+  }
+
   if (state.batchFiles.length > 1) return submitBatchUpload();
   if (!crop.file || !crop.img) return;
   const selectedIds = $$("#frameCheckboxes input:checked").map((el) => el.value);
@@ -887,6 +1088,9 @@ async function submitUpload() {
     form.append("frame_ids", selectedIds.join(","));
     form.append("caption", $("#captionInput").value.trim());
     form.append("orientation", crop.orientation);
+    form.append("rotate_deg", String(crop.rotateDeg));
+    form.append("fit_mode", crop.fitMode);
+    form.append("matte_color", crop.matteColor);
     form.append("crop_x", r.x.toFixed(6));
     form.append("crop_y", r.y.toFixed(6));
     form.append("crop_w", r.w.toFixed(6));
@@ -2098,9 +2302,14 @@ function bindEvents() {
     if (e.dataTransfer?.files?.length) openUploadModal(e.dataTransfer.files);
   });
 
-  // Orientation toggles & sliders
+  // Orientation toggles, rotate, fit-mode pills & sliders
   $$(".pill-btn").forEach((btn) => {
     btn.addEventListener("click", () => setOrientation(btn.dataset.orient));
+  });
+  $("#rotateLeftBtn")?.addEventListener("click", () => rotateCrop(-90));
+  $("#rotateRightBtn")?.addEventListener("click", () => rotateCrop(90));
+  $$(".fit-pill-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setFitSelection(btn.dataset.fit));
   });
 
   $("#zoomSlider").addEventListener("input", (e) => {
@@ -2167,6 +2376,12 @@ function bindEvents() {
   $("#lbOrigBtn").addEventListener("click", () => {
     state.lightboxMode = "original";
     updateLightboxView();
+  });
+  $("#lbEditBtn")?.addEventListener("click", () => {
+    const p = state.lightboxPhoto;
+    if (!p) return;
+    closeModal("lightboxModal");
+    openEditPhotoModal(p);
   });
   $("#lbPinBtn").addEventListener("click", async () => {
     if (!state.lightboxPhoto) return;
