@@ -1694,7 +1694,14 @@ pub async fn api_admin_create_user(
     }
     if !body.circle_ids.is_empty() {
         let _ = state.db.set_user_circles(&user.id, &body.circle_ids);
+        if admin.id != "local-admin" && admin.social_enabled {
+            for cid in &body.circle_ids {
+                let _ = state.db.ensure_user_in_circle(&admin.id, cid);
+            }
+        }
     }
+    // Introduce newly pre-invited users to Friends with a pending welcome request from the inviter
+    let _ = state.db.seed_welcome_friend_request(&admin.id, &user.id);
     let full = state
         .db
         .list_users_with_memberships()

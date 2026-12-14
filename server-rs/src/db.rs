@@ -1175,10 +1175,16 @@ impl Database {
             )
             .map_err(|e| e.to_string())?;
             if user_id != "local-admin" {
+                // Clean ownership handoff: remove any prior owner/editor memberships so the
+                // adopting user starts with a 100% private frame.
+                conn.execute(
+                    "DELETE FROM frame_memberships WHERE frame_id = ?1",
+                    params![fid],
+                )
+                .map_err(|e| e.to_string())?;
                 conn.execute(
                     "INSERT INTO frame_memberships (frame_id, user_id, role, granted_by, created_at)
-                     VALUES (?1, ?2, 'owner', 'self-adoption', ?3)
-                     ON CONFLICT(frame_id, user_id) DO UPDATE SET role = 'owner'",
+                     VALUES (?1, ?2, 'owner', 'self-adoption', ?3)",
                     params![fid, user_id, now],
                 )
                 .map_err(|e| e.to_string())?;
@@ -3156,59 +3162,153 @@ impl Database {
         Ok(None)
     }
 
-    /// Atomically consume 1 use of an invite link and apply its Circle, Frame, and Social policy to the user.
-    pub fn consume_invite_for_user(&self, invite_id: &str, user_id: &str) -> Result<bool, String> {
+    pub fn ensure_user_in_circle(&self, user_id: &str, circle_id: &str) -> Result<(), String> {
+        if user_id == "local-admin" || circle_id.trim().is_empty() {
+            return Ok(());
+        }
         let now = utc_now_iso();
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let row: Option<(Option<String>, Option<String>, String, i64, Option<String>)> = conn
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO user_circles (user_id, circle_id, created_at) VALUES (?1, ?2, ?3)",
+            params![user_id, circle_id, now],
+        );
+        Ok(())
+    }
+
+    /// Seed a pending welcome friend request from an inviting Admin to a newly invited user,
+    /// provided both accounts are real, active, social-enabled, and have no existing friendship row.
+    pub fn seed_welcome_friend_request(
+        &self,
+        inviter_id: &str,
+        invitee_id: &str,
+    ) -> Result<bool, String> {
+        if inviter_id == "local-admin" || invitee_id == "local-admin" || inviter_id == invitee_id {
+            return Ok(false);
+        }
+        let now = utc_now_iso();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let inviter_ok: Option<i64> = conn
             .query_row(
-                "SELECT circle_id, frame_id, frame_role, social_enabled, expires_at
-                 FROM invite_links WHERE id = ?1 AND use_count < max_uses",
-                params![invite_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                "SELECT social_enabled FROM users WHERE id = ?1 AND is_active = 1",
+                params![inviter_id],
+                |r| r.get(0),
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let Some((circle_id, frame_id, frame_role, social_enabled, expires_at)) = row else {
-            return Ok(false);
-        };
-        if let Some(ref exp) = expires_at {
-            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(exp) {
-                if dt.with_timezone(&Utc) <= Utc::now() {
-                    return Ok(false);
-                }
-            }
-        }
-        let updated = conn
-            .execute(
-                "UPDATE invite_links SET use_count = use_count + 1 WHERE id = ?1 AND use_count < max_uses",
-                params![invite_id],
+        let invitee_ok: Option<i64> = conn
+            .query_row(
+                "SELECT social_enabled FROM users WHERE id = ?1 AND is_active = 1",
+                params![invitee_id],
+                |r| r.get(0),
             )
+            .optional()
             .map_err(|e| e.to_string())?;
-        if updated == 0 {
+        if inviter_ok.unwrap_or(0) == 0 || invitee_ok.unwrap_or(0) == 0 {
             return Ok(false);
         }
-
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM friendships
+                 WHERE (requester_id = ?1 AND addressee_id = ?2)
+                    OR (requester_id = ?2 AND addressee_id = ?1)",
+                params![inviter_id, invitee_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if existing.is_some() {
+            return Ok(false);
+        }
+        let fid = Uuid::new_v4().to_string();
         conn.execute(
-            "UPDATE users SET social_enabled = ?1 WHERE id = ?2",
-            params![social_enabled, user_id],
+            "INSERT INTO friendships (id, requester_id, addressee_id, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'pending', ?4, ?5)",
+            params![fid, inviter_id, invitee_id, now, now],
         )
         .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
 
-        if let Some(cid) = circle_id {
-            let _ = conn.execute(
-                "INSERT OR IGNORE INTO user_circles (user_id, circle_id, created_at) VALUES (?1, ?2, ?3)",
-                params![user_id, cid, now],
-            );
-        }
-        if let Some(fid) = frame_id {
-            let r = if frame_role == "viewer" { "viewer" } else { "editor" };
-            let _ = conn.execute(
-                "INSERT INTO frame_memberships (frame_id, user_id, role, granted_by, created_at)
-                 VALUES (?1, ?2, ?3, 'invite-link', ?4)
-                 ON CONFLICT(frame_id, user_id) DO UPDATE SET role = excluded.role",
-                params![fid, user_id, r, now],
-            );
+    /// Atomically consume 1 use of an invite link and apply its Circle, Frame, and Social policy to the user.
+    pub fn consume_invite_for_user(&self, invite_id: &str, user_id: &str) -> Result<bool, String> {
+        let now = utc_now_iso();
+        let (circle_id_out, social_on, inviter_id_opt): (Option<String>, bool, Option<String>) = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let row: Option<(Option<String>, Option<String>, String, i64, Option<String>, String)> = conn
+                .query_row(
+                    "SELECT circle_id, frame_id, frame_role, social_enabled, expires_at, COALESCE(created_by, '')
+                     FROM invite_links WHERE id = ?1 AND use_count < max_uses",
+                    params![invite_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some((circle_id, frame_id, frame_role, social_enabled, expires_at, created_by)) = row else {
+                return Ok(false);
+            };
+            if let Some(ref exp) = expires_at {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(exp) {
+                    if dt.with_timezone(&Utc) <= Utc::now() {
+                        return Ok(false);
+                    }
+                }
+            }
+            let updated = conn
+                .execute(
+                    "UPDATE invite_links SET use_count = use_count + 1 WHERE id = ?1 AND use_count < max_uses",
+                    params![invite_id],
+                )
+                .map_err(|e| e.to_string())?;
+            if updated == 0 {
+                return Ok(false);
+            }
+
+            conn.execute(
+                "UPDATE users SET social_enabled = ?1 WHERE id = ?2",
+                params![social_enabled, user_id],
+            )
+            .map_err(|e| e.to_string())?;
+
+            if let Some(ref cid) = circle_id {
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO user_circles (user_id, circle_id, created_at) VALUES (?1, ?2, ?3)",
+                    params![user_id, cid, now],
+                );
+            }
+            if let Some(fid) = frame_id {
+                let r = if frame_role == "viewer" { "viewer" } else { "editor" };
+                let _ = conn.execute(
+                    "INSERT INTO frame_memberships (frame_id, user_id, role, granted_by, created_at)
+                     VALUES (?1, ?2, ?3, 'invite-link', ?4)
+                     ON CONFLICT(frame_id, user_id) DO UPDATE SET role = excluded.role",
+                    params![fid, user_id, r, now],
+                );
+            }
+
+            let inviter_id: Option<String> = if !created_by.trim().is_empty() {
+                conn.query_row(
+                    "SELECT id FROM users WHERE lower(email) = lower(?1) AND is_active = 1",
+                    params![created_by.trim()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            (circle_id, social_enabled != 0, inviter_id)
+        };
+
+        if social_on {
+            if let Some(inv_id) = inviter_id_opt {
+                if inv_id != user_id {
+                    if let Some(ref cid) = circle_id_out {
+                        let _ = self.ensure_user_in_circle(&inv_id, cid);
+                    }
+                    let _ = self.seed_welcome_friend_request(&inv_id, user_id);
+                }
+            }
         }
         Ok(true)
     }
