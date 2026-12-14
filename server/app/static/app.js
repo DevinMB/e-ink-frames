@@ -2781,7 +2781,6 @@ function bindEvents() {
     $("#adoptModal").classList.remove("hidden");
     setTimeout(() => $("#adoptCodeInput")?.focus(), 50);
   });
-  $("#openMetricsBtn")?.addEventListener("click", () => openAdminConsole("metrics"));
   $("#openAdminBtn").addEventListener("click", () => openAdminConsole("fleet"));
   $("#obsRefreshBtn")?.addEventListener("click", () => refreshObservabilityMetrics(false));
   $("#obsAutoRefresh")?.addEventListener("change", syncMetricsAutoRefresh);
