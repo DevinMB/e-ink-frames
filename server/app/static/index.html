@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=19" />
+  <link rel="stylesheet" href="/static/styles.css?v=21" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -40,6 +40,10 @@
       </div>
 
       <div class="sidebar-section">
+        <button class="home-nav-btn active" id="navHomeBtn" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/></svg>
+          <span>Home</span>
+        </button>
         <div class="sidebar-label-row">
           <span class="sidebar-label">Frames</span>
           <div class="sidebar-mini-actions">
@@ -112,8 +116,55 @@
         </div>
       </div>
 
+      <!-- Home Hub ("Your Wall": Frames Grid + Friends' Boards + Pending Requests) -->
+      <section class="home-view hidden" id="homeView">
+        <header class="home-header">
+          <div>
+            <h1 class="stage-title">Home</h1>
+            <p class="home-sub" id="homeSummarySub">Your frames &amp; boards</p>
+          </div>
+          <div class="home-header-actions">
+            <button class="btn-secondary btn-sm" id="homeAdoptBtn" type="button">Adopt frame</button>
+            <button class="btn-secondary btn-sm admin-only hidden" id="homeNewFrameBtn" type="button">+ New frame</button>
+          </div>
+        </header>
+
+        <section class="home-requests hidden" id="homeRequestsSection">
+          <div class="home-section-head">
+            <h2 class="home-section-title">Friend requests</h2>
+          </div>
+          <div class="home-requests-list" id="homeRequestsList"></div>
+        </section>
+
+        <section class="home-section">
+          <div class="home-section-head">
+            <h2 class="home-section-title">Your Frames</h2>
+          </div>
+          <div class="home-frames-grid" id="homeFramesGrid"></div>
+          <div class="empty-state hidden" id="homeEmptyFrames">
+            <h2 class="empty-heading" id="homeEmptyHeading">No frames yet</h2>
+            <p class="empty-copy" id="homeEmptyCopy">Adopt a frame using its 6-character claim code or create a new frame to start sharing photos.</p>
+            <button class="btn-primary-pill" id="homeEmptyActionBtn" type="button">Adopt a frame</button>
+          </div>
+        </section>
+
+        <section class="home-section hidden" id="homeFriendsSection">
+          <div class="home-section-head">
+            <h2 class="home-section-title">Friends' Boards</h2>
+            <button class="link-btn" id="homeManageFriendsBtn" type="button">Manage friends</button>
+          </div>
+          <div class="home-friends-grid" id="homeFriendsGrid"></div>
+        </section>
+      </section>
+
+      <!-- Single Frame Gallery View -->
+      <div class="frame-view" id="frameView">
       <header class="stage-header">
         <div class="stage-title-block">
+          <button class="back-home-btn hidden" id="backToHomeBtn" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+            <span>All frames</span>
+          </button>
           <div class="stage-kicker-row">
             <span class="stage-kicker" id="frameSubtitle">Loading frame...</span>
             <span class="display-badge hidden" id="frameDisplayBadge">7.3" Spectra 6</span>
@@ -177,6 +228,7 @@
 
       <!-- Photo Grid -->
       <section class="photo-grid" id="photoGrid"></section>
+      </div>
     </main>
   </div>
 
@@ -1043,6 +1095,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=19"></script>
+  <script src="/static/app.js?v=21"></script>
 </body>
 </html>

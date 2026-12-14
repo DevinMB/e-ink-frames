@@ -144,6 +144,9 @@ pub struct FrameRow {
     pub cover_preview_rel: Option<String>,
     pub member_count: i64,
     pub user_role: Option<String>,
+    pub note_count: i64,
+    pub latest_note_body: Option<String>,
+    pub latest_note_author: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -231,6 +234,9 @@ pub struct FriendFrameBrief {
     pub id: String,
     pub name: String,
     pub slug: String,
+    pub note_count: i64,
+    pub latest_note_body: Option<String>,
+    pub latest_note_author: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -397,6 +403,21 @@ fn map_frame_row(row: &Row<'_>, with_stats: bool) -> rusqlite::Result<FrameRow> 
         },
         user_role: if with_stats {
             row.get("user_role").ok().flatten()
+        } else {
+            None
+        },
+        note_count: if with_stats {
+            row.get::<_, Option<i64>>("note_count").ok().flatten().unwrap_or(0)
+        } else {
+            0
+        },
+        latest_note_body: if with_stats {
+            row.get("latest_note_body").ok().flatten()
+        } else {
+            None
+        },
+        latest_note_author: if with_stats {
+            row.get("latest_note_author").ok().flatten()
         } else {
             None
         },
@@ -775,6 +796,9 @@ impl Database {
                            COALESCE(s.total_gz_bytes, 0) AS total_gz_bytes,
                            (SELECT p.preview_rel FROM photos p WHERE p.frame_id = f.id ORDER BY p.created_at DESC LIMIT 1) AS cover_preview_rel,
                            (SELECT COUNT(*) FROM frame_memberships fm WHERE fm.frame_id = f.id) AS member_count,
+                           (SELECT COUNT(*) FROM frame_notes fn WHERE fn.frame_id = f.id) AS note_count,
+                           (SELECT fn.body FROM frame_notes fn WHERE fn.frame_id = f.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_body,
+                           (SELECT fn.author_name FROM frame_notes fn WHERE fn.frame_id = f.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_author,
                            'admin' AS user_role
                     FROM frames f
                     LEFT JOIN (
@@ -800,6 +824,9 @@ impl Database {
                            COALESCE(s.total_gz_bytes, 0) AS total_gz_bytes,
                            (SELECT p.preview_rel FROM photos p WHERE p.frame_id = f.id ORDER BY p.created_at DESC LIMIT 1) AS cover_preview_rel,
                            (SELECT COUNT(*) FROM frame_memberships fm2 WHERE fm2.frame_id = f.id) AS member_count,
+                           (SELECT COUNT(*) FROM frame_notes fn WHERE fn.frame_id = f.id) AS note_count,
+                           (SELECT fn.body FROM frame_notes fn WHERE fn.frame_id = f.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_body,
+                           (SELECT fn.author_name FROM frame_notes fn WHERE fn.frame_id = f.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_author,
                            fm.role AS user_role
                     FROM frames f
                     INNER JOIN frame_memberships fm ON fm.frame_id = f.id AND fm.user_id = ?1
@@ -2295,7 +2322,10 @@ impl Database {
             if status == "accepted" {
                 let mut fstmt = conn
                     .prepare(
-                        "SELECT fr.id, fr.name, fr.slug
+                        "SELECT fr.id, fr.name, fr.slug,
+                                (SELECT COUNT(*) FROM frame_notes fn WHERE fn.frame_id = fr.id) AS note_count,
+                                (SELECT fn.body FROM frame_notes fn WHERE fn.frame_id = fr.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_body,
+                                (SELECT fn.author_name FROM frame_notes fn WHERE fn.frame_id = fr.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_author
                          FROM frame_memberships fm
                          INNER JOIN frames fr ON fr.id = fm.frame_id
                          WHERE fm.user_id = ?1 AND fm.role = 'editor' AND fr.allow_friend_notes = 1 AND fr.is_nsfw = 0
@@ -2308,6 +2338,9 @@ impl Database {
                             id: r.get(0)?,
                             name: r.get(1)?,
                             slug: r.get(2)?,
+                            note_count: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                            latest_note_body: r.get(4)?,
+                            latest_note_author: r.get(5)?,
                         })
                     })
                     .map_err(|e| e.to_string())?
