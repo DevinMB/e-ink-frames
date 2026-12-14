@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=24" />
+  <link rel="stylesheet" href="/static/styles.css?v=25" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -1058,6 +1058,18 @@
 
         <section id="adminTabFleet" class="admin-panel">
           <div class="admin-kpis" id="adminKpis"></div>
+          <div class="admin-filter-bar">
+            <input type="search" id="adminFleetSearch" class="admin-filter-input" placeholder="Search frames by name, location, or claim code..." aria-label="Search fleet frames" />
+            <select id="adminFleetStatusFilter" class="admin-filter-select" aria-label="Filter frames by status">
+              <option value="all">All statuses</option>
+              <option value="online">Online</option>
+              <option value="low_battery">Low battery</option>
+              <option value="adoptable">Adoptable</option>
+              <option value="unpaired">Unpaired</option>
+              <option value="nsfw">NSFW (18+)</option>
+            </select>
+            <span class="admin-filter-count" id="adminFleetCount"></span>
+          </div>
           <div class="admin-table-wrap mobile-cards-wrap">
             <table class="admin-table mobile-cards">
               <thead>
@@ -1087,6 +1099,14 @@
             </select>
             <button class="btn-primary-pill btn-sm" type="submit">Add / Pre-invite</button>
           </form>
+          <div class="admin-filter-bar">
+            <input type="search" id="adminUserSearch" class="admin-filter-input" placeholder="Filter users by name, email, or frame..." aria-label="Search users" />
+            <select id="adminUserCircleFilter" class="admin-filter-select" aria-label="Filter users by Privacy Circle">
+              <option value="all">All Circles</option>
+              <option value="none">No Circle</option>
+            </select>
+            <span class="admin-filter-count" id="adminUsersCount"></span>
+          </div>
           <div id="adminUsersList" class="admin-users-list"></div>
         </section>
 
@@ -1228,6 +1248,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=24"></script>
+  <script src="/static/app.js?v=25"></script>
 </body>
 </html>
