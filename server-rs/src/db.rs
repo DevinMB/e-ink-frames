@@ -77,6 +77,31 @@ pub struct ObservabilityDbStats {
     pub frame_health: Vec<FrameHealthRow>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct DiaryStatus {
+    pub on: bool,
+    pub started: Option<f64>,
+    pub until: Option<f64>,
+    pub forget_at: Option<f64>,
+    pub entries: i64,
+    pub notes: i64,
+    pub errors: i64,
+    pub token: bool,
+    pub days: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DiaryEntry {
+    pub id: i64,
+    pub at: f64,
+    pub kind: String,
+    pub page: String,
+    pub name: String,
+    pub outcome: String,
+    pub ms: Option<i64>,
+    pub detail: String,
+}
+
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
@@ -595,6 +620,25 @@ impl Database {
                 ON telemetry_history(frame_id, recorded_at DESC);
             CREATE INDEX IF NOT EXISTS idx_telemetry_time
                 ON telemetry_history(recorded_at DESC);
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS usage_diary (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                at REAL NOT NULL,
+                kind TEXT NOT NULL,
+                page TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL DEFAULT '',
+                outcome TEXT NOT NULL DEFAULT '',
+                ms INTEGER,
+                detail TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_usage_diary_at
+                ON usage_diary(at DESC);
             "#,
         )
         .map_err(|e| format!("Schema init error: {e}"))?;
@@ -2831,6 +2875,287 @@ impl Database {
             daily_activity_7d,
             frame_health,
         })
+    }
+
+    // ---------- Usage Diary (Argus-style admin field diary, off by default) ----------
+
+    pub const DIARY_DEFAULT_DAYS: i64 = 21;
+    pub const DIARY_KEEP_DAYS: i64 = 30;
+    pub const DIARY_MAX_ROWS: i64 = 100_000;
+    pub const DIARY_TOKEN_PREFIX: &'static str = "fhdy_";
+
+    fn setting_get_conn(conn: &Connection, key: &str) -> Option<String> {
+        conn.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    fn setting_set_conn(conn: &Connection, key: &str, value: Option<&str>) -> Result<(), String> {
+        match value {
+            Some(v) => {
+                conn.execute(
+                    "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, v],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            None => {
+                conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn now_unix_f64() -> f64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0)
+    }
+
+    fn diary_expire_conn(conn: &Connection, now: f64) {
+        let until = Self::setting_get_conn(conn, "usage.until")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        if until > 0.0 && now > until + (Self::DIARY_KEEP_DAYS as f64) * 86400.0 {
+            let _ = conn.execute("DELETE FROM usage_diary", []);
+            let _ = Self::setting_set_conn(conn, "usage.token_hash", None);
+            let _ = Self::setting_set_conn(conn, "usage.until", None);
+            let _ = Self::setting_set_conn(conn, "usage.started", None);
+        }
+    }
+
+    pub fn diary_until_secs(&self) -> i64 {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::setting_get_conn(&conn, "usage.until")
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|v| v as i64)
+            .unwrap_or(0)
+    }
+
+    pub fn diary_status(&self) -> Result<DiaryStatus, String> {
+        let now = Self::now_unix_f64();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::diary_expire_conn(&conn, now);
+
+        let started = Self::setting_get_conn(&conn, "usage.started").and_then(|s| s.parse::<f64>().ok());
+        let until = Self::setting_get_conn(&conn, "usage.until").and_then(|s| s.parse::<f64>().ok());
+        let on = until.map(|u| now < u).unwrap_or(false);
+        let forget_at = until.map(|u| u + (Self::DIARY_KEEP_DAYS as f64) * 86400.0);
+        let token = Self::setting_get_conn(&conn, "usage.token_hash").is_some();
+
+        let entries: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_diary", [], |r| r.get(0))
+            .unwrap_or(0);
+        let notes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_diary WHERE kind = 'note'", [], |r| r.get(0))
+            .unwrap_or(0);
+        let errors: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM usage_diary WHERE kind = 'error' OR (kind = 'action' AND CAST(outcome AS INTEGER) >= 400)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        Ok(DiaryStatus {
+            on,
+            started,
+            until,
+            forget_at,
+            entries,
+            notes,
+            errors,
+            token,
+            days: Self::DIARY_DEFAULT_DAYS,
+        })
+    }
+
+    pub fn diary_start(&self, days: i64) -> Result<DiaryStatus, String> {
+        let now = Self::now_unix_f64();
+        let clamped_days = days.clamp(1, 90);
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_until = Self::setting_get_conn(&conn, "usage.until")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            if now >= prev_until {
+                Self::setting_set_conn(&conn, "usage.started", Some(&format!("{now:.3}")))?;
+            }
+            let new_until = now + (clamped_days as f64) * 86400.0;
+            Self::setting_set_conn(&conn, "usage.until", Some(&format!("{new_until:.3}")))?;
+        }
+        self.diary_status()
+    }
+
+    pub fn diary_stop(&self) -> Result<DiaryStatus, String> {
+        let now = Self::now_unix_f64();
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_until = Self::setting_get_conn(&conn, "usage.until")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            if now < prev_until {
+                Self::setting_set_conn(&conn, "usage.until", Some(&format!("{now:.3}")))?;
+            }
+        }
+        self.diary_status()
+    }
+
+    pub fn diary_forget(&self) -> Result<DiaryStatus, String> {
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute("DELETE FROM usage_diary", [])
+                .map_err(|e| e.to_string())?;
+            Self::setting_set_conn(&conn, "usage.token_hash", None)?;
+        }
+        self.diary_status()
+    }
+
+    pub fn diary_new_token(&self) -> Result<String, String> {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+        let mut raw = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw);
+        let tok = format!(
+            "{}{}",
+            Self::DIARY_TOKEN_PREFIX,
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+        );
+        let hash = hex::encode(Sha256::digest(tok.as_bytes()));
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::setting_set_conn(&conn, "usage.token_hash", Some(&hash))?;
+        Ok(tok)
+    }
+
+    pub fn diary_token_ok(&self, auth_header: &str) -> bool {
+        use sha2::{Digest, Sha256};
+        let Some(tok) = auth_header.strip_prefix("Bearer ").map(|s| s.trim()) else {
+            return false;
+        };
+        if !tok.starts_with(Self::DIARY_TOKEN_PREFIX) {
+            return false;
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(stored) = Self::setting_get_conn(&conn, "usage.token_hash") else {
+            return false;
+        };
+        let cand = hex::encode(Sha256::digest(tok.as_bytes()));
+        crypto::constant_time_eq(cand.as_bytes(), stored.as_bytes())
+    }
+
+    pub fn diary_record(
+        &self,
+        kind: &str,
+        page: &str,
+        name: &str,
+        outcome: &str,
+        ms: Option<i64>,
+        detail: &str,
+    ) -> Result<bool, String> {
+        if !matches!(kind, "page" | "action" | "error" | "note" | "alert") {
+            return Ok(false);
+        }
+        let now = Self::now_unix_f64();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let until = Self::setting_get_conn(&conn, "usage.until")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        if now >= until {
+            return Ok(false);
+        }
+        let p: String = page.chars().take(200).collect();
+        let n: String = name.chars().take(200).collect();
+        let o: String = outcome.chars().take(40).collect();
+        let d: String = detail.chars().take(2000).collect();
+        let clamped_ms = ms.map(|v| v.clamp(0, 86_400_000));
+        conn.execute(
+            "INSERT INTO usage_diary (at, kind, page, name, outcome, ms, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![now, kind, p, n, o, clamped_ms, d],
+        )
+        .map_err(|e| e.to_string())?;
+        let _ = conn.execute(
+            "DELETE FROM usage_diary WHERE id <= (SELECT MAX(id) FROM usage_diary) - ?1",
+            params![Self::DIARY_MAX_ROWS],
+        );
+        Ok(true)
+    }
+
+    pub fn diary_entries(
+        &self,
+        since: f64,
+        limit: i64,
+        kind: Option<&str>,
+    ) -> Result<Vec<DiaryEntry>, String> {
+        let now = Self::now_unix_f64();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::diary_expire_conn(&conn, now);
+        let lim = limit.clamp(1, 20_000);
+        let mut out = Vec::new();
+        if let Some(k) = kind.filter(|s| matches!(*s, "page" | "action" | "error" | "note" | "alert")) {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, at, kind, page, name, outcome, ms, detail
+                     FROM usage_diary
+                     WHERE at > ?1 AND kind = ?2
+                     ORDER BY at DESC, id DESC
+                     LIMIT ?3",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![since, k, lim], |r| {
+                    Ok(DiaryEntry {
+                        id: r.get(0)?,
+                        at: r.get(1)?,
+                        kind: r.get(2)?,
+                        page: r.get(3)?,
+                        name: r.get(4)?,
+                        outcome: r.get(5)?,
+                        ms: r.get(6)?,
+                        detail: r.get(7)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows.flatten() {
+                out.push(r);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, at, kind, page, name, outcome, ms, detail
+                     FROM usage_diary
+                     WHERE at > ?1
+                     ORDER BY at DESC, id DESC
+                     LIMIT ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![since, lim], |r| {
+                    Ok(DiaryEntry {
+                        id: r.get(0)?,
+                        at: r.get(1)?,
+                        kind: r.get(2)?,
+                        page: r.get(3)?,
+                        name: r.get(4)?,
+                        outcome: r.get(5)?,
+                        ms: r.get(6)?,
+                        detail: r.get(7)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows.flatten() {
+                out.push(r);
+            }
+        }
+        Ok(out)
     }
 }
 

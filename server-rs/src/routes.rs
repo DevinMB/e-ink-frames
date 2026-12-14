@@ -1168,6 +1168,147 @@ pub async fn serve_prometheus_metrics(
         .into_response())
 }
 
+// ---------- Usage Diary (Argus-style Admin-only Action & UX Field Diary) ----------
+
+#[derive(Deserialize)]
+pub struct UsageToggleIn {
+    pub on: bool,
+    pub days: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub struct UsageEventIn {
+    pub kind: String,
+    #[serde(default)]
+    pub page: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub outcome: String,
+    pub ms: Option<i64>,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Deserialize)]
+pub struct UsageEventsBatchIn {
+    pub events: Vec<UsageEventIn>,
+}
+
+#[derive(Deserialize)]
+pub struct UsageEventsQuery {
+    pub since: Option<f64>,
+    pub limit: Option<i64>,
+    pub kind: Option<String>,
+}
+
+pub async fn api_usage_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let status = state.db.diary_status().map_err(db_err)?;
+    state.sync_diary_until();
+    Ok(Json(serde_json::to_value(status).unwrap_or(json!({}))))
+}
+
+pub async fn api_usage_put(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<UsageToggleIn>,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let status = if body.on {
+        state
+            .db
+            .diary_start(body.days.unwrap_or(crate::db::Database::DIARY_DEFAULT_DAYS))
+            .map_err(db_err)?
+    } else {
+        state.db.diary_stop().map_err(db_err)?
+    };
+    state.sync_diary_until();
+    Ok(Json(serde_json::to_value(status).unwrap_or(json!({}))))
+}
+
+pub async fn api_usage_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let status = state.db.diary_forget().map_err(db_err)?;
+    state.sync_diary_until();
+    Ok(Json(serde_json::to_value(status).unwrap_or(json!({}))))
+}
+
+pub async fn api_usage_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let token = state.db.diary_new_token().map_err(db_err)?;
+    let base = auth::request_base_url(&headers, &state.cfg);
+    Ok(Json(json!({
+        "token": token,
+        "events_url": format!("{base}/api/usage/events"),
+    })))
+}
+
+pub async fn api_usage_post_events(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<UsageEventsBatchIn>,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if !state.diary_is_on() {
+        return Ok(Json(json!({ "recorded": 0, "on": false })));
+    }
+    let mut recorded = 0usize;
+    for ev in body.events.into_iter().take(50) {
+        // Browser only writes page, error, or note (server writes action)
+        if !matches!(ev.kind.as_str(), "page" | "error" | "note") {
+            continue;
+        }
+        if state
+            .db
+            .diary_record(&ev.kind, &ev.page, &ev.name, &ev.outcome, ev.ms, &ev.detail)
+            .unwrap_or(false)
+        {
+            recorded += 1;
+        }
+    }
+    Ok(Json(json!({ "recorded": recorded, "on": true })))
+}
+
+/// Read-only diary feed: accessible via Admin session OR a scoped `Authorization: Bearer fhdy_...` read token.
+pub async fn api_usage_get_events(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UsageEventsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let token_ok = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|h| state.db.diary_token_ok(h))
+        .unwrap_or(false);
+    if !token_ok {
+        let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    }
+    let status = state.db.diary_status().map_err(db_err)?;
+    let entries = state
+        .db
+        .diary_entries(
+            q.since.unwrap_or(0.0).max(0.0),
+            q.limit.unwrap_or(500),
+            q.kind.as_deref(),
+        )
+        .map_err(db_err)?;
+    Ok(Json(json!({
+        "generated_at": crate::db::utc_now_iso(),
+        "status": status,
+        "events": entries,
+    })))
+}
+
 #[derive(Deserialize)]
 pub struct InviteCreateIn {
     #[serde(default)]
@@ -2401,6 +2542,16 @@ pub async fn device_firmware_ota(
             .ok_or_else(|| err(StatusCode::NOT_FOUND, "OTA firmware binary unavailable"))?;
     let bytes = fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "OTA binary missing"))?;
     state.metrics.record_device_ota(&frame.slug, &board);
+    if state.diary_is_on() {
+        let _ = state.db.diary_record(
+            "alert",
+            &format!("device:{}", frame.slug),
+            "ota_download",
+            "sent",
+            None,
+            &format!("Served firmware v{ver} ({board})"),
+        );
+    }
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
@@ -2465,7 +2616,27 @@ pub async fn device_telemetry(
         let thresh = state.cfg.low_battery_threshold;
         if pct >= thresh + 10 && fr.low_battery_alerted_at.is_some() {
             let _ = state.db.set_low_battery_alerted(&fr.id, None);
+            if state.diary_is_on() {
+                let _ = state.db.diary_record(
+                    "alert",
+                    &format!("device:{}", fr.slug),
+                    "low_battery",
+                    "resolved",
+                    None,
+                    &format!("{} recharged to {pct}%", fr.name),
+                );
+            }
         } else if pct <= thresh && fr.low_battery_alerted_at.is_none() {
+            if state.diary_is_on() {
+                let _ = state.db.diary_record(
+                    "alert",
+                    &format!("device:{}", fr.slug),
+                    "low_battery",
+                    "triggered",
+                    None,
+                    &format!("{} dropped to {pct}%", fr.name),
+                );
+            }
             let webhook = state.cfg.low_battery_webhook_url.clone();
             if !webhook.is_empty() {
                 let payload = json!({

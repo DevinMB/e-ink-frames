@@ -12,6 +12,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::middleware;
 use axum::routing::{delete, get, head, patch, post, put};
 use axum::Router;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use crate::config::{AppConfig, MAX_UPLOAD_BYTES};
@@ -24,19 +25,39 @@ pub struct AppState {
     pub db: Database,
     pub limiter: RateLimiter,
     pub metrics: MetricsCollector,
+    pub diary_until_secs: AtomicI64,
     pub disable_rate_limit: bool,
 }
 
 impl AppState {
     pub fn new(cfg: AppConfig) -> Result<Arc<Self>, String> {
         let db = Database::open(&cfg)?;
+        let until = db.diary_until_secs();
         Ok(Arc::new(Self {
             cfg,
             db,
             limiter: RateLimiter::new(),
             metrics: MetricsCollector::new(),
+            diary_until_secs: AtomicI64::new(until),
             disable_rate_limit: false,
         }))
+    }
+
+    pub fn diary_is_on(&self) -> bool {
+        let until = self.diary_until_secs.load(Ordering::Relaxed);
+        if until <= 0 {
+            return false;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        now < until
+    }
+
+    pub fn sync_diary_until(&self) {
+        self.diary_until_secs
+            .store(self.db.diary_until_secs(), Ordering::Relaxed);
     }
 }
 
@@ -77,9 +98,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(routes::api_list_wifi_presets).post(routes::api_create_wifi_preset),
         )
         .route("/api/wifi/presets/:preset_id", delete(routes::api_delete_wifi_preset))
-        // Admin Console
+        // Admin Console & Usage Diary
         .route("/api/admin/overview", get(routes::api_admin_overview))
         .route("/api/admin/metrics", get(routes::api_admin_metrics))
+        .route(
+            "/api/usage",
+            get(routes::api_usage_get)
+                .put(routes::api_usage_put)
+                .delete(routes::api_usage_delete),
+        )
+        .route("/api/usage/token", post(routes::api_usage_token))
+        .route(
+            "/api/usage/events",
+            get(routes::api_usage_get_events).post(routes::api_usage_post_events),
+        )
         .route(
             "/api/admin/invites",
             get(routes::api_admin_list_invites).post(routes::api_admin_create_invite),
@@ -768,8 +800,153 @@ pub async fn run_self_tests() -> Result<(), String> {
     assert!(prom_txt.contains("framehub_http_requests_total"));
     assert!(prom_txt.contains("framehub_frame_battery_pct"));
 
+    // 15. Usage Diary (Argus-style Admin-only field diary + scoped fhdy_ read token)
+    // Non-admin & unauthenticated MUST be blocked from /api/usage and /api/usage/events
+    let (st, _, _) = send(&app, Request::builder().uri("/api/usage").body(Body::empty()).unwrap()).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .uri("/api/usage")
+            .header(header::COOKIE, &buddy1_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Off by default; Admin turns it on for 21 days
+    let (st, _, ub) = send(
+        &app,
+        Request::builder()
+            .uri("/api/usage")
+            .header(header::COOKIE, &admin_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let uj: Value = serde_json::from_slice(&ub).unwrap();
+    assert_eq!(uj["on"], false);
+
+    let (st, _, ub2) = send(
+        &app,
+        Request::builder()
+            .method(Method::PUT)
+            .uri("/api/usage")
+            .header(header::COOKIE, &admin_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "on": true, "days": 21 }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let uj2: Value = serde_json::from_slice(&ub2).unwrap();
+    assert_eq!(uj2["on"], true);
+
+    // Trigger a mutating API call (auto-recorded as 'action') + post a browser 'note' & 'error'
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/admin/circles")
+            .header(header::COOKIE, &admin_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "name": "DiaryTestCircle" }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/usage/events")
+            .header(header::COOKIE, &admin_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "events": [
+                        { "kind": "note", "page": "gallery:travel-frame", "name": "390x844", "detail": "Button felt cramped on mobile" },
+                        { "kind": "error", "page": "modal:upload", "detail": "Upload timed out" }
+                    ]
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Generate scoped read-only Bearer token and read ONLY /api/usage/events (cannot read /api/admin/overview!)
+    let (st, _, tb) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/usage/token")
+            .header(header::COOKIE, &admin_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tj: Value = serde_json::from_slice(&tb).unwrap();
+    let diary_tok = tj["token"].as_str().unwrap().to_string();
+    assert!(diary_tok.starts_with("fhdy_"));
+
+    let (st, _, eb) = send(
+        &app,
+        Request::builder()
+            .uri("/api/usage/events")
+            .header(header::AUTHORIZATION, format!("Bearer {diary_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ej2: Value = serde_json::from_slice(&eb).unwrap();
+    let evs = ej2["events"].as_array().unwrap();
+    assert!(evs.iter().any(|e| e["kind"] == "note" && e["detail"] == "Button felt cramped on mobile"));
+    assert!(evs.iter().any(|e| e["kind"] == "action"));
+
+    // Read token MUST NOT grant access to admin endpoints
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .uri("/api/admin/overview")
+            .header(header::AUTHORIZATION, format!("Bearer {diary_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Delete entries revokes read token & clears diary
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/usage")
+            .header(header::COOKIE, &admin_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .uri("/api/usage/events")
+            .header(header::AUTHORIZATION, format!("Bearer {diary_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 14 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 15 SUITES PASSED");
     Ok(())
 }
 

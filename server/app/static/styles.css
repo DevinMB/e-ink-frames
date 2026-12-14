@@ -2979,4 +2979,176 @@ html, body {
   .signin-card {
     padding: 28px 20px;
   }
+
+  .diary-fab-wrap {
+    right: 14px;
+    bottom: max(14px, env(safe-area-inset-bottom));
+  }
+
+  .diary-popover {
+    width: calc(100vw - 28px);
+    max-width: 360px;
+  }
+}
+
+/* ---------- Argus-Style Usage Diary & Floating Note Button ---------- */
+.diary-summary-line {
+  margin: 0 0 12px;
+  font-size: 13px;
+  color: var(--ink);
+  line-height: 1.45;
+}
+
+.diary-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.diary-token-box {
+  margin-top: 12px;
+  padding: 12px;
+  background: var(--brass-soft);
+  border: 1px solid #e7d1ac;
+  border-radius: 10px;
+}
+
+.diary-token-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.diary-token-row code {
+  flex: 1;
+  min-width: 0;
+  word-break: break-all;
+  font-size: 12px;
+  background: rgba(255, 255, 255, 0.85);
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid #e7d1ac;
+}
+
+.diary-filter-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.diary-entries-feed {
+  max-height: 360px;
+}
+
+.obs-ev-tag.note { background: var(--brass-soft); color: #7a5219; }
+.obs-ev-tag.action { background: var(--info-bg); color: var(--info); }
+.obs-ev-tag.page { background: var(--bg-subtle); color: var(--ink-muted); }
+
+.diary-fab-wrap {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 95;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.diary-fab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border-strong);
+  background: rgba(17, 24, 39, 0.92);
+  color: #fff;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 8px 14px;
+  border-radius: 999px;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(17, 24, 39, 0.22);
+  backdrop-filter: blur(8px);
+  transition: transform 0.12s ease, background 0.15s ease;
+}
+
+.diary-fab-btn:hover {
+  background: #111827;
+  transform: translateY(-1px);
+}
+
+.diary-popover {
+  width: 340px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  padding: 14px;
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.diary-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13.5px;
+}
+
+.diary-ctx-pill {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  background: var(--bg-rail);
+  border: 1px solid var(--border);
+  padding: 2px 7px;
+  border-radius: 999px;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diary-popover textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 76px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 9px 11px;
+  font-family: inherit;
+  font-size: 13.5px;
+  color: var(--ink);
+  background: var(--bg-paper);
+  outline: none;
+}
+
+.diary-popover textarea:focus {
+  border-color: var(--brass);
+  box-shadow: 0 0 0 3px var(--brass-soft);
+}
+
+.diary-popover-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.diary-popover-hint {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.diary-popover-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
 }

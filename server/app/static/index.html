@@ -9,13 +9,13 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="FrameHub" />
   <link rel="manifest" href="/manifest.webmanifest" />
-  <link rel="icon" type="image/svg+xml" href="/static/icons/icon.svg?v=15" />
-  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=15" />
-  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png?v=15" />
+  <link rel="icon" type="image/svg+xml" href="/static/icons/icon.svg?v=16" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=16" />
+  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png?v=16" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=15" />
+  <link rel="stylesheet" href="/static/styles.css?v=16" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -744,11 +744,60 @@
         <div class="admin-tabs">
           <button class="seg-btn active" data-admin-tab="fleet" type="button">Fleet Overview</button>
           <button class="seg-btn" data-admin-tab="metrics" type="button">Observability</button>
+          <button class="seg-btn" data-admin-tab="diary" type="button">Usage Diary</button>
           <button class="seg-btn" data-admin-tab="users" type="button">Users &amp; Access</button>
           <button class="seg-btn" data-admin-tab="invites" type="button">Invite Links</button>
           <button class="seg-btn" data-admin-tab="circles" type="button">Privacy Circles</button>
           <button class="seg-btn" data-admin-tab="wifi" type="button">Wi-Fi Presets</button>
         </div>
+
+        <section id="adminTabDiary" class="admin-panel hidden">
+          <div class="obs-card">
+            <div class="obs-card-head">
+              <div>
+                <h3>Usage Diary</h3>
+                <p class="obs-card-sub">
+                  While on, FrameHub logs the screens you open and for how long, every change you make (route, status &amp; timing), every error shown in the UI, and notes you jot down with the floating <strong>Note</strong> button. Never records form values, passwords, or secrets. Turns itself off after 21 days and forgets entries 30 days later.
+                </p>
+              </div>
+              <span class="obs-status-badge unpaired" id="diaryStateBadge">Off</span>
+            </div>
+            <p class="diary-summary-line" id="diarySummaryLine">Off by default — turn it on before a testing or polish session.</p>
+            <div class="diary-actions-row">
+              <button class="btn-primary-pill btn-sm" id="diaryToggleBtn" type="button">Keep a diary for 21 days</button>
+              <button class="btn-secondary btn-sm hidden" id="diaryDownloadBtn" type="button">Download JSON</button>
+              <button class="btn-secondary btn-sm hidden" id="diaryCopyMdBtn" type="button">Copy Markdown</button>
+              <button class="btn-secondary btn-sm" id="diaryTokenBtn" type="button">Make a read token</button>
+              <button class="btn-danger-ghost btn-sm hidden" id="diaryDeleteBtn" type="button">Delete entries</button>
+            </div>
+            <div class="diary-token-box hidden" id="diaryTokenBox">
+              <p class="field-hint" style="margin:0 0 6px;">
+                <strong>Read-only token (shown once):</strong> Grants read access ONLY to <code>GET /api/usage/events</code> via <code>Authorization: Bearer …</code> so an agent or helper can review your polish diary.
+              </p>
+              <div class="diary-token-row">
+                <code id="diaryTokenVal"></code>
+                <button class="btn-secondary btn-sm" id="diaryTokenCopyBtn" type="button">Copy</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="obs-card">
+            <div class="obs-card-head">
+              <div>
+                <h3>Recorded Entries</h3>
+                <p class="obs-card-sub">Most recent notes, UI errors, actions &amp; screens</p>
+              </div>
+              <div class="diary-filter-pills" role="group" aria-label="Filter diary entries">
+                <button class="fit-pill-btn active" data-diary-filter="" type="button">All</button>
+                <button class="fit-pill-btn" data-diary-filter="note" type="button">Notes</button>
+                <button class="fit-pill-btn" data-diary-filter="error" type="button">Errors</button>
+                <button class="fit-pill-btn" data-diary-filter="action" type="button">Actions</button>
+                <button class="fit-pill-btn" data-diary-filter="page" type="button">Screens</button>
+              </div>
+            </div>
+            <div class="obs-event-feed diary-entries-feed" id="diaryEntriesList"></div>
+          </div>
+        </section>
 
         <section id="adminTabMetrics" class="admin-panel hidden">
           <div class="obs-toolbar">
@@ -975,8 +1024,30 @@
     </div>
   </div>
 
+  <!-- Admin-Only Floating Usage Diary Note Button (visible ONLY while diary is ON) -->
+  <div class="diary-fab-wrap hidden" id="diaryNoteWrap">
+    <form class="diary-popover hidden" id="diaryNoteForm">
+      <div class="diary-popover-head">
+        <strong>Usage diary note</strong>
+        <span class="diary-ctx-pill" id="diaryNoteCtx">gallery</span>
+      </div>
+      <textarea id="diaryNoteText" rows="3" maxlength="2000" required placeholder="What were you trying to do? What felt funky or broke?"></textarea>
+      <div class="diary-popover-foot">
+        <span class="diary-popover-hint">Saved with screen &amp; viewport. No secrets.</span>
+        <div class="diary-popover-btns">
+          <button class="btn-ghost btn-sm" id="diaryNoteCancelBtn" type="button">Cancel</button>
+          <button class="btn-primary-pill btn-sm" type="submit">Save note</button>
+        </div>
+      </div>
+    </form>
+    <button class="diary-fab-btn" id="diaryNoteBtn" type="button" aria-label="Write a note for the usage diary">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>
+      <span id="diaryNoteBtnLabel">Note</span>
+    </button>
+  </div>
+
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/app.js?v=16"></script>
 </body>
 </html>
