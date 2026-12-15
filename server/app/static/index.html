@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=25" />
+  <link rel="stylesheet" href="/static/styles.css?v=26" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -330,7 +330,7 @@
         </div>
         <label class="checkbox-inline" style="margin-top:8px;">
           <input type="checkbox" id="batchSensitiveCheckbox" />
-          <span>Mark batch as sensitive (blur in web &amp; hide in Guest Mode)</span>
+          <span id="batchSensitiveText">Mark batch as Sensitive (blurred here &amp; hidden unless allowed)</span>
         </label>
         <div class="batch-progress hidden" id="batchProgressWrap">
           <div class="storage-row">
@@ -436,7 +436,7 @@
           </label>
           <label class="checkbox-inline" id="sensitivePhotoLabel">
             <input type="checkbox" id="sensitivePhotoCheckbox" />
-            <span>Mark as sensitive (blur in web &amp; hide in Guest Mode)</span>
+            <span id="sensitivePhotoText">Mark as Sensitive (blurred here, hidden in Guest Mode &amp; hidden from shared viewers unless allowed)</span>
           </label>
         </div>
       </div>
@@ -556,7 +556,7 @@
 
       <form id="settingsForm" class="drawer-body">
         <div class="privacy-callout">
-          <strong>Private by default</strong> — Only members listed on this frame can browse its photos. Friends can never view your album.
+          <strong>Private by default.</strong> Only people you explicitly add below can open and browse photos on this frame.
         </div>
         <div class="form-group">
           <label for="setFrameName">Frame name</label>
@@ -596,7 +596,7 @@
         </label>
         <label class="checkbox-inline">
           <input type="checkbox" id="setGuestMode" />
-          <span>Guest Mode — hide sensitive photos from the e-ink display</span>
+          <span id="setGuestModeText">Guest Mode — hide Sensitive photos from the screen when company visits</span>
         </label>
         <label class="checkbox-inline">
           <input type="checkbox" id="setAllowFriendNotes" />
@@ -616,16 +616,23 @@
         </label>
 
         <div class="pairing-box owner-only" id="frameMembersBox" style="margin-top:14px;">
-          <div class="pairing-title">Frame Members (Shared Album Access)</div>
-          <p class="field-hint">Co-editors can upload and manage photos on this frame. Only people in your Privacy Circle can be added.</p>
+          <div class="pairing-title">Who can view this frame's photos</div>
+          <p class="field-hint" id="frameMembersHint">By default, nobody else can browse your photos. If you share this frame with someone below, your Sensitive photos still stay completely hidden from them unless you turn that on for them.</p>
           <div id="frameMembersList" class="frame-members-list"></div>
-          <div class="member-add-row" id="memberAddRow">
-            <select id="addMemberSelect" aria-label="Select circle member"></select>
-            <select id="addMemberRole" aria-label="Member role">
-              <option value="editor">Editor</option>
-              <option value="viewer">Viewer</option>
-            </select>
-            <button class="btn-secondary btn-sm" id="addMemberBtn" type="button">Add</button>
+          <div id="memberAddWrap">
+            <div class="member-add-row" id="memberAddRow">
+              <select id="addMemberSelect" aria-label="Select person to share frame with"></select>
+              <select id="addMemberRole" aria-label="Access level">
+                <option value="viewer">Can view</option>
+                <option value="editor">View &amp; upload</option>
+              </select>
+              <button class="btn-primary-pill btn-sm" id="addMemberBtn" type="button">Share</button>
+            </div>
+            <label class="checkbox-inline member-sens-opt">
+              <input type="checkbox" id="addMemberSensitive" />
+              <span id="addMemberSensitiveText">Also allow viewing Sensitive photos (off by default)</span>
+            </label>
+            <p class="member-explain-box" id="addMemberExplain"></p>
           </div>
         </div>
 
@@ -1248,6 +1255,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=25"></script>
+  <script src="/static/app.js?v=26"></script>
 </body>
 </html>

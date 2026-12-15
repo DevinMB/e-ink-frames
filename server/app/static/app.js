@@ -48,6 +48,30 @@ function isSocialEnabled() {
   return !state.user || state.user.social_enabled !== false;
 }
 
+function sensLabel() {
+  return state.user?.sensitive_label || "Sensitive";
+}
+
+function applySensitiveLabels() {
+  const lbl = sensLabel();
+  if ($("#sensitivePhotoText")) {
+    $("#sensitivePhotoText").textContent = `Mark as ${lbl} (blurred here, hidden in Guest Mode & hidden from shared viewers unless allowed)`;
+  }
+  if ($("#batchSensitiveText")) {
+    $("#batchSensitiveText").textContent = `Mark batch as ${lbl} (blurred here & hidden unless allowed)`;
+  }
+  if ($("#setGuestModeText")) {
+    $("#setGuestModeText").textContent = `Guest Mode — hide ${lbl} photos from the screen when company visits`;
+  }
+  if ($("#frameMembersHint")) {
+    $("#frameMembersHint").textContent = `By default, nobody else can browse your photos. If you share this frame with someone below, your ${lbl} photos still stay completely hidden from them unless you turn that on for them.`;
+  }
+  if ($("#addMemberSensitiveText")) {
+    $("#addMemberSensitiveText").textContent = `Also allow viewing ${lbl} photos (off by default)`;
+  }
+  updateMemberShareExplain();
+}
+
 function isAdminUser() {
   return !state.user || state.user.role === "admin";
 }
@@ -257,6 +281,7 @@ async function initAuthAndLoad() {
     $("#logoutBtn").classList.toggle("hidden", !state.authRequired || !status.authenticated);
 
     applyRoleVisibility();
+    applySensitiveLabels();
 
     const params = new URLSearchParams(window.location.search);
     const banner = $("#signinBanner");
@@ -914,7 +939,7 @@ function renderStage() {
     const sensShielded = Boolean(photo.is_sensitive) && !state.revealedSensitivePhotos.has(photo.id);
     const nsfwShielded = isNsfw && !nsfwRevealed;
     const shielded = nsfwShielded || sensShielded;
-    const shieldTitle = nsfwShielded ? "18+ NSFW" : "Sensitive";
+    const shieldTitle = nsfwShielded ? "18+ NSFW" : sensLabel();
     const dateStr = new Date(photo.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
     const isTemp = Boolean(photo.expires_at);
     const remStr = fmtExpiresRemaining(photo.expires_at);
@@ -948,7 +973,7 @@ function renderStage() {
     if (photo.is_sensitive) {
       const tag = document.createElement("span");
       tag.className = "photo-sensitive-tag";
-      tag.textContent = guestMode ? "Hidden in Guest Mode" : "Sensitive";
+      tag.textContent = guestMode ? "Hidden in Guest Mode" : sensLabel();
       capEl.appendChild(tag);
     }
     const originEl = card.querySelector(".photo-origin-badge");
@@ -1927,14 +1952,32 @@ function renumberWifiRows() {
   $("#addWifiRowBtn").disabled = rows.length >= 5;
 }
 
+function updateMemberShareExplain() {
+  const box = $("#addMemberExplain");
+  const sel = $("#addMemberSelect");
+  const roleSel = $("#addMemberRole");
+  const sensCb = $("#addMemberSensitive");
+  if (!box || !sel || !sel.options.length) return;
+  const lbl = sensLabel();
+  const name = (sel.options[sel.selectedIndex]?.textContent || "This person").split(" (")[0];
+  const canUpload = roleSel?.value === "editor";
+  const allowSens = Boolean(sensCb?.checked);
+  const actionTxt = canUpload ? "browse and upload regular photos" : "browse regular photos";
+  box.classList.toggle("warn", allowSens);
+  box.textContent = allowSens
+    ? `Heads up: ${name} will be able to ${actionTxt} AND view your ${lbl} photos on this frame.`
+    : `${name} will be able to ${actionTxt} on this frame. Your ${lbl} photos stay completely hidden.`;
+}
+
 async function loadFrameMembersUi(frameId) {
   const box = $("#frameMembersBox");
   const list = $("#frameMembersList");
   const sel = $("#addMemberSelect");
-  const addRow = $("#memberAddRow");
+  const addWrap = $("#memberAddWrap");
   if (!box || !list || !sel) return;
   list.textContent = "";
   sel.textContent = "";
+  const lbl = sensLabel();
   try {
     const data = await api(`/api/frames/${frameId}/members`);
     const members = data.members || [];
@@ -1945,7 +1988,7 @@ async function loadFrameMembersUi(frameId) {
       const p = document.createElement("p");
       p.className = "field-hint";
       p.style.margin = "4px 0";
-      p.textContent = "Only you have access to this frame.";
+      p.textContent = "Only you can view photos on this frame.";
       list.appendChild(p);
     } else {
       for (const m of members) {
@@ -1966,8 +2009,38 @@ async function loadFrameMembersUi(frameId) {
         right.className = "frame-member-right";
         const pill = document.createElement("span");
         pill.className = "member-role-pill";
-        pill.textContent = m.role;
+        pill.textContent = m.role === "viewer" ? "Can view" : m.role === "editor" ? "Editor" : "Owner";
         right.appendChild(pill);
+
+        if (data.can_manage && m.role !== "owner") {
+          const sensLbl = document.createElement("label");
+          sensLbl.className = "member-sens-toggle";
+          sensLbl.title = `Allow ${m.name || m.email} to view ${lbl} photos on this frame`;
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.checked = Boolean(m.can_view_sensitive);
+          cb.addEventListener("change", async () => {
+            try {
+              await api(`/api/frames/${frameId}/members/${m.user_id}`, {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ can_view_sensitive: cb.checked }),
+              });
+              toast(
+                cb.checked
+                  ? `${m.name || m.email} can now view ${lbl} photos on this frame`
+                  : `${lbl} photos hidden from ${m.name || m.email}`
+              );
+            } catch (err) {
+              cb.checked = !cb.checked;
+              toast(err.message);
+            }
+          });
+          const sp = document.createElement("span");
+          sp.textContent = `See ${lbl}`;
+          sensLbl.append(cb, sp);
+          right.appendChild(sensLbl);
+        }
 
         const canRemove = data.can_manage && !(m.role === "owner" && ownerCount <= 1);
         if (canRemove) {
@@ -1992,17 +2065,19 @@ async function loadFrameMembersUi(frameId) {
       }
     }
 
-    if (addRow) {
+    if (addWrap) {
       if (!peers.length) {
-        addRow.classList.add("hidden");
+        addWrap.classList.add("hidden");
       } else {
-        addRow.classList.remove("hidden");
+        addWrap.classList.remove("hidden");
+        if ($("#addMemberSensitive")) $("#addMemberSensitive").checked = false;
         for (const peer of peers) {
           const opt = document.createElement("option");
           opt.value = peer.user_id;
           opt.textContent = `${peer.name || peer.email} (${peer.email})`;
           sel.appendChild(opt);
         }
+        updateMemberShareExplain();
       }
     }
   } catch (_) {}
@@ -4152,18 +4227,23 @@ function bindEvents() {
     renumberWifiRows();
   });
 
+  $("#addMemberSelect")?.addEventListener("change", updateMemberShareExplain);
+  $("#addMemberRole")?.addEventListener("change", updateMemberShareExplain);
+  $("#addMemberSensitive")?.addEventListener("change", updateMemberShareExplain);
+
   $("#addMemberBtn")?.addEventListener("click", async () => {
     const f = activeFrame();
     const uid = $("#addMemberSelect")?.value;
-    const role = $("#addMemberRole")?.value || "editor";
+    const role = $("#addMemberRole")?.value || "viewer";
+    const canViewSensitive = Boolean($("#addMemberSensitive")?.checked);
     if (!f || !uid) return;
     try {
       await api(`/api/frames/${f.id}/members`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user_id: uid, role }),
+        body: JSON.stringify({ user_id: uid, role, can_view_sensitive: canViewSensitive }),
       });
-      toast("Member added to frame");
+      toast("Shared frame access saved");
       await loadFrameMembersUi(f.id);
     } catch (err) {
       toast(err.message);
@@ -4345,45 +4425,46 @@ async function markTourCompleted(showToast = false) {
 }
 
 function buildTourSteps() {
+  const lbl = sensLabel();
   const steps = [
     {
       title: "Welcome to FrameHub",
-      desc: "Your calm, paper-like e-ink gallery. Frames wake on schedule to pull new photos, then sleep for months on a single charge.",
+      desc: "This is where you pick the photos that show up on your e-ink picture frame. Unlike a regular screen, e-ink looks like printed ink on paper and only wakes up once in a while to check for new photos, which is why the battery lasts for months.",
       visualHtml: `
         <div class="tour-mock-row">
           <div class="tour-mock-frame">
-            <div class="tour-mock-screen"><span class="tour-mock-bar">Living Room · Spectra 6</span></div>
-            <div class="tour-mock-label"><span>Your Wall</span><span>24h sync</span></div>
+            <div class="tour-mock-screen"><span class="tour-mock-bar">Living Room</span></div>
+            <div class="tour-mock-label"><span>Your frames</span><span>Checks daily</span></div>
           </div>
           <div class="tour-mock-frame">
             <div class="tour-mock-screen alt"><span class="tour-mock-bar">"Safe travels!" — Alex</span></div>
-            <div class="tour-mock-label"><span>Board Notes</span><span>On screen</span></div>
+            <div class="tour-mock-label"><span>Notes</span><span>Shows on screen</span></div>
           </div>
         </div>
       `,
       points: [
-        ["Home is your hub:", "Switch between your frames and friends' boards in one tap, on desktop or your phone."],
-        ["Offline-first battery:", "Your frame caches photos locally so it keeps rotating smoothly even without Wi-Fi."],
+        ["Start on Home:", "All of your frames live in one place, so you can jump into any album with one tap."],
+        ["Works offline:", "Your frame saves photos right on the device, so it keeps rotating even if the Wi-Fi goes out."],
       ],
     },
     {
-      title: "Frame & Preview Every Photo",
-      desc: "E-ink uses physical color pigments rather than a backlit LCD, so how you crop and tune a photo makes a huge difference.",
+      title: "Adding & adjusting photos",
+      desc: "Tap + Upload whenever you want to put a new photo on your frame. You can adjust how it sits in the frame before sending it over.",
       visualHtml: `
         <div class="tour-mock-row">
           <div class="tour-mock-frame">
-            <div class="tour-mock-screen"><span class="tour-mock-bar">Fill frame · Pan &amp; zoom</span></div>
-            <div class="tour-mock-label"><span>Edge-to-edge</span><span>90° rotate</span></div>
+            <div class="tour-mock-screen"><span class="tour-mock-bar">Drag to reposition</span></div>
+            <div class="tour-mock-label"><span>Fill frame</span><span>Rotate 90°</span></div>
           </div>
           <div class="tour-mock-frame">
             <div class="tour-mock-screen matte"></div>
-            <div class="tour-mock-label"><span>Archival matte</span><span>White / Black</span></div>
+            <div class="tour-mock-label"><span>Add a border</span><span>White or black</span></div>
           </div>
         </div>
       `,
       points: [
-        ["Live pigment preview:", "Drag to reposition, rotate 90°, or add a white/black matte border for opposite-orientation photos."],
-        ["Show next:", "Pin any photo to display first on the frame's next wakeup — or let it shuffle through your album."],
+        ["Make any photo fit:", "Drag to crop, rotate sideways pictures, or add a white or black border so tall phone photos don't get cut off."],
+        ["Pick what shows first:", "Tap Show next on any photo and it will appear the very next time your frame wakes up."],
       ],
     },
   ];
@@ -4391,51 +4472,51 @@ function buildTourSteps() {
   if (isSocialEnabled()) {
     steps.push(
       {
-        title: "Friends & Board Notes",
-        desc: "Stay close with the people who matter without turning your wall into a noisy social network.",
+        title: "Friends & notes",
+        desc: "You can connect with friends by email so you can leave short messages right on each other's frames.",
         visualHtml: `
           <div class="tour-privacy-matrix">
             <div class="tour-priv-row">
-              <span class="tour-priv-who">Connect by email in your Circle</span>
-              <span class="tour-priv-tag">No public directory</span>
+              <span class="tour-priv-who">Add someone by email</span>
+              <span class="tour-priv-tag">Invite-only</span>
             </div>
             <div class="tour-priv-row">
-              <span class="tour-priv-who">Post a Board Note to a friend's frame</span>
-              <span class="tour-priv-tag ok">Appears on e-ink</span>
+              <span class="tour-priv-who">Leave a note on a friend's frame</span>
+              <span class="tour-priv-tag ok">Shows on screen</span>
             </div>
             <div class="tour-priv-row">
-              <span class="tour-priv-who">Reply in comment threads in-app</span>
-              <span class="tour-priv-tag">Just between you</span>
+              <span class="tour-priv-who">Reply to notes in the app</span>
+              <span class="tour-priv-tag">Comment thread</span>
             </div>
           </div>
         `,
         points: [
-          ["Private by invite:", "There is no global user search — you only connect with accepted friends who share your Circle."],
-          ["Notes on the frame:", "Short notes render as a clean caption strip on your friend's display, with comments right in the app."],
+          ["Only people you know:", "There is no public search list. You only connect with friends after both of you accept."],
+          ["Notes right on the picture:", "Short notes appear neatly on their frame, and you can reply back and forth here in the app."],
         ],
       },
       {
-        title: "Temporary Friend Photo Drops",
-        desc: "Want friends to surprise you with a brief photo on your frame — without giving them access to browse your album?",
+        title: "Letting friends send a quick photo",
+        desc: "If you want, you can let friends surprise you by putting a temporary photo on your frame for 24 hours, 3 days, or a week.",
         visualHtml: `
           <div class="tour-privacy-matrix">
             <div class="tour-priv-row">
-              <span class="tour-priv-who">Friend clicks "Send photo" (24h · 3d · 7d)</span>
-              <span class="tour-priv-tag">Write-only</span>
+              <span class="tour-priv-who">Friend taps "Send photo" (1, 3, or 7 days)</span>
+              <span class="tour-priv-tag">Off by default</span>
             </div>
             <div class="tour-priv-row">
-              <span class="tour-priv-who">Your approval queue (recommended)</span>
+              <span class="tour-priv-who">You approve it first (recommended)</span>
               <span class="tour-priv-tag ok">Approve or Decline</span>
             </div>
             <div class="tour-priv-row">
-              <span class="tour-priv-who">Love it? Tap "Keep" · Otherwise auto-deletes</span>
-              <span class="tour-priv-tag">Your call</span>
+              <span class="tour-priv-who">Love it? Tap Keep. Otherwise it clears itself</span>
+              <span class="tour-priv-tag">Automatic</span>
             </div>
           </div>
         `,
         points: [
-          ["Off by default:", "Enable it per frame in Setup → Friend photo drops (Require my approval, or Auto-display briefly)."],
-          ["Zero read access:", "Sending a photo never lets a friend view any photos already on your frame."],
+          ["How to turn it on:", "Open your frame, tap Setup, and choose Friend photo drops. You can pick Require my approval or Auto-display briefly."],
+          ["They still can't see your album:", "Sending you a photo never lets a friend look through the other photos on your frame."],
         ],
       }
     );
@@ -4443,55 +4524,56 @@ function buildTourSteps() {
 
   steps.push(
     {
-      title: "Privacy — Who Can See What",
-      desc: "Every frame is private by default. You have complete control over who can view your photos and what appears on the physical screen.",
+      title: "Your privacy & who sees what",
+      desc: "Your frame is completely private unless you decide to share it. You are always in charge of who can open your album and what shows up on the physical screen.",
       visualHtml: `
         <div class="tour-privacy-matrix">
           <div class="tour-priv-row">
-            <span class="tour-priv-who">Your Frame Album &amp; Photos</span>
-            <span class="tour-priv-tag locked">Only Frame Members</span>
+            <span class="tour-priv-who">Your frame's photos</span>
+            <span class="tour-priv-tag locked">Only you + people you add</span>
           </div>
           <div class="tour-priv-row">
-            <span class="tour-priv-who">Friends &amp; Other Circles</span>
-            <span class="tour-priv-tag">Cannot browse photos</span>
+            <span class="tour-priv-who">Regular friends</span>
+            <span class="tour-priv-tag">Can't browse your photos</span>
           </div>
           <div class="tour-priv-row">
-            <span class="tour-priv-who">Site Admin (on your adopted frame)</span>
-            <span class="tour-priv-tag">Hardware ops only · No photos</span>
+            <span class="tour-priv-who">Shared viewers &amp; ${lbl} photos</span>
+            <span class="tour-priv-tag">Hidden unless you allow it</span>
           </div>
           <div class="tour-priv-row">
-            <span class="tour-priv-who">Sensitive Photos + Guest Mode</span>
-            <span class="tour-priv-tag ok">1-tap hide on frame</span>
+            <span class="tour-priv-who">Company coming over?</span>
+            <span class="tour-priv-tag ok">1-tap Guest Mode</span>
           </div>
         </div>
       `,
       points: [
-        ["You own your frame:", "Add or remove co-editors from your Circle anytime in Setup → Frame Members."],
-        ["Guest Mode & Sensitive blur:", "Mark individual photos Sensitive to blur them in-app and hide them from the display in 1 tap when company visits — without deleting them."],
+        ["You control sharing:", `In Setup, you can share a frame with a friend so they can browse or upload. Even then, any photo you mark ${lbl} stays completely hidden from them unless you switch it on for that specific person.`],
+        ["Even the host can't snoop:", "Once you claim a frame, nobody else, not even the person running the server, can open your photos."],
+        ["Hide photos when guests visit:", `Mark individual photos ${lbl} and tap Guest Mode at the top of your frame to temporarily keep them off the screen without deleting them.`],
       ],
     },
     {
-      title: "You're Ready to Go",
-      desc: "You can revisit this tour anytime from the App Guide button in the menu or inside Frame Setup.",
+      title: "You're all set!",
+      desc: "That's the whole app. If you ever want a quick refresher later, you can open this guide again anytime.",
       visualHtml: `
         <div class="tour-privacy-matrix">
           <div class="tour-priv-row">
-            <span class="tour-priv-who">1. Have a 6-character claim code?</span>
+            <span class="tour-priv-who">Have a 6-letter claim code for your frame?</span>
             <span class="tour-priv-tag ok">Tap Adopt frame</span>
           </div>
           <div class="tour-priv-row">
-            <span class="tour-priv-who">2. Add your favorite memories</span>
+            <span class="tour-priv-who">Ready to add pictures?</span>
             <span class="tour-priv-tag">Tap + Upload</span>
           </div>
           <div class="tour-priv-row">
-            <span class="tour-priv-who">3. Re-run this guide later</span>
+            <span class="tour-priv-who">Want to see this guide again later?</span>
             <span class="tour-priv-tag">Menu → App Guide</span>
           </div>
         </div>
       `,
       points: [
-        ["Install on your phone:", "Add FrameHub to your home screen to share photos straight from your phone's Share menu."],
-        ["Need a refresher?", "Look for App Guide at the bottom of the menu or Replay tour inside Frame Setup."],
+        ["Save to your phone's home screen:", "Install FrameHub like an app so you can send photos straight from your camera roll's Share menu."],
+        ["Find this anytime:", "Tap App Guide at the bottom of the menu or Replay tour inside Frame Setup."],
       ],
       isFinal: true,
     }
