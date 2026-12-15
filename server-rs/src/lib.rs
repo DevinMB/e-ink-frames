@@ -96,7 +96,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/frames/:frame_id/members/:user_id",
-            delete(routes::api_remove_frame_member),
+            patch(routes::api_update_frame_member).delete(routes::api_remove_frame_member),
         )
         .route(
             "/api/frames/:frame_id/friend-drop",
@@ -1599,10 +1599,125 @@ pub async fn run_self_tests() -> Result<(), String> {
             serde_json::from_slice::<Value>(&s2).unwrap()["user"]["tour_completed"],
             true
         );
+
+        // 23. Context-aware NSFW vs Sensitive label + Per-Member can_view_sensitive (OFF by default!)
+        // Buddy2 is in Friends-only -> "NSFW"; Parent is in Family-only -> "Sensitive"
+        let (st, _, b2s) = send(
+            &app,
+            Request::builder()
+                .uri("/api/auth/status")
+                .header(header::COOKIE, &buddy2_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(serde_json::from_slice::<Value>(&b2s).unwrap()["user"]["sensitive_label"], "NSFW");
+
+        let (st, _, ps) = send(
+            &app,
+            Request::builder()
+                .uri("/api/auth/status")
+                .header(header::COOKIE, &parent_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(serde_json::from_slice::<Value>(&ps).unwrap()["user"]["sensitive_label"], "Sensitive");
+
+        // Buddy1 shares frame with Buddy2 as Viewer (can_view_sensitive defaults to false!)
+        let (st, _, _) = send(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/frames/{}/members", frame.id))
+                .header(header::COOKIE, &buddy1_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"user_id": buddy2.id, "role": "viewer"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Buddy2 MUST NOT see the sensitive photo `pid` in /photos AND gets 403 on /media/*!
+        let (st, _, b2p) = send(
+            &app,
+            Request::builder()
+                .uri(format!("/api/frames/{}/photos", frame.id))
+                .header(header::COOKIE, &buddy2_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let b2_photos = serde_json::from_slice::<Value>(&b2p).unwrap()["photos"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            !b2_photos.iter().any(|p| p["id"] == pid),
+            "NSFW/sensitive photo must be hidden from shared viewer by default"
+        );
+        let (st, _, _) = send(
+            &app,
+            Request::builder()
+                .uri(format!("/media/{}/{}_eink.png", frame.slug, pid))
+                .header(header::COOKIE, &buddy2_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "Direct /media access to NSFW photo must return 403");
+
+        // Buddy1 explicitly enables can_view_sensitive=true for Buddy2 -> now Buddy2 CAN view it!
+        let (st, _, _) = send(
+            &app,
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/frames/{}/members/{}", frame.id, buddy2.id))
+                .header(header::COOKIE, &buddy1_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"can_view_sensitive":true}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, b2p2) = send(
+            &app,
+            Request::builder()
+                .uri(format!("/api/frames/{}/photos", frame.id))
+                .header(header::COOKIE, &buddy2_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            serde_json::from_slice::<Value>(&b2p2).unwrap()["photos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] == pid),
+            "Explicitly permitted friend should now see the NSFW photo"
+        );
+        let (st, _, _) = send(
+            &app,
+            Request::builder()
+                .uri(format!("/media/{}/{}_eink.png", frame.slug, pid))
+                .header(header::COOKIE, &buddy2_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
     }
 
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 22 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 23 SUITES PASSED");
     Ok(())
 }
 

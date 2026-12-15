@@ -256,6 +256,7 @@ pub struct FrameMemberDetail {
     pub email: String,
     pub avatar_url: String,
     pub role: String,
+    pub can_view_sensitive: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -795,6 +796,27 @@ impl Database {
             .map_err(|e| e.to_string())?;
         }
 
+        // Per-member sensitive/NSFW access flag (OFF by default for non-owners)
+        let mut fm_cols = HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(frame_memberships)")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?;
+            for c in rows.flatten() {
+                fm_cols.insert(c);
+            }
+        }
+        if !fm_cols.contains("can_view_sensitive") {
+            conn.execute(
+                "ALTER TABLE frame_memberships ADD COLUMN can_view_sensitive INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
         // Migrate legacy Python-created frame_wifi_networks tables missing preset_id
         let mut wifi_cols = HashSet::new();
         {
@@ -938,9 +960,9 @@ impl Database {
                 .prepare(
                     r#"
                     SELECT f.*,
-                           COALESCE(s.photo_count, 0) AS photo_count,
+                           (SELECT COUNT(*) FROM photos p WHERE p.frame_id = f.id AND p.approval_status = 'approved' AND (fm.role = 'owner' OR COALESCE(fm.can_view_sensitive, 0) = 1 OR p.is_sensitive = 0)) AS photo_count,
                            COALESCE(s.total_gz_bytes, 0) AS total_gz_bytes,
-                           (SELECT p.preview_rel FROM photos p WHERE p.frame_id = f.id AND p.approval_status = 'approved' ORDER BY p.is_sensitive ASC, p.created_at DESC LIMIT 1) AS cover_preview_rel,
+                           (SELECT p.preview_rel FROM photos p WHERE p.frame_id = f.id AND p.approval_status = 'approved' AND (fm.role = 'owner' OR COALESCE(fm.can_view_sensitive, 0) = 1 OR p.is_sensitive = 0) ORDER BY p.is_sensitive ASC, p.created_at DESC LIMIT 1) AS cover_preview_rel,
                            (SELECT COUNT(*) FROM frame_memberships fm2 WHERE fm2.frame_id = f.id) AS member_count,
                            (SELECT COUNT(*) FROM frame_notes fn WHERE fn.frame_id = f.id) AS note_count,
                            (SELECT fn.body FROM frame_notes fn WHERE fn.frame_id = f.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_body,
@@ -950,7 +972,7 @@ impl Database {
                     FROM frames f
                     INNER JOIN frame_memberships fm ON fm.frame_id = f.id AND fm.user_id = ?1
                     LEFT JOIN (
-                        SELECT frame_id, COUNT(*) AS photo_count, SUM(bytes_gz) AS total_gz_bytes
+                        SELECT frame_id, SUM(bytes_gz) AS total_gz_bytes
                         FROM photos WHERE approval_status = 'approved' GROUP BY frame_id
                     ) s ON s.frame_id = f.id
                     ORDER BY f.created_at ASC
@@ -2052,11 +2074,69 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_photo_is_sensitive_by_rel(&self, frame_id: &str, rel_path: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let val: Option<i64> = conn
+            .query_row(
+                "SELECT is_sensitive FROM photos WHERE frame_id = ?1 AND (original_rel = ?2 OR preview_rel = ?2 OR bin_rel = ?2 OR gz_rel = ?2) LIMIT 1",
+                params![frame_id, rel_path],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(val.unwrap_or(0) != 0)
+    }
+
+    pub fn can_user_view_sensitive(&self, frame_id: &str, user_id: &str) -> Result<bool, String> {
+        if user_id == "local-admin" {
+            return Ok(true);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT role, COALESCE(can_view_sensitive, 0) FROM frame_memberships WHERE frame_id = ?1 AND user_id = ?2",
+                params![frame_id, user_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(matches!(row, Some((r, flag)) if r == "owner" || flag != 0))
+    }
+
+    /// Context-aware terminology: "NSFW" for Friends-only users, "Sensitive" for Family-only users,
+    /// and "Sensitive / NSFW" when a user belongs to both.
+    pub fn user_sensitive_label(&self, user_id: &str) -> String {
+        if user_id == "local-admin" {
+            return "Sensitive / NSFW".to_string();
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = match conn.prepare(
+            "SELECT lower(c.name) FROM circles c
+             INNER JOIN user_circles uc ON uc.circle_id = c.id
+             WHERE uc.user_id = ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return "Sensitive".to_string(),
+        };
+        let names: Vec<String> = stmt
+            .query_map(params![user_id], |r| r.get(0))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default();
+        let has_friends = names.iter().any(|n| n.contains("friend"));
+        let has_family = names.iter().any(|n| n.contains("family"));
+        match (has_friends, has_family) {
+            (true, false) => "NSFW".to_string(),
+            (false, true) => "Sensitive".to_string(),
+            (true, true) => "Sensitive / NSFW".to_string(),
+            (false, false) => "Sensitive".to_string(),
+        }
+    }
+
     pub fn list_frame_members(&self, frame_id: &str) -> Result<Vec<FrameMemberDetail>, String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
             .prepare(
-                "SELECT u.id, u.name, u.email, u.avatar_url, fm.role
+                "SELECT u.id, u.name, u.email, u.avatar_url, fm.role, COALESCE(fm.can_view_sensitive, 0)
                  FROM frame_memberships fm
                  INNER JOIN users u ON u.id = fm.user_id
                  WHERE fm.frame_id = ?1
@@ -2065,12 +2145,15 @@ impl Database {
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![frame_id], |r| {
+                let role: String = r.get(4)?;
+                let flag: i64 = r.get(5)?;
                 Ok(FrameMemberDetail {
                     user_id: r.get(0)?,
                     name: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                     email: r.get(2)?,
                     avatar_url: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                    role: r.get(4)?,
+                    can_view_sensitive: role == "owner" || flag != 0,
+                    role,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -2110,12 +2193,14 @@ impl Database {
     }
 
     /// Owner adds/updates a co-editor or viewer STRICTLY within their shared Privacy Circle.
+    /// `can_view_sensitive` defaults to `false` unless explicitly granted (owners always see all).
     pub fn owner_upsert_frame_member(
         &self,
         frame_id: &str,
         owner_user_id: &str,
         target_user_id: &str,
         role: &str,
+        can_view_sensitive: bool,
     ) -> Result<bool, String> {
         let now = utc_now_iso();
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -2129,13 +2214,67 @@ impl Database {
             "owner" => "owner",
             _ => "editor",
         };
+        let sens_flag = if clean_role == "owner" || can_view_sensitive { 1 } else { 0 };
         conn.execute(
-            "INSERT INTO frame_memberships (frame_id, user_id, role, granted_by, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(frame_id, user_id) DO UPDATE SET role = excluded.role",
-            params![frame_id, target_user_id, clean_role, owner_user_id, now],
+            "INSERT INTO frame_memberships (frame_id, user_id, role, can_view_sensitive, granted_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(frame_id, user_id) DO UPDATE SET role = excluded.role, can_view_sensitive = excluded.can_view_sensitive",
+            params![frame_id, target_user_id, clean_role, sens_flag, owner_user_id, now],
         )
         .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    pub fn owner_update_frame_member(
+        &self,
+        frame_id: &str,
+        target_user_id: &str,
+        role: Option<&str>,
+        can_view_sensitive: Option<bool>,
+    ) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let existing_role: Option<String> = conn
+            .query_row(
+                "SELECT role FROM frame_memberships WHERE frame_id = ?1 AND user_id = ?2",
+                params![frame_id, target_user_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(cur_role) = existing_role else {
+            return Ok(false);
+        };
+        if let Some(r) = role {
+            let clean = match r {
+                "viewer" => "viewer",
+                "owner" => "owner",
+                _ => "editor",
+            };
+            if cur_role == "owner" && clean != "owner" {
+                let owner_count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM frame_memberships WHERE frame_id = ?1 AND role = 'owner'",
+                        params![frame_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(0);
+                if owner_count <= 1 {
+                    return Err("Cannot demote the sole owner of a frame".to_string());
+                }
+            }
+            conn.execute(
+                "UPDATE frame_memberships SET role = ?1 WHERE frame_id = ?2 AND user_id = ?3",
+                params![clean, frame_id, target_user_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(sens) = can_view_sensitive {
+            conn.execute(
+                "UPDATE frame_memberships SET can_view_sensitive = ?1 WHERE frame_id = ?2 AND user_id = ?3",
+                params![if sens { 1 } else { 0 }, frame_id, target_user_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         Ok(true)
     }
 

@@ -33,6 +33,7 @@ pub struct SessionUser {
     pub is_active: bool,
     pub social_enabled: bool,
     pub tour_completed: bool,
+    pub sensitive_label: String,
 }
 
 impl SessionUser {
@@ -46,6 +47,7 @@ impl SessionUser {
             is_active: true,
             social_enabled: true,
             tour_completed: false,
+            sensitive_label: "Sensitive / NSFW".to_string(),
         }
     }
 
@@ -272,6 +274,7 @@ pub fn resolve_user(
         }
     }
 
+    let sensitive_label = database.user_sensitive_label(&user.id);
     Some(SessionUser {
         id: user.id,
         email: user.email,
@@ -281,6 +284,7 @@ pub fn resolve_user(
         is_active: user.is_active,
         social_enabled: user.social_enabled,
         tour_completed: user.tour_completed,
+        sensitive_label,
     })
 }
 

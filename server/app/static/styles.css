@@ -4251,3 +4251,45 @@ body.diary-active .admin-body {
     margin-left: 0;
   }
 }
+
+.member-sens-opt {
+  margin-top: 8px;
+  font-size: 12.5px;
+}
+
+.member-sens-opt input,
+.member-sens-toggle input {
+  accent-color: var(--ink);
+}
+
+.member-explain-box {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+}
+
+.member-explain-box.warn {
+  color: #7d5319;
+  background: var(--brass-soft);
+  border-color: #e7d1ac;
+}
+
+.member-sens-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.frame-member-row {
+  flex-wrap: wrap;
+}

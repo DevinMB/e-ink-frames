@@ -668,6 +668,20 @@ pub async fn serve_media(
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Media not found"))?;
     auth::require_frame_access(&user, &frame.id, "viewer", &state.db).map_err(from_auth_err)?;
+    if state
+        .db
+        .get_photo_is_sensitive_by_rel(&frame.id, &rel_path)
+        .unwrap_or(false)
+        && !state
+            .db
+            .can_user_view_sensitive(&frame.id, &user.id)
+            .unwrap_or(false)
+    {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "You do not have permission to view this photo",
+        ));
+    }
 
     let target = safe_join(&state.cfg.media_dir, &rel_path)?;
     let bytes = fs::read(&target).map_err(|_| err(StatusCode::NOT_FOUND, "Media not found"))?;
@@ -972,6 +986,14 @@ pub struct FrameMemberUpsertIn {
     pub user_id: String,
     #[serde(default = "default_editor")]
     pub role: String,
+    #[serde(default)]
+    pub can_view_sensitive: bool,
+}
+
+#[derive(Deserialize)]
+pub struct FrameMemberPatchIn {
+    pub role: Option<String>,
+    pub can_view_sensitive: Option<bool>,
 }
 
 pub async fn api_add_frame_member(
@@ -992,13 +1014,45 @@ pub async fn api_add_frame_member(
     };
     let ok = state
         .db
-        .owner_upsert_frame_member(&frame_id, &user.id, &body.user_id, role)
+        .owner_upsert_frame_member(&frame_id, &user.id, &body.user_id, role, body.can_view_sensitive)
         .map_err(db_err)?;
     if !ok {
         return Err(err(
             StatusCode::FORBIDDEN,
-            "You can only add people who share a Privacy Circle with you",
+            "You can only share this frame with people you are allowed to connect with",
         ));
+    }
+    let members = state.db.list_frame_members(&frame_id).map_err(db_err)?;
+    let eligible_peers = state
+        .db
+        .list_eligible_circle_peers(&user.id, &frame_id)
+        .map_err(db_err)?;
+    Ok(Json(json!({
+        "members": members,
+        "eligible_peers": eligible_peers,
+    })))
+}
+
+pub async fn api_update_frame_member(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((frame_id, target_user_id)): Path<(String, String)>,
+    Json(body): Json<FrameMemberPatchIn>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if state.db.get_frame(&frame_id).map_err(db_err)?.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
+    }
+    auth::require_frame_access(&user, &frame_id, "owner", &state.db).map_err(from_auth_err)?;
+    match state.db.owner_update_frame_member(
+        &frame_id,
+        &target_user_id,
+        body.role.as_deref(),
+        body.can_view_sensitive,
+    ) {
+        Ok(true) => {}
+        Ok(false) => return Err(err(StatusCode::NOT_FOUND, "Member not found")),
+        Err(msg) => return Err(err(StatusCode::BAD_REQUEST, msg)),
     }
     let members = state.db.list_frame_members(&frame_id).map_err(db_err)?;
     let eligible_peers = state
@@ -2142,12 +2196,20 @@ pub async fn api_list_photos(
         .get_frame(&frame_id)
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    let can_see_sensitive = state
+        .db
+        .can_user_view_sensitive(&frame_id, &user.id)
+        .map_err(db_err)?;
     let mut photos = state.db.list_photos(&frame_id).map_err(db_err)?;
     if eff_role == "viewer" {
         photos.retain(|p| p.approval_status != "pending");
     }
+    if !can_see_sensitive {
+        photos.retain(|p| !p.is_sensitive);
+    }
     Ok(Json(json!({
         "frame": serialize_frame(&frame, user.is_admin(), true, Some(&eff_role)),
+        "can_view_sensitive": can_see_sensitive,
         "photos": photos.iter().map(serialize_photo).collect::<Vec<_>>(),
     })))
 }
@@ -2473,6 +2535,14 @@ pub async fn api_edit_photo(
         .get_photo(&frame_id, &photo_id)
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Photo not found"))?;
+    if photo.is_sensitive
+        && !state
+            .db
+            .can_user_view_sensitive(&frame_id, &user.id)
+            .unwrap_or(false)
+    {
+        return Err(err(StatusCode::FORBIDDEN, "Access denied to this photo"));
+    }
 
     let orig_path = safe_join(&state.cfg.media_dir, &photo.original_rel)?;
     let raw_orig = fs::read(&orig_path)
