@@ -16,7 +16,11 @@ RUN touch src/main.rs src/lib.rs \
 # Stage 2: Minimal non-root runtime image (no Python, no pip, no compilers, no curl)
 FROM debian:bookworm-slim
 
-RUN apt-get update \
+# Bump this date to force a fresh OS security upgrade when a Debian fix lands
+# mid-week (CI layer cache otherwise reuses the upgrade layer for the ISO week).
+ARG OS_SECURITY_REFRESH=2026-12-16
+RUN echo "OS security refresh: ${OS_SECURITY_REFRESH}" \
+    && apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

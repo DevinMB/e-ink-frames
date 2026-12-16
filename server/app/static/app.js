@@ -7,6 +7,7 @@ const state = {
   initialNavDone: false,
   photos: [],
   displays: [],
+  boards: [],
   viewMode: "eink", // "eink" | "original"
   lightboxPhoto: null,
   lightboxMode: "eink",
@@ -230,6 +231,7 @@ async function loadDisplays() {
   try {
     const res = await api("/api/displays");
     state.displays = res.displays || [];
+    state.boards = res.boards || [];
     for (const selId of ["#setDisplayProfile", "#newFrameDisplay"]) {
       const sel = $(selId);
       if (!sel) continue;
@@ -238,6 +240,17 @@ async function loadDisplays() {
         const opt = document.createElement("option");
         opt.value = d.id;
         opt.textContent = d.name;
+        sel.appendChild(opt);
+      }
+    }
+    for (const selId of ["#setBoardId", "#newFrameBoard", "#flashBoardSelect"]) {
+      const sel = $(selId);
+      if (!sel || !state.boards.length) continue;
+      sel.innerHTML = "";
+      for (const b of state.boards) {
+        const opt = document.createElement("option");
+        opt.value = selId === "#flashBoardSelect" ? b.key : b.board_id;
+        opt.textContent = b.name;
         sel.appendChild(opt);
       }
     }
@@ -737,7 +750,10 @@ function renderSidebar() {
     const pct = Math.min(100, Math.round((used / budget) * 100));
     $("#sidebarFlashText").textContent = `${pct}%`;
     $("#sidebarFlashFill").style.width = `${pct}%`;
-    $("#sidebarFlashHint").textContent = `${fmtBytes(used)} of ${fmtBytes(budget)} used (${cur.photo_count || 0} photos cached)`;
+    const over = used > budget;
+    $("#sidebarFlashHint").textContent = over
+      ? `${fmtBytes(used)} in album · frame caches newest ${fmtBytes(budget)} (${cur.board_name || "board"})`
+      : `${fmtBytes(used)} of ${fmtBytes(budget)} used (${cur.photo_count || 0} photos · ${cur.board_name || "board"})`;
   }
 }
 
@@ -1765,14 +1781,130 @@ async function refreshFlashBoardStatus() {
   }
 }
 
+async function saveFrameBoardSelection(boardKeyOrId) {
+  const f = activeFrame();
+  if (!f || !isAdminUser() || !boardKeyOrId) return;
+  try {
+    await api(`/api/frames/${f.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ board_id: boardKeyOrId }),
+    });
+    await loadFrames(true);
+  } catch (_) {}
+}
+
+function matchBoardFromUsbInfo(info) {
+  const vid = info?.usbVendorId;
+  const pid = info?.usbProductId;
+  if (!vid) return null;
+  // Adafruit Industries (0x239A) or Espressif ESP32-S2 ROM bootloader (0x303A:0x0002)
+  if (vid === 0x239A || (vid === 0x303A && pid === 0x0002)) {
+    return state.boards.find((b) => b.key === "inky_feather_s2") || { key: "inky_feather_s2", board_id: "inky-impression-73-feather-s2", name: "Pimoroni Inky Impression 7.3\" + Adafruit ESP32-S2 Feather" };
+  }
+  // Espressif ESP32-S3 native USB-JTAG (0x303A:0x1001 / 0x0009) or WCH CH343/CH340 (0x1A86) / CP210x (0x10C4)
+  if ((vid === 0x303A && (pid === 0x1001 || pid === 0x0009)) || vid === 0x1A86 || vid === 0x10C4) {
+    return state.boards.find((b) => b.key === "photopainter_73") || { key: "photopainter_73", board_id: "waveshare-photopainter-73", name: "Waveshare ESP32-S3-PhotoPainter 7.3\"" };
+  }
+  // Generic fallback against server-supplied USB VID/PID registry
+  for (const b of state.boards) {
+    if ((b.usb_product_ids || []).includes(pid) && (b.usb_vendor_ids || []).includes(vid)) return b;
+  }
+  return null;
+}
+
+async function detectUsbBoard() {
+  if (!("serial" in navigator)) {
+    toast("USB board detection requires Chrome or Edge on localhost/HTTPS");
+    return;
+  }
+  const hint = $("#usbDetectHint");
+  let port = null;
+  let reader = null;
+  let writer = null;
+  try {
+    port = await navigator.serial.requestPort();
+    const info = port.getInfo ? port.getInfo() : {};
+    const vidHex = info.usbVendorId ? `0x${info.usbVendorId.toString(16).toUpperCase().padStart(4, "0")}` : "unknown";
+    const pidHex = info.usbProductId ? `0x${info.usbProductId.toString(16).toUpperCase().padStart(4, "0")}` : "unknown";
+    logSerial(`USB port selected (VID=${vidHex}, PID=${pidHex}).`);
+
+    let detected = matchBoardFromUsbInfo(info);
+
+    // If board already runs FrameHub firmware, also try a quick 1.5s ping for exact board_id
+    try {
+      await port.open({ baudRate: 115200 });
+      writer = port.writable.getWriter();
+      reader = port.readable.getReader();
+      await writer.write(new TextEncoder().encode('{"cmd":"ping"}\n'));
+      const decoder = new TextDecoder();
+      const deadline = Date.now() + 1500;
+      let buf = "";
+      while (Date.now() < deadline) {
+        const res = await Promise.race([
+          reader.read(),
+          new Promise((r) => setTimeout(() => r({ timeout: true }), 300)),
+        ]);
+        if (res.timeout || res.done) break;
+        buf += decoder.decode(res.value, { stream: true });
+        for (const line of buf.split("\n")) {
+          const t = line.trim();
+          if (t.startsWith("{") && t.endsWith("}")) {
+            try {
+              const p = JSON.parse(t);
+              if (p.board) {
+                const match = state.boards.find((b) => b.board_id === p.board || b.key === p.board);
+                if (match) detected = match;
+              }
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {
+      // Brand-new or bootloader-mode board won't answer ping — USB VID/PID match is enough!
+    }
+
+    if (detected) {
+      if ($("#flashBoardSelect")) $("#flashBoardSelect").value = detected.key;
+      await refreshFlashBoardStatus();
+      await saveFrameBoardSelection(detected.board_id);
+      const msg = `Detected ${detected.short_name || detected.name} (USB ${vidHex}:${pidHex}) — firmware & storage budget updated.`;
+      logSerial(msg);
+      if (hint) {
+        hint.textContent = msg;
+        hint.classList.remove("hidden");
+      }
+      toast(`Detected ${detected.short_name || detected.name}`);
+    } else {
+      const msg = `Unknown USB device (${vidHex}:${pidHex}) — pick your board manually above.`;
+      logSerial(msg);
+      if (hint) {
+        hint.textContent = msg;
+        hint.classList.remove("hidden");
+      }
+      toast("Board not recognized — choose manually from the list");
+    }
+  } catch (err) {
+    if (err?.name !== "NotFoundError") {
+      logSerial(`USB detect error: ${err.message}`);
+      toast(err.message);
+    }
+  } finally {
+    try { if (reader) { await reader.cancel(); reader.releaseLock(); } } catch (_) {}
+    try { if (writer) { writer.releaseLock(); } } catch (_) {}
+    try { if (port) { await port.close(); } } catch (_) {}
+  }
+}
+
 async function openFlashModal() {
   const f = activeFrame();
   if (!f) return;
 
-  const defaultBoard = f.board_id === "inky-impression-73-feather-s2" ? "inky_feather_s2" : "photopainter_73";
+  const defaultBoard = f.board_key || (f.board_id === "inky-impression-73-feather-s2" ? "inky_feather_s2" : "photopainter_73");
   if ($("#flashBoardSelect")) $("#flashBoardSelect").value = defaultBoard;
+  $("#usbDetectHint")?.classList.add("hidden");
 
-  $("#flashFrameTarget").textContent = `Provisioning "${f.name}" (${f.slug}) — Select your hardware board below`;
+  $("#flashFrameTarget").textContent = `Provisioning "${f.name}" (${f.slug}) — Plug in USB-C and click Detect USB or pick a board`;
   const savedUrl = localStorage.getItem("framehub_usb_url");
   $("#usbServerUrl").value = savedUrl || window.location.origin;
   $("#usbAllowOpenWifi").checked = f.slug.includes("van") || f.slug.includes("travel");
@@ -1781,6 +1913,7 @@ async function openFlashModal() {
   // Warn if browser doesn't expose Web Serial (e.g. non-localhost HTTP or Safari/Firefox)
   const hasSerial = "serial" in navigator;
   $("#webSerialWarning").classList.toggle("hidden", hasSerial);
+  if ($("#detectUsbBoardBtn")) $("#detectUsbBoardBtn").disabled = !hasSerial;
   $("#usbWriteConfigBtn").disabled = !hasSerial;
   $("#usbTestSyncBtn").disabled = !hasSerial;
 
@@ -1888,6 +2021,8 @@ async function writeConfigViaUsb() {
   });
 
   if (reply?.ok) {
+    const selectedBoard = reply.board || $("#flashBoardSelect")?.value;
+    if (selectedBoard) await saveFrameBoardSelection(selectedBoard);
     toast(`Saved config for "${f.name}" to ESP32!`);
   } else {
     toast("No reply from ESP32 — press Reset or hold KEY2 on boot and try again");
@@ -2093,6 +2228,9 @@ async function openSettingsDrawer() {
   $("#setFrameSubtitle").value = f.subtitle || "";
   if ($("#setDisplayProfile")) {
     $("#setDisplayProfile").value = f.display_profile || "spectra6_73";
+  }
+  if ($("#setBoardId")) {
+    $("#setBoardId").value = f.board_id || "waveshare-photopainter-73";
   }
   $("#setOrientation").value = f.orientation || "landscape";
   $("#setRefreshHours").value = String(f.refresh_hours || 24);
@@ -3226,6 +3364,7 @@ function renderAdminFleet(frames) {
     const subParts = [];
     if (f.subtitle) subParts.push(f.subtitle);
     subParts.push(f.display_name || '7.3" Spectra 6');
+    if (f.board_name) subParts.push(f.board_name);
     tr.querySelector(".f-meta").textContent = subParts.join(" · ");
     tr.querySelector(".f-nsfw-btn").textContent = f.is_nsfw ? "Remove NSFW tag" : "Tag NSFW";
     tr.querySelector(".f-batt").textContent = batt;
@@ -3655,7 +3794,11 @@ function bindEvents() {
   });
   $("#usbWriteConfigBtn").addEventListener("click", writeConfigViaUsb);
   $("#usbTestSyncBtn").addEventListener("click", triggerUsbSync);
-  $("#flashBoardSelect")?.addEventListener("change", refreshFlashBoardStatus);
+  $("#detectUsbBoardBtn")?.addEventListener("click", detectUsbBoard);
+  $("#flashBoardSelect")?.addEventListener("change", async () => {
+    await refreshFlashBoardStatus();
+    await saveFrameBoardSelection($("#flashBoardSelect").value);
+  });
   $("#openNewFrameBtn").addEventListener("click", () => {
     $("#newFrameForm").reset();
     $("#newFrameModal").classList.remove("hidden");
@@ -4278,6 +4421,9 @@ function bindEvents() {
         if ($("#setDisplayProfile")?.value) {
           patchPayload.display_profile = $("#setDisplayProfile").value;
         }
+        if ($("#setBoardId")?.value) {
+          patchPayload.board_id = $("#setBoardId").value;
+        }
       }
       await api(`/api/frames/${f.id}`, {
         method: "PATCH",
@@ -4359,6 +4505,7 @@ function bindEvents() {
           name: $("#newFrameName").value.trim(),
           subtitle: $("#newFrameSubtitle").value.trim(),
           display_profile: $("#newFrameDisplay")?.value || "spectra6_73",
+          board_id: $("#newFrameBoard")?.value || null,
           adoptable: $("#newFrameAdoptable").checked,
           is_nsfw: Boolean($("#newFrameNsfw")?.checked),
         }),

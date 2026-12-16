@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod auth;
 pub mod config;
 pub mod crypto;
@@ -1714,10 +1716,59 @@ pub async fn run_self_tests() -> Result<(), String> {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+
+        // 24. Board-aware flash cache budget (16MB PhotoPainter vs 4MB Feather S2) & /api/displays boards registry
+        let (st, _, disp_b) = send(&app, Request::builder().uri("/api/displays").body(Body::empty()).unwrap()).await;
+        assert_eq!(st, StatusCode::OK);
+        let disp_j: Value = serde_json::from_slice(&disp_b).unwrap();
+        let boards = disp_j["boards"].as_array().unwrap();
+        assert!(boards.iter().any(|b| b["key"] == "inky_feather_s2" && b["flash_budget_bytes"] == 850_000));
+        assert!(boards.iter().any(|b| b["key"] == "photopainter_73" && b["flash_budget_bytes"] == 11_500_000));
+
+        let (st, _, s2_fb) = send(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/frames")
+                .header(header::COOKIE, &sso_admin_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Inky Feather Test",
+                        "board_id": "inky_feather_s2",
+                        "adoptable": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let s2_fj: Value = serde_json::from_slice(&s2_fb).unwrap();
+        assert_eq!(s2_fj["frame"]["board_id"], "inky-impression-73-feather-s2");
+        assert_eq!(s2_fj["frame"]["flash_budget_bytes"], 850_000);
+        let s2_fid = s2_fj["frame"]["id"].as_str().unwrap();
+
+        let (st, _, s3_fb) = send(
+            &app,
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/frames/{s2_fid}"))
+                .header(header::COOKIE, &sso_admin_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"board_id":"photopainter_73"}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&s3_fb).unwrap()["frame"]["flash_budget_bytes"],
+            11_500_000
+        );
     }
 
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 23 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 24 SUITES PASSED");
     Ok(())
 }
 
