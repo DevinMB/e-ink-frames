@@ -1476,6 +1476,24 @@ impl Database {
         self.get_frame(frame_id)
     }
 
+    pub fn set_frame_board_id(&self, frame_id: &str, board_id: &str) -> Result<Option<FrameRow>, String> {
+        let clean: String = board_id
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .take(64)
+            .collect();
+        if !clean.is_empty() {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute(
+                "UPDATE frames SET board_id = ?1 WHERE id = ?2",
+                params![clean, frame_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        self.get_frame(frame_id)
+    }
+
     pub fn set_low_battery_alerted(&self, frame_id: &str, alerted_at: Option<&str>) -> Result<(), String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(

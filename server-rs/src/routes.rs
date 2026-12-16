@@ -90,6 +90,7 @@ fn serialize_frame(
     user_role_override: Option<&str>,
 ) -> Value {
     let prof = displays::get_profile(Some(&f.display_profile));
+    let board_spec = resolve_board_spec(f.board_id.as_deref());
     let cover_url = if include_cover {
         f.cover_preview_rel
             .as_deref()
@@ -122,6 +123,8 @@ fn serialize_frame(
         "firmware_channel": f.firmware_channel,
         "firmware_version": f.firmware_version,
         "board_id": f.board_id,
+        "board_key": board_spec.key,
+        "board_name": board_spec.short_name,
         "adoptable": f.adoptable,
         "display_profile": prof.id,
         "display_name": prof.short_name,
@@ -141,7 +144,7 @@ fn serialize_frame(
         "note_count": f.note_count,
         "latest_note_body": f.latest_note_body,
         "latest_note_author": f.latest_note_author,
-        "flash_budget_bytes": 11_500_000i64,
+        "flash_budget_bytes": board_spec.flash_budget_bytes,
         "created_at": f.created_at,
     });
 
@@ -366,7 +369,22 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
 }
 
 pub async fn api_displays() -> Json<Value> {
-    Json(json!({ "displays": displays::list_profiles() }))
+    let boards: Vec<Value> = crate::config::BOARD_SPECS
+        .iter()
+        .map(|b| {
+            json!({
+                "key": b.key,
+                "board_id": b.board_id,
+                "name": b.name,
+                "short_name": b.short_name,
+                "chip_family": b.chip_family,
+                "flash_budget_bytes": b.flash_budget_bytes,
+                "usb_vendor_ids": b.usb_vendor_ids,
+                "usb_product_ids": b.usb_product_ids,
+            })
+        })
+        .collect();
+    Json(json!({ "displays": displays::list_profiles(), "boards": boards }))
 }
 
 // ---------- Auth & Google SSO ----------
@@ -731,6 +749,8 @@ pub struct FrameCreateIn {
     #[serde(default = "default_profile")]
     pub display_profile: String,
     #[serde(default)]
+    pub board_id: Option<String>,
+    #[serde(default)]
     pub is_nsfw: bool,
 }
 
@@ -757,7 +777,7 @@ pub async fn api_create_frame(
     if name.is_empty() || name.len() > 60 {
         return Err(err(StatusCode::BAD_REQUEST, "Frame name must be 1..60 chars"));
     }
-    let frame = state
+    let mut frame = state
         .db
         .create_frame(
             name,
@@ -770,6 +790,14 @@ pub async fn api_create_frame(
             body.is_nsfw,
         )
         .map_err(db_err)?;
+    if let Some(ref bid) = body.board_id {
+        if !bid.trim().is_empty() {
+            let resolved = resolve_board_spec(Some(bid));
+            if let Some(f2) = state.db.set_frame_board_id(&frame.id, resolved.board_id).map_err(db_err)? {
+                frame = f2;
+            }
+        }
+    }
     // If creating a personal (non-adoptable) frame, grant the creator explicit owner membership.
     // Adoptable frames stay unowned until the recipient claims them (preserving recipient privacy).
     let role_override = if !body.adoptable && admin.id != "local-admin" {
@@ -815,6 +843,7 @@ pub struct FrameUpdateIn {
     pub allow_open_wifi: Option<bool>,
     pub allow_friend_notes: Option<bool>,
     pub display_profile: Option<String>,
+    pub board_id: Option<String>,
     pub is_nsfw: Option<bool>,
     pub guest_mode: Option<bool>,
     pub friend_photo_mode: Option<String>,
@@ -843,7 +872,9 @@ pub async fn api_update_frame(
             // Non-member Admins may ONLY apply fleet-ops moderation (NSFW tag or OTA channel),
             // never mutate a user's personal frame metadata, token, or privacy settings.
             if user.is_admin() {
-                let only_fleet_ops = (body.is_nsfw.is_some() || body.firmware_channel.is_some())
+                let only_fleet_ops = (body.is_nsfw.is_some()
+                    || body.firmware_channel.is_some()
+                    || body.board_id.is_some())
                     && body.name.is_none()
                     && body.subtitle.is_none()
                     && body.orientation.is_none()
@@ -867,10 +898,10 @@ pub async fn api_update_frame(
     };
 
     let is_owner_or_local = eff_role == "owner" || eff_role == "admin";
-    if !user.is_admin() && body.firmware_channel.is_some() {
+    if !user.is_admin() && (body.firmware_channel.is_some() || body.board_id.is_some()) {
         return Err(err(
             StatusCode::FORBIDDEN,
-            "Admin privileges required for firmware OTA channel",
+            "Admin privileges required for firmware OTA channel or hardware board",
         ));
     }
     if !is_owner_or_local
@@ -922,6 +953,16 @@ pub async fn api_update_frame(
             )
             .map_err(db_err)?
             .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    }
+    if let Some(ref bid) = body.board_id {
+        if !bid.trim().is_empty() {
+            let resolved = resolve_board_spec(Some(bid));
+            updated = state
+                .db
+                .set_frame_board_id(&frame_id, resolved.board_id)
+                .map_err(db_err)?
+                .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+        }
     }
 
     Ok(Json(json!({
