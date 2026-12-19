@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=31" />
+  <link rel="stylesheet" href="/static/styles.css?v=32" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -824,6 +824,7 @@
             </div>
             <p class="field-hint hidden" id="usbDetectHint"></p>
           </div>
+          <ul class="usb-health hidden" id="usbHealth" aria-label="Board health check"></ul>
           <div class="alert-banner hidden" id="inkyWiringBox">
             <strong>8-Wire M/F Jumper Pinout (Adafruit ESP32-S2 Feather → Pimoroni PIM773 40-pin Header):</strong><br/>
             <code>SCK→Pin 23</code> · <code>MO→Pin 19</code> · <code>D10→Pin 24 (CS)</code> · <code>D9→Pin 15 (DC)</code> · <code>D6→Pin 13 (RST)</code> · <code>D5→Pin 11 (BUSY)</code> · <code>3V→Pin 1</code> · <code>GND→Pin 6</code>
@@ -933,6 +934,10 @@
           </div>
         </section>
 
+        <div class="usb-log-actions">
+          <button class="link-btn" id="usbLogDownloadBtn" type="button">Download setup log (.txt)</button>
+          <span class="usb-log-note">Wi-Fi names and IP addresses are hidden.</span>
+        </div>
         <details class="usb-log-details" id="usbLogDetails">
           <summary>Technical USB log</summary>
           <pre class="serial-console" id="serialConsole">Ready. Connect your frame via USB-C and click a button above.</pre>
@@ -1336,6 +1341,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=31"></script>
+  <script src="/static/app.js?v=32"></script>
 </body>
 </html>

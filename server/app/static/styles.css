@@ -4573,3 +4573,17 @@ body.diary-active .admin-body {
   .fs-thumb { width: 104px; }
   .fs-title { font-size: 14px; }
 }
+
+/* ---------- USB setup: board health checklist + log download ---------- */
+.usb-health {
+  list-style: none; margin: 12px 0 0; padding: 12px 14px; display: grid; gap: 6px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-subtle);
+}
+.usb-health li { display: grid; grid-template-columns: 18px 1fr; gap: 8px; font-size: 13.5px; color: var(--ink); }
+.usb-health li .ic { font-weight: 700; text-align: center; }
+.usb-health li.ok .ic { color: var(--ok); }
+.usb-health li.warn .ic { color: var(--brass); }
+.usb-health li.bad .ic { color: var(--danger); }
+.usb-health li .sub { display: block; color: var(--ink-muted); font-size: 12.5px; }
+.usb-log-actions { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; margin: 14px 0 6px; }
+.usb-log-note { font-size: 12px; color: var(--ink-soft); }

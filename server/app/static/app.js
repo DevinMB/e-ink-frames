@@ -1883,6 +1883,101 @@ async function submitUpload() {
 
 // ---------- USB Flash & Web Serial Provisioning ----------
 
+// Board health checklist shown right after the board answers a ping, so it's obvious
+// the frame is connected, healthy and ready for the next step.
+function renderUsbHealth(reply, boardLabel) {
+  const ul = $("#usbHealth");
+  if (!ul) return;
+  ul.textContent = "";
+  if (!reply) {
+    ul.classList.add("hidden");
+    return;
+  }
+  const items = [];
+  items.push({ s: "ok", t: `Connected: ${boardLabel}` });
+  const latest = activeFrame()?.latest_firmware_version;
+  if (reply.version) {
+    const outdated = latest && reply.version !== latest;
+    items.push({
+      s: outdated ? "warn" : "ok",
+      t: `FrameHub firmware v${reply.version}`,
+      sub: outdated ? `v${latest} is available. It installs by itself at a check-in, or use Step 2 now.` : "Up to date",
+    });
+  }
+  if (reply.pmu_ok === false) {
+    items.push({
+      s: "bad",
+      t: "Power chip isn't responding",
+      sub: "Unplug USB-C and the battery connector for 10 seconds, plug the battery back in, then USB-C, and check again.",
+    });
+  } else if (reply.pmu_ok === true) {
+    items.push({ s: "ok", t: "Power chip OK" });
+  }
+  if (reply.battery_pct != null && reply.battery_pct >= 0) {
+    const v = reply.battery_mv ? ` (${(reply.battery_mv / 1000).toFixed(2)} V)` : "";
+    items.push({
+      s: reply.battery_pct <= 20 && !reply.usb_charging ? "warn" : "ok",
+      t: `Battery ${reply.battery_pct}%${v}${reply.usb_charging ? " · charging from USB" : ""}`,
+    });
+  }
+  items.push(reply.configured
+    ? { s: "ok", t: `Set up as "${reply.slug}"`, sub: "Wi-Fi saved on the board. Use Step 3 to change it." }
+    : { s: "warn", t: "Not set up yet", sub: "Enter Wi-Fi in Step 3 and click Save & Sync Frame." });
+  if (reply.cached_count != null) {
+    const where = reply.storage === "sdcard" ? "microSD card" : "built-in memory";
+    items.push({ s: "ok", t: `${reply.cached_count} photo${reply.cached_count === 1 ? "" : "s"} saved on the ${where}` });
+  }
+  const icon = { ok: "✓", warn: "!", bad: "✕" };
+  for (const it of items) {
+    const li = document.createElement("li");
+    li.className = it.s;
+    const ic = document.createElement("span");
+    ic.className = "ic";
+    ic.textContent = icon[it.s];
+    const body = document.createElement("span");
+    body.textContent = it.t;
+    if (it.sub) {
+      const sub = document.createElement("span");
+      sub.className = "sub";
+      sub.textContent = it.sub;
+      body.appendChild(sub);
+    }
+    li.append(ic, body);
+    ul.appendChild(li);
+  }
+  ul.classList.remove("hidden");
+}
+
+// Download the whole USB session log as text for troubleshooting. Wi-Fi network
+// names and IP addresses are masked; the firmware never prints passwords or tokens.
+function downloadUsbLog() {
+  const raw = $("#serialConsole")?.textContent || "";
+  const masked = raw
+    .replace(/(Trying|Connected to|Failed|Skipping) '[^']*'/g, "$1 '<wifi network>'")
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "<ip>");
+  const f = activeFrame();
+  const header = [
+    "FrameHub USB setup log",
+    `Saved: ${new Date().toISOString()}`,
+    `Frame: ${f ? `${f.name} (${f.slug})` : "none selected"}`,
+    `Board selection: ${$("#flashBoardSelect")?.value || "?"}`,
+    `Browser: ${navigator.userAgent}`,
+    "Wi-Fi network names and IP addresses are masked.",
+    "----------------------------------------",
+  ].join("\n");
+  const blob = new Blob([`${header}\n${masked}\n`], { type: "text/plain" });
+  const a = document.createElement("a");
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+  a.href = URL.createObjectURL(blob);
+  a.download = `framehub-usb-log-${f?.slug || "frame"}-${stamp}.txt`;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    URL.revokeObjectURL(a.href);
+    a.remove();
+  }, 500);
+}
+
 function logSerial(line) {
   const box = $("#serialConsole");
   const ts = new Date().toLocaleTimeString([], { hour12: false });
@@ -2332,6 +2427,7 @@ async function detectUsbBoard() {
       const msg = `${boardLabel} running FrameHub v${pingReply.version || "?"} · ${storageLabel}${rebootNote}`;
       logSerial(`Verified: ${msg}`);
       if (hint) { hint.textContent = msg; hint.classList.remove("hidden"); }
+      renderUsbHealth(pingReply, boardLabel);
       setUsbStepProgress({
         step1: "done",
         step2: "done",
@@ -2423,6 +2519,7 @@ async function openFlashModal() {
   setUsbLiveStatus("", "Plug your frame into USB-C", "Click Check Board below — or jump straight to Step 2 if this is a brand-new board.");
 
   $("#serialConsole").textContent = `Ready to set up "${f.name}" (${f.slug}). Plug in your frame via USB-C.`;
+  renderUsbHealth(null);
   $("#flashModal").classList.remove("hidden");
   await refreshFlashBoardStatus();
 }
@@ -4353,6 +4450,7 @@ function bindEvents() {
   $("#usbTestSyncBtn").addEventListener("click", triggerUsbSync);
   $("#detectUsbBoardBtn")?.addEventListener("click", detectUsbBoard);
   $("#usbAutoSyncCheck")?.addEventListener("change", updateUsbSaveBtnLabel);
+  $("#usbLogDownloadBtn")?.addEventListener("click", downloadUsbLog);
   $("#toggleWifiPass1Btn")?.addEventListener("click", () => {
     const inp = $("#wifiPass1");
     const btn = $("#toggleWifiPass1Btn");
