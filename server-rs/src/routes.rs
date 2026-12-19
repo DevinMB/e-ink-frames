@@ -154,6 +154,7 @@ fn serialize_frame(
     if eff_role == "owner" || eff_role == "admin" || include_admin_secrets {
         if let Some(m) = obj.as_object_mut() {
             m.insert("token".to_string(), json!(f.token));
+            m.insert("wifi_ssid".to_string(), json!(f.wifi_ssid));
         }
     }
     if include_admin_secrets {
@@ -1214,8 +1215,20 @@ pub async fn api_get_frame_wifi(
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
     auth::require_frame_access(&user, &frame_id, "viewer", &state.db).map_err(from_auth_err)?;
     let nets = state.db.list_frame_wifi(&frame_id, false).map_err(db_err)?;
+    // What the board itself reported at its last check-in: names only, never passwords.
+    let on_frame_ssids: Vec<String> = frame
+        .board_wifi_ssids
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
     Ok(Json(json!({
         "networks": nets,
+        "on_frame": {
+            "ssids": on_frame_ssids,
+            "connected": frame.wifi_ssid,
+            "reported_at": frame.board_wifi_reported_at,
+            "rssi": frame.rssi,
+        },
         "allow_open_wifi": frame.allow_open_wifi,
         "wifi_version": frame.wifi_version,
         "max_networks": crate::db::MAX_WIFI_NETWORKS,
@@ -3247,6 +3260,24 @@ pub struct TelemetryIn {
     pub storage: Option<String>,
     pub storage_total_kb: Option<i64>,
     pub storage_used_kb: Option<i64>,
+    /// Network the device is connected to right now (firmware >= 2.4.5).
+    pub wifi_ssid: Option<String>,
+    /// Names of all networks saved on the board, priority order. Never passwords.
+    pub wifi_saved: Option<Vec<String>>,
+}
+
+/// SSIDs are at most 32 bytes; drop control characters so a hostile name can't
+/// smuggle anything odd into the UI or logs.
+fn clean_ssid(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in raw.chars().filter(|c| !c.is_control()) {
+        if out.len() + c.len_utf8() > 32 {
+            break;
+        }
+        out.push(c);
+    }
+    let out = out.trim().to_string();
+    (!out.is_empty()).then_some(out)
 }
 
 pub async fn device_telemetry(
@@ -3296,6 +3327,16 @@ pub async fn device_telemetry(
         if matches!(kind, "sdcard" | "littlefs") && total > 0 {
             let _ = state.db.set_frame_storage(&frame.id, kind, total, used);
         }
+    }
+    if let Some(saved) = body.wifi_saved.as_ref() {
+        let mut names: Vec<String> = Vec::new();
+        for n in saved.iter().filter_map(|s| clean_ssid(s)) {
+            if !names.contains(&n) && names.len() < crate::db::MAX_WIFI_NETWORKS {
+                names.push(n);
+            }
+        }
+        let connected = body.wifi_ssid.as_deref().and_then(clean_ssid);
+        let _ = state.db.set_frame_board_wifi(&frame.id, connected.as_deref(), &names);
     }
     state
         .metrics

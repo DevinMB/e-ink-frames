@@ -888,6 +888,7 @@ function renderFrameStatus(frame, approvedPhotos) {
   if (frame.battery_pct != null) {
     parts.push(frame.battery_pct <= 20 ? { warn: true, t: `Battery low (${frame.battery_pct}%)` } : { t: `Battery ${frame.battery_pct}%` });
   }
+  if (frame.wifi_ssid) parts.push({ t: `On “${frame.wifi_ssid}” Wi-Fi` });
   const album = approvedPhotos.length;
   const onFrame = frame.cached_count ?? 0;
   if (album > 0) {
@@ -1881,6 +1882,92 @@ async function submitUpload() {
   }
 }
 
+// ---------- Wi-Fi display helpers ----------
+
+// Plain-language signal strength from RSSI (dBm).
+function wifiSignal(rssi) {
+  if (rssi == null || Number.isNaN(Number(rssi))) return null;
+  if (rssi >= -60) return { bars: 3, label: "Strong signal" };
+  if (rssi >= -72) return { bars: 2, label: "Good signal" };
+  return { bars: 1, label: "Weak signal" };
+}
+
+// Wi-Fi glyph with 1–3 lit arcs.
+function wifiIcon(bars = 3) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", "wifi-ic");
+  svg.setAttribute("aria-hidden", "true");
+  ["M12 19h.01", "M8.6 15.4a4.8 4.8 0 0 1 6.8 0", "M5.2 12a9.6 9.6 0 0 1 13.6 0", "M1.8 8.6a14.4 14.4 0 0 1 20.4 0"].forEach((d, i) => {
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", d);
+    if (i > bars) p.setAttribute("class", "off");
+    svg.appendChild(p);
+  });
+  return svg;
+}
+
+function lockIcon() {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", "lock-ic");
+  svg.setAttribute("aria-label", "Password protected");
+  const body = document.createElementNS(ns, "rect");
+  Object.entries({ x: 5, y: 11, width: 14, height: 10, rx: 2 }).forEach(([k, v]) => body.setAttribute(k, v));
+  const shackle = document.createElementNS(ns, "path");
+  shackle.setAttribute("d", "M8 11V8a4 4 0 0 1 8 0v3");
+  svg.append(body, shackle);
+  return svg;
+}
+
+// "Saved on the frame" panel in Settings: the networks the board itself reported at
+// its last check-in (names only; passwords never leave the frame).
+function renderOnFrameWifi(frame, onFrame, serverNets = []) {
+  const list = $("#onFrameWifiList");
+  const note = $("#onFrameWifiNote");
+  const when = $("#onFrameWifiWhen");
+  if (!list || !note || !when) return;
+  list.textContent = "";
+  when.textContent = "";
+  note.classList.remove("pending");
+  const ssids = Array.isArray(onFrame?.ssids) ? onFrame.ssids : [];
+  if (!onFrame?.reported_at) {
+    note.textContent = frame.last_seen_at
+      ? "The frame will list its saved networks here after its next check-in."
+      : "Once the frame checks in, the networks saved on it will show up here.";
+    return;
+  }
+  const ago = (Date.now() - Date.parse(onFrame.reported_at)) / 1000;
+  when.textContent = Number.isFinite(ago) ? `Updated ${fmtSpan(ago)} ago` : "";
+  if (!ssids.length) {
+    note.textContent = "No networks saved yet. Add one below, or set the frame up over USB.";
+    return;
+  }
+  const signal = wifiSignal(onFrame.rssi);
+  ssids.forEach((ssid) => {
+    const connected = ssid === onFrame.connected;
+    const li = document.createElement("li");
+    li.className = `onframe-wifi-item${connected ? " is-connected" : ""}`;
+    li.appendChild(wifiIcon(connected && signal ? signal.bars : 3));
+    const name = document.createElement("span");
+    name.className = "onframe-wifi-name";
+    name.textContent = ssid;
+    const tag = document.createElement("span");
+    tag.className = `onframe-wifi-tag${connected ? " ok" : ""}`;
+    tag.textContent = connected ? (signal ? `Connected · ${signal.label}` : "Connected") : "Saved";
+    li.append(name, tag);
+    list.appendChild(li);
+  });
+  const wanted = serverNets.map((n) => n.ssid);
+  const pending = wanted.length > 0 && wanted.join("\n") !== ssids.join("\n");
+  note.classList.toggle("pending", pending);
+  note.textContent = pending
+    ? "Your latest changes reach the frame at its next check-in."
+    : "Passwords stay on the frame and are never shown here.";
+}
+
 // ---------- USB Flash & Web Serial Provisioning ----------
 
 // Board health checklist shown right after the board answers a ping, so it's obvious
@@ -1920,8 +2007,15 @@ function renderUsbHealth(reply, boardLabel) {
       t: `Battery ${reply.battery_pct}%${v}${reply.usb_charging ? " · charging from USB" : ""}`,
     });
   }
+  const savedNames = Array.isArray(reply.wifi_ssids) ? reply.wifi_ssids : [];
   items.push(reply.configured
-    ? { s: "ok", t: `Set up as "${reply.slug}"`, sub: "Wi-Fi saved on the board. Use Step 3 to change it." }
+    ? {
+      s: "ok",
+      t: `Set up as "${reply.slug}"`,
+      sub: savedNames.length
+        ? `Saved Wi-Fi: ${savedNames.join(", ")}`
+        : "Wi-Fi saved on the board. Use Step 3 to change it.",
+    }
     : { s: "warn", t: "Not set up yet", sub: "Enter Wi-Fi in Step 3 and click Save & Sync Frame." });
   if (reply.cached_count != null) {
     const where = reply.storage === "sdcard" ? "microSD card" : "built-in memory";
@@ -2079,6 +2173,19 @@ function containsBytes(haystack, needle) {
   return false;
 }
 
+// Wait up to `ms` for the next serial chunk without losing data. A read() that hasn't
+// finished stays pending on the reader and is reused by the next call; abandoning it
+// would silently drop whatever bytes it later receives (e.g. a slow command's reply).
+async function readChunk(reader, ms) {
+  if (!reader.__pending) reader.__pending = reader.read();
+  const res = await Promise.race([
+    reader.__pending,
+    new Promise((r) => setTimeout(() => r({ timeout: true }), ms)),
+  ]);
+  if (!res.timeout) reader.__pending = null;
+  return res;
+}
+
 async function probeAndWatchdogResetRom(reader, writer, boardKey, usbInfo) {
   const syncPayload = new Uint8Array(36);
   syncPayload.set([0x07, 0x07, 0x12, 0x20], 0);
@@ -2091,10 +2198,7 @@ async function probeAndWatchdogResetRom(reader, writer, boardKey, usbInfo) {
     await writer.write(syncPkt);
     const until = Date.now() + 380;
     while (Date.now() < until) {
-      const res = await Promise.race([
-        reader.read(),
-        new Promise((r) => setTimeout(() => r({ timeout: true }), 140)),
-      ]);
+      const res = await readChunk(reader, 140);
       if (res.timeout) continue;
       if (res.done) break;
       for (const b of res.value) rx.push(b);
@@ -2159,10 +2263,7 @@ async function readUntilJsonOrReady(reader, decoder, stateRef, { stopOnReady = f
   let sawDownload = false;
   let jsonReply = null;
   while (Date.now() < deadline) {
-    const res = await Promise.race([
-      reader.read(),
-      new Promise((r) => setTimeout(() => r({ timeout: true }), 220)),
-    ]);
+    const res = await readChunk(reader, 220);
     if (res.timeout) continue;
     if (res.done) break;
     stateRef.buf += decoder.decode(res.value, { stream: true });
@@ -2257,12 +2358,15 @@ async function sendOnSession(session, payloadObj, waitMs = 6000, { boardKey = "p
   await session.writer.write(session.encoder.encode(msg));
   logSerial(`Sent command: ${payloadObj.cmd}`);
 
-  const firstWait = Math.min(waitMs, payloadObj.cmd === "sync" ? waitMs : 2400);
+  // Long-running commands get one full wait and are never re-sent (a resend would
+  // leave a stray reply in the buffer for the next command).
+  const longCmd = payloadObj.cmd === "sync" || payloadObj.cmd === "scan";
+  const firstWait = Math.min(waitMs, longCmd ? waitMs : 2400);
   let res = await readUntilJsonOrReady(session.reader, session.decoder, session.bufState, { waitMs: firstWait });
   if (res.jsonReply) return { reply: res.jsonReply, session };
 
   // One clean retry in case board finished booting right after the first write
-  if (payloadObj.cmd !== "sync") {
+  if (!longCmd) {
     await session.writer.write(session.encoder.encode(msg));
     logSerial(`Retrying command: ${payloadObj.cmd}`);
     res = await readUntilJsonOrReady(session.reader, session.decoder, session.bufState, {
@@ -2428,6 +2532,7 @@ async function detectUsbBoard() {
       logSerial(`Verified: ${msg}`);
       if (hint) { hint.textContent = msg; hint.classList.remove("hidden"); }
       renderUsbHealth(pingReply, boardLabel);
+      applyUsbSavedWifi(pingReply.wifi_ssids);
       setUsbStepProgress({
         step1: "done",
         step2: "done",
@@ -2471,6 +2576,189 @@ async function detectUsbBoard() {
   } finally {
     await closeSerialSession(session);
     if (detectBtn) { detectBtn.disabled = !("serial" in navigator); detectBtn.textContent = "Check Board"; }
+  }
+}
+
+// Wi-Fi the board already has saved (from its ping reply). Prefills Step 3 and tells the
+// user they don't need to retype passwords: the firmware keeps a saved password when the
+// same network is sent with a blank one.
+const USB_SSID_IDS = [1, 2, 3];
+
+function refreshUsbPassPlaceholders() {
+  const saved = state.usbSavedSsids || [];
+  for (const idx of USB_SSID_IDS) {
+    const ssidEl = $(`#wifiSsid${idx}`);
+    const passEl = $(`#wifiPass${idx}`);
+    if (!ssidEl || !passEl) continue;
+    if (!passEl.dataset.ph) passEl.dataset.ph = passEl.placeholder;
+    const isSaved = saved.includes(ssidEl.value.trim());
+    passEl.placeholder = isSaved ? "Saved on frame ✓" : passEl.dataset.ph;
+    passEl.classList.toggle("has-saved", isSaved);
+  }
+}
+
+function applyUsbSavedWifi(ssids) {
+  if (!Array.isArray(ssids)) return;
+  state.usbSavedSsids = ssids.slice();
+  USB_SSID_IDS.forEach((idx, i) => {
+    const el = $(`#wifiSsid${idx}`);
+    if (!el || el.dataset.userEdited === "1") return;
+    if (ssids[i]) el.value = ssids[i];
+    else if (i > 0) el.value = "";
+  });
+  if (ssids.length > 1 && $("#usbMoreOptionsDetails")) $("#usbMoreOptionsDetails").open = true;
+  refreshUsbPassPlaceholders();
+
+  const box = $("#usbSavedWifi");
+  if (!box) return;
+  box.textContent = "";
+  if (!ssids.length) {
+    box.classList.add("hidden");
+    return;
+  }
+  const ic = document.createElement("span");
+  ic.className = "ic";
+  ic.textContent = "✓";
+  const body = document.createElement("span");
+  const lead = document.createElement("strong");
+  lead.textContent = ssids.length === 1 ? "This frame already knows your Wi-Fi." : `This frame already knows ${ssids.length} Wi-Fi networks.`;
+  const names = document.createElement("span");
+  names.className = "names";
+  ssids.forEach((n) => {
+    const chip = document.createElement("span");
+    chip.className = "ssid-chip";
+    chip.textContent = n;
+    names.appendChild(chip);
+  });
+  const sub = document.createElement("span");
+  sub.className = "sub";
+  sub.textContent = "No need to retype the passwords. Leave them blank and click Save & Sync Frame.";
+  body.append(lead, names, sub);
+  box.append(ic, body);
+  box.classList.remove("hidden");
+}
+
+function resetUsbWifiHelpers() {
+  state.usbSavedSsids = [];
+  state.usbLastSsidInput = "wifiSsid1";
+  USB_SSID_IDS.forEach((idx) => {
+    const el = $(`#wifiSsid${idx}`);
+    if (el) delete el.dataset.userEdited;
+  });
+  $("#usbSavedWifi")?.classList.add("hidden");
+  $("#usbNearby")?.classList.add("hidden");
+  if ($("#usbNearbyChips")) $("#usbNearbyChips").textContent = "";
+  if ($("#usbNearbySsids")) $("#usbNearbySsids").textContent = "";
+  refreshUsbPassPlaceholders();
+}
+
+function pickNearbySsid(ssid) {
+  const el = $(`#${state.usbLastSsidInput || "wifiSsid1"}`) || $("#wifiSsid1");
+  if (!el) return;
+  if (el.id !== "wifiSsid1" && $("#usbMoreOptionsDetails")) $("#usbMoreOptionsDetails").open = true;
+  el.value = ssid;
+  el.dataset.userEdited = "1";
+  refreshUsbPassPlaceholders();
+  const pass = $(`#${el.id.replace("Ssid", "Pass")}`);
+  if (pass && !(state.usbSavedSsids || []).includes(ssid)) pass.focus();
+  else el.focus();
+  $$("#usbNearbyChips .nearby-chip").forEach((c) => c.classList.toggle("selected", c.dataset.ssid === ssid));
+}
+
+function renderUsbNearby(networks) {
+  const wrap = $("#usbNearby");
+  const chips = $("#usbNearbyChips");
+  const dl = $("#usbNearbySsids");
+  if (!wrap || !chips) return;
+  chips.textContent = "";
+  if (dl) dl.textContent = "";
+  const saved = state.usbSavedSsids || [];
+  if (!networks.length) {
+    const empty = document.createElement("p");
+    empty.className = "usb-nearby-empty";
+    empty.textContent = "No networks found. The frame only sees 2.4 GHz Wi-Fi, so 5 GHz-only networks won't appear. Try moving it closer to the router.";
+    chips.appendChild(empty);
+  }
+  networks.forEach((n) => {
+    const sig = wifiSignal(n.rssi) || { bars: 1, label: "" };
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "nearby-chip";
+    btn.dataset.ssid = n.ssid;
+    btn.title = sig.label;
+    btn.appendChild(wifiIcon(sig.bars));
+    const name = document.createElement("span");
+    name.className = "nearby-name";
+    name.textContent = n.ssid;
+    btn.appendChild(name);
+    if (saved.includes(n.ssid)) {
+      const tag = document.createElement("span");
+      tag.className = "nearby-tag";
+      tag.textContent = "Saved";
+      btn.appendChild(tag);
+    }
+    if (n.secure) btn.appendChild(lockIcon());
+    btn.addEventListener("click", () => pickNearbySsid(n.ssid));
+    chips.appendChild(btn);
+    if (dl) {
+      const opt = document.createElement("option");
+      opt.value = n.ssid;
+      dl.appendChild(opt);
+    }
+  });
+  wrap.classList.remove("hidden");
+}
+
+async function scanNearbyWifiViaUsb() {
+  if (!("serial" in navigator)) return;
+  const boardKey = $("#flashBoardSelect")?.value || "photopainter_73";
+  const btn = $("#usbScanWifiBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "Looking…"; }
+  let session = null;
+  try {
+    session = await openFrameSerialSession(boardKey, { allowRebootRecovery: true });
+    if (session?.needsReselectAfterReboot) {
+      toast("Board rebooted. Click Find nearby networks once more.");
+      return;
+    }
+    const ping = await sendOnSession(session, { cmd: "ping" }, 3200, { boardKey, allowRebootRecovery: true });
+    session = ping.session;
+    if (ping.needsReselectAfterReboot) {
+      toast("Board rebooted. Click Find nearby networks once more.");
+      return;
+    }
+    if (!ping.reply?.ok) {
+      toast("No reply from the frame. Install the firmware in Step 2 first.");
+      return;
+    }
+    if (!Array.isArray(ping.reply.wifi_ssids)) {
+      const latest = activeFrame()?.latest_firmware_version;
+      toast(`Finding networks needs newer firmware${latest ? ` (v${latest})` : ""}. Install it in Step 2, then try again.`);
+      return;
+    }
+    applyUsbSavedWifi(ping.reply.wifi_ssids);
+    setUsbLiveStatus("working", "Looking for nearby Wi-Fi…", "The frame is listening for networks (a few seconds).");
+    const res = await sendOnSession(session, { cmd: "scan" }, 9000, { boardKey, allowRebootRecovery: false });
+    session = res.session;
+    if (!res.reply?.ok) {
+      setUsbLiveStatus("error", "Couldn't scan for Wi-Fi", "Type your network name instead, or try again.");
+      return;
+    }
+    const nets = Array.isArray(res.reply.networks) ? res.reply.networks : [];
+    renderUsbNearby(nets);
+    setUsbLiveStatus(
+      "ready",
+      nets.length ? `Found ${nets.length} network${nets.length === 1 ? "" : "s"} nearby` : "No Wi-Fi found nearby",
+      nets.length ? "Tap yours below, enter its password (unless it's already saved), then click Save & Sync Frame." : "Type your network name instead."
+    );
+  } catch (err) {
+    if (err?.name !== "NotFoundError") {
+      logSerial(`USB scan error: ${err.message}`);
+      toast(err.message);
+    }
+  } finally {
+    await closeSerialSession(session);
+    if (btn) { btn.disabled = !("serial" in navigator); btn.textContent = "Find nearby networks"; }
   }
 }
 
@@ -2520,6 +2808,8 @@ async function openFlashModal() {
 
   $("#serialConsole").textContent = `Ready to set up "${f.name}" (${f.slug}). Plug in your frame via USB-C.`;
   renderUsbHealth(null);
+  resetUsbWifiHelpers();
+  if ($("#usbScanWifiBtn")) $("#usbScanWifiBtn").disabled = !hasSerial;
   $("#flashModal").classList.remove("hidden");
   await refreshFlashBoardStatus();
 }
@@ -2537,6 +2827,11 @@ async function writeConfigViaUsb() {
     const pass = $(`#wifiPass${idx}`).value;
     if (ssid) wifi.push({ ssid, pass });
   }
+  // The form has 3 fields but the board can hold 5: keep any extra saved networks
+  // (sent with a blank password, so the board keeps their passwords).
+  (state.usbSavedSsids || []).slice(USB_SSID_IDS.length).forEach((ssid) => {
+    if (!wifi.some((w) => w.ssid === ssid)) wifi.push({ ssid, pass: "" });
+  });
   if (!wifi.length && !$("#usbAllowOpenWifi").checked) {
     toast("Enter your Wi-Fi network name first (or enable Van open Wi-Fi mode)");
     $("#wifiSsid1")?.focus();
@@ -2598,6 +2893,10 @@ async function writeConfigViaUsb() {
 
     const selectedBoard = reply.board || boardKey;
     if (selectedBoard) await saveFrameBoardSelection(selectedBoard);
+    if (Array.isArray(reply.wifi_ssids)) {
+      state.usbSavedSsids = reply.wifi_ssids.slice();
+      refreshUsbPassPlaceholders();
+    }
 
     if (!autoSync) {
       setUsbStepProgress({ step1: "done", step2: "done", step3: "done", badge2: "Installed", badge3: "Saved" });
@@ -2696,11 +2995,12 @@ async function triggerUsbSync() {
 
 // ---------- Settings Drawer & New Frame ----------
 
-function createWifiRow(net = {}) {
+function createWifiRow(net = {}, onFrameSsids = []) {
   const row = document.createElement("div");
   row.className = "wifi-row";
   if (net.id) row.dataset.id = net.id;
   row.dataset.hasPassword = net.has_password ? "1" : "0";
+  const savedOnFrame = Boolean(net.ssid) && onFrameSsids.includes(net.ssid);
 
   const idxSpan = document.createElement("span");
   idxSpan.className = "wifi-priority";
@@ -2717,7 +3017,9 @@ function createWifiRow(net = {}) {
   passInput.className = "wifi-pass-input";
   passInput.maxLength = 128;
   passInput.autocomplete = "new-password";
-  passInput.placeholder = net.has_password ? "•••••••• (saved)" : "Password (optional)";
+  passInput.placeholder = net.has_password
+    ? "•••••••• (saved)"
+    : savedOnFrame ? "Saved on the frame" : "Password (optional)";
 
   const removeBtn = document.createElement("button");
   removeBtn.type = "button";
@@ -2731,6 +3033,16 @@ function createWifiRow(net = {}) {
 
   row.append(idxSpan, ssidInput, passInput, removeBtn);
   return row;
+}
+
+// Only push Wi-Fi to the frame when something actually changed.
+function wifiFormSignature() {
+  const rows = $$("#wifiNetworksList .wifi-row");
+  return JSON.stringify({
+    ssids: rows.map((r) => r.querySelector(".wifi-ssid-input").value.trim()).filter(Boolean),
+    newPassword: rows.some((r) => r.querySelector(".wifi-pass-input").value.length > 0),
+    open: $("#setAllowOpenWifi").checked,
+  });
 }
 
 function renumberWifiRows() {
@@ -2903,10 +3215,20 @@ async function openSettingsDrawer() {
 
   const list = $("#wifiNetworksList");
   list.innerHTML = "";
+  renderOnFrameWifi(f, null);
   try {
     const wifiData = await api(`/api/frames/${f.id}/wifi`);
     $("#setAllowOpenWifi").checked = Boolean(wifiData.allow_open_wifi);
-    (wifiData.networks || []).forEach((n) => list.appendChild(createWifiRow(n)));
+    const serverNets = wifiData.networks || [];
+    const onFrameSsids = Array.isArray(wifiData.on_frame?.ssids) ? wifiData.on_frame.ssids : [];
+    renderOnFrameWifi(f, wifiData.on_frame, serverNets);
+    if (serverNets.length) {
+      serverNets.forEach((n) => list.appendChild(createWifiRow(n, onFrameSsids)));
+    } else {
+      // Nothing managed here yet: start from what's already on the frame so saving
+      // keeps those networks (blank password = the frame keeps its saved one).
+      onFrameSsids.forEach((ssid) => list.appendChild(createWifiRow({ ssid }, onFrameSsids)));
+    }
   } catch (err) {
     toast(err.message);
   }
@@ -2914,6 +3236,7 @@ async function openSettingsDrawer() {
     list.appendChild(createWifiRow());
   }
   renumberWifiRows();
+  state.wifiFormSnapshot = wifiFormSignature();
   if (isOwner) {
     loadFrameMembersUi(f.id);
   }
@@ -4451,6 +4774,15 @@ function bindEvents() {
   $("#detectUsbBoardBtn")?.addEventListener("click", detectUsbBoard);
   $("#usbAutoSyncCheck")?.addEventListener("change", updateUsbSaveBtnLabel);
   $("#usbLogDownloadBtn")?.addEventListener("click", downloadUsbLog);
+  $("#usbScanWifiBtn")?.addEventListener("click", scanNearbyWifiViaUsb);
+  USB_SSID_IDS.forEach((idx) => {
+    const el = $(`#wifiSsid${idx}`);
+    el?.addEventListener("focus", () => { state.usbLastSsidInput = el.id; });
+    el?.addEventListener("input", () => {
+      el.dataset.userEdited = "1";
+      refreshUsbPassPlaceholders();
+    });
+  });
   $("#toggleWifiPass1Btn")?.addEventListener("click", () => {
     const inp = $("#wifiPass1");
     const btn = $("#toggleWifiPass1Btn");
@@ -5112,16 +5444,19 @@ function bindEvents() {
         networks.push(entry);
       });
 
-      await api(`/api/frames/${f.id}/wifi`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          networks,
-          allow_open_wifi: $("#setAllowOpenWifi").checked,
-        }),
-      });
+      const wifiChanged = wifiFormSignature() !== state.wifiFormSnapshot;
+      if (wifiChanged) {
+        await api(`/api/frames/${f.id}/wifi`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            networks,
+            allow_open_wifi: $("#setAllowOpenWifi").checked,
+          }),
+        });
+      }
 
-      toast("Frame settings & encrypted Wi-Fi saved");
+      toast(wifiChanged ? "Saved. Wi-Fi changes reach the frame at its next check-in." : "Frame settings saved");
       closeModal("settingsDrawer");
       await loadFrames(true);
     } catch (err) {

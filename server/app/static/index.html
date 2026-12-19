@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=32" />
+  <link rel="stylesheet" href="/static/styles.css?v=33" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -660,8 +660,17 @@
         <hr class="divider" />
 
         <div class="pairing-box">
-          <div class="pairing-title">Wi-Fi Networks &amp; Van Mode (Encrypted OTA Sync)</div>
-          <p class="field-hint">Up to 5 priority SSIDs stored with AES-256-GCM encryption and synced to the frame over verified HTTPS. Leave password blank to keep an existing saved password.</p>
+          <div class="pairing-title">Wi-Fi</div>
+          <section class="onframe-wifi" id="onFrameWifi" aria-labelledby="onFrameWifiTitle">
+            <div class="onframe-wifi-head">
+              <span class="onframe-wifi-kicker" id="onFrameWifiTitle">Saved on the frame</span>
+              <span class="onframe-wifi-when" id="onFrameWifiWhen"></span>
+            </div>
+            <ul class="onframe-wifi-list" id="onFrameWifiList"></ul>
+            <p class="onframe-wifi-note" id="onFrameWifiNote"></p>
+          </section>
+          <div class="wifi-edit-head">Networks the frame should use</div>
+          <p class="field-hint">Up to 5, tried in this order. Changes reach the frame at its next check-in. For a network already saved on the frame, leave the password blank and it keeps the one it has. Passwords are encrypted and never shown again.</p>
           <div id="wifiNetworksList" class="wifi-list"></div>
           <button class="btn-secondary btn-sm" id="addWifiRowBtn" type="button">+ Add Wi-Fi network</button>
 
@@ -872,8 +881,11 @@
           <div class="wifi-grid">
             <div class="form-row-2">
               <div class="form-group">
-                <label for="wifiSsid1">Wi-Fi Network (SSID)</label>
-                <input type="text" id="wifiSsid1" placeholder="Home Wi-Fi name" autocomplete="off" />
+                <div class="label-row">
+                  <label for="wifiSsid1">Wi-Fi Network (SSID)</label>
+                  <button class="btn-link-sm" id="usbScanWifiBtn" type="button">Find nearby networks</button>
+                </div>
+                <input type="text" id="wifiSsid1" placeholder="Home Wi-Fi name" autocomplete="off" list="usbNearbySsids" />
               </div>
               <div class="form-group">
                 <label for="wifiPass1">Wi-Fi Password</label>
@@ -885,13 +897,20 @@
             </div>
           </div>
 
+          <datalist id="usbNearbySsids"></datalist>
+          <div class="usb-saved-wifi hidden" id="usbSavedWifi" aria-live="polite"></div>
+          <div class="usb-nearby hidden" id="usbNearby" aria-live="polite">
+            <div class="usb-nearby-head">Nearby networks <span class="usb-nearby-hint">Tap one to use it</span></div>
+            <div class="usb-nearby-chips" id="usbNearbyChips"></div>
+          </div>
+
           <details class="usb-more-details" id="usbMoreOptionsDetails">
             <summary>Backup Wi-Fi, Van mode &amp; advanced options</summary>
             <div class="usb-more-body">
               <div class="form-row-2">
                 <div class="form-group">
                   <label for="wifiSsid2">Wi-Fi #2 (Phone Hotspot / Backup)</label>
-                  <input type="text" id="wifiSsid2" placeholder="Optional backup SSID" autocomplete="off" />
+                  <input type="text" id="wifiSsid2" placeholder="Optional backup SSID" autocomplete="off" list="usbNearbySsids" />
                 </div>
                 <div class="form-group">
                   <label for="wifiPass2">Password</label>
@@ -901,7 +920,7 @@
               <div class="form-row-2">
                 <div class="form-group">
                   <label for="wifiSsid3">Wi-Fi #3 (Extra)</label>
-                  <input type="text" id="wifiSsid3" placeholder="Optional third SSID" autocomplete="off" />
+                  <input type="text" id="wifiSsid3" placeholder="Optional third SSID" autocomplete="off" list="usbNearbySsids" />
                 </div>
                 <div class="form-group">
                   <label for="wifiPass3">Password</label>
@@ -1341,6 +1360,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=32"></script>
+  <script src="/static/app.js?v=33"></script>
 </body>
 </html>
