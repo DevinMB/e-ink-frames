@@ -2,7 +2,7 @@
  * FrameHub ESP32-S3 Firmware for Waveshare ESP32-S3-PhotoPainter 7.3" (B0FWRJD8HZ)
  *
  * Features:
- *   - Full AXP2101 PMIC management (ALDO3 EPD rail, hardware fuel gauge, USB VBUS
+ *   - Full AXP2101 PMIC management (ALDO4 EPD_VCC rail, hardware fuel gauge, USB VBUS
  *     plug-in wake & charging monitor: Red LED charging, Green LED full, Off unplugged)
  *   - On-screen top-right "LOW BAT" badge when battery <= 20% (cleared immediately on USB plug-in)
  *   - Browser Web-Serial USB provisioning (zero recompiling per frame!)
@@ -37,7 +37,7 @@
 #include "root_cas.h"
 #include "spectra6_epd.h"
 
-static constexpr const char *FW_VERSION = "2.4.1";
+static constexpr const char *FW_VERSION = "2.4.2";
 #ifdef BOARD_INKY_FEATHER_S2
 static constexpr const char *BOARD_ID   = "inky-impression-73-feather-s2";
 static constexpr size_t MAX_PHOTOS_LITTLEFS = 4;  // 4MB flash dual-OTA layout (~896KB LittleFS)
@@ -230,12 +230,19 @@ bool initPmu() {
   pmu.setButtonBatteryChargeVoltage(3300);
   pmu.enableButtonBatteryCharge();
   pmu.setDC1Voltage(3300);
-  pmu.setALDO3Voltage(3300);  // EPD_VCC
+  // Rail map per Waveshare ESP32-S3-PhotoPainter schematic:
+  //   ALDO3 = Audio_VCC (codec/amp, unused by FrameHub -> kept off)
+  //   ALDO4 = EPD_VCC   (panel logic + high-voltage booster feed)
+  // The AXP2101 stays powered through ESP32 deep sleep, so rail state persists:
+  // EPD_VCC MUST be explicitly re-enabled on every wake (see setEpdPower). If it
+  // stays off, the panel is parasitically fed through its SPI pins and renders
+  // badly wrong colors (e.g. white snow drawn blue).
   pmu.setALDO4Voltage(3300);
   pmu.enableBattVoltageMeasure();
   pmu.enableBattDetection();
 
   // Keep unused audio codec rails powered down
+  pmu.disableALDO3();
   pmu.disableDC2();
   pmu.disableDC3();
   pmu.disableDC4();
@@ -255,17 +262,28 @@ bool initPmu() {
 void setEpdPower(bool on) {
   if (!pmuOk) return;
   if (on) {
-    pmu.setALDO3Voltage(3300);
-    pmu.enableALDO3();
-    delay(40);
+    pmu.setALDO4Voltage(3300);
+    pmu.enableALDO4();
+    delay(50);  // let EPD_VCC and the panel booster input settle before reset/init
   } else {
-    pmu.disableALDO3();
+    pmu.disableALDO4();
   }
 }
 
 BatteryReading readBattery() {
   if (!pmuOk) return {0, 0, false, false};
+  // Battery ADC + gauge are disabled before deep sleep and re-enabled in initPmu();
+  // the first conversions after that read 0 mV. Wait (bounded) for a real sample so
+  // we never report a phantom 0% battery.
   int mv = static_cast<int>(pmu.getBattVoltage());
+  for (int i = 0; i < 20 && mv < 2500 && pmu.isBatteryConnect(); i++) {
+    delay(25);
+    mv = static_cast<int>(pmu.getBattVoltage());
+  }
+  if (mv < 2500) {
+    // Still no valid sample (or no battery): report unknown rather than 0%.
+    return {0, -1, pmu.isVbusIn(), false};
+  }
   int pct = static_cast<int>(pmu.getBatteryPercent());
   if (pct < 0 || pct > 100) {
     pct = constrain(map(mv, 3300, 4180, 0, 100), 0, 100);
@@ -425,6 +443,30 @@ std::vector<String> listCachedPhotoIds() {
 
 String photoPath(const String &id) {
   return "/photos/" + id + ".bin";
+}
+
+// Each cached .bin has a tiny ".sha" sidecar holding the server's SHA-256 for that
+// render. When a photo is edited or re-rendered server-side its id stays the same but
+// its hash changes, so comparing sidecars is how edits actually reach the frame.
+String photoShaPath(const String &id) {
+  return "/photos/" + id + ".sha";
+}
+
+String readCachedSha(const String &id) {
+  File f = photoFs->open(photoShaPath(id), FILE_READ);
+  if (!f) return "";
+  String sha = f.readString();
+  f.close();
+  sha.trim();
+  return sha;
+}
+
+void writeCachedSha(const String &id, const String &sha) {
+  if (sha.isEmpty()) return;
+  File f = photoFs->open(photoShaPath(id), FILE_WRITE);
+  if (!f) return;
+  f.print(sha);
+  f.close();
 }
 
 // ---------- TLS Clock Sync, Multi-SSID & Captive-Portal-Safe Open Wi-Fi ----------
@@ -677,7 +719,7 @@ bool performOtaUpdate(const String &url, const String &expectedSha256, size_t ex
   return true;
 }
 
-bool downloadPhotoBin(const String &photoId) {
+bool downloadPhotoBin(const String &photoId, const String &sha) {
   String url = cfg.serverUrl;
   while (url.endsWith("/")) url.remove(url.length() - 1);
   url += "/api/device/" + cfg.slug + "/photos/" + photoId + ".bin";
@@ -724,6 +766,7 @@ bool downloadPhotoBin(const String &photoId) {
     String finalPath = photoPath(photoId);
     if (photoFs->exists(finalPath)) photoFs->remove(finalPath);
     photoFs->rename(tmpPath, finalPath);
+    writeCachedSha(photoId, sha);
     Serial.printf("[sync] Cached %s (%u bytes)\n", photoId.c_str(), static_cast<unsigned>(written));
     return true;
   }
@@ -744,8 +787,10 @@ void postTelemetry(const BatteryReading &bat, size_t cachedCount, const String &
   http.addHeader("Content-Type", "application/json");
 
   JsonDocument doc;
-  doc["battery_pct"] = bat.pct;
-  doc["battery_mv"] = bat.mv;
+  if (bat.pct >= 0 && bat.mv > 0) {
+    doc["battery_pct"] = bat.pct;
+    doc["battery_mv"] = bat.mv;
+  }
   doc["rssi"] = WiFi.RSSI();
   doc["cached_count"] = static_cast<int>(cachedCount);
   doc["firmware_version"] = FW_VERSION;
@@ -858,11 +903,14 @@ bool syncWithServer(const BatteryReading &bat) {
   }
 
   std::vector<String> remoteIds;
+  std::vector<String> remoteShas;
   JsonArray photos = doc["photos"].as<JsonArray>();
   for (JsonObject p : photos) {
     if (remoteIds.size() >= maxCachedPhotos) break;
     const char *id = p["id"];
-    if (id) remoteIds.push_back(String(id));
+    if (!id) continue;
+    remoteIds.push_back(String(id));
+    remoteShas.push_back(String(p["sha256"] | ""));
   }
   doc.clear();
   Serial.printf("[sync] Manifest OK (%u photos on server)\n", static_cast<unsigned>(remoteIds.size()));
@@ -874,17 +922,33 @@ bool syncWithServer(const BatteryReading &bat) {
     for (const auto &rid : remoteIds) {
       if (rid == lid) { keep = true; break; }
     }
-    if (!keep) photoFs->remove(photoPath(lid));
+    if (!keep) {
+      photoFs->remove(photoPath(lid));
+      photoFs->remove(photoShaPath(lid));
+    }
   }
 
   // Download missing photos (allow full batch while USB charging, up to 12 on battery)
   int maxBatch = bat.usbCharging ? static_cast<int>(maxCachedPhotos) : 12;
   int downloaded = 0;
-  for (const auto &rid : remoteIds) {
-    if (!photoFs->exists(photoPath(rid))) {
-      if (downloadPhotoBin(rid)) downloaded++;
+  int refreshed = 0;
+  for (size_t i = 0; i < remoteIds.size(); i++) {
+    const String &rid = remoteIds[i];
+    const String &rsha = remoteShas[i];
+    bool missing = !photoFs->exists(photoPath(rid));
+    // Stale = cached render no longer matches the server (edited / re-rendered photo).
+    // Legacy caches without a sidecar count as stale once, so they pick up new renders.
+    bool stale = !missing && rsha.length() > 0 && readCachedSha(rid) != rsha;
+    if (missing || stale) {
+      if (downloadPhotoBin(rid, rsha)) {
+        downloaded++;
+        if (stale) refreshed++;
+      }
       if (downloaded >= maxBatch) break;
     }
+  }
+  if (refreshed > 0) {
+    Serial.printf("[sync] Refreshed %d edited photo(s)\n", refreshed);
   }
 
   auto afterIds = listCachedPhotoIds();
@@ -940,7 +1004,7 @@ bool renderPhotoById(const String &photoId, bool showLowBat) {
   File f = photoFs->open(photoPath(photoId), FILE_READ);
   if (!f) return false;
 
-  Serial.printf("[display] Powering ALDO3 & rendering %s (rot180=%d, portrait=%d, lowBat=%d)...\n",
+  Serial.printf("[display] Powering EPD_VCC (ALDO4) & rendering %s (rot180=%d, portrait=%d, lowBat=%d)...\n",
                 photoId.c_str(), cfg.rotate180 ? 1 : 0, cfg.portrait ? 1 : 0, showLowBat ? 1 : 0);
   setEpdPower(true);
   display.begin();
