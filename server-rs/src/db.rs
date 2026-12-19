@@ -154,6 +154,11 @@ pub struct FrameRow {
     pub storage_kind: Option<String>,
     pub storage_total_kb: Option<i64>,
     pub storage_used_kb: Option<i64>,
+    /// Network the device was on at its last check-in, and the names (never passwords)
+    /// of every network saved on the board, as a JSON array.
+    pub wifi_ssid: Option<String>,
+    pub board_wifi_ssids: Option<String>,
+    pub board_wifi_reported_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -470,6 +475,9 @@ fn map_frame_row(row: &Row<'_>, with_stats: bool) -> rusqlite::Result<FrameRow> 
         storage_kind: row.get::<_, Option<String>>("storage_kind").ok().flatten(),
         storage_total_kb: row.get::<_, Option<i64>>("storage_total_kb").ok().flatten(),
         storage_used_kb: row.get::<_, Option<i64>>("storage_used_kb").ok().flatten(),
+        wifi_ssid: row.get::<_, Option<String>>("wifi_ssid").ok().flatten(),
+        board_wifi_ssids: row.get::<_, Option<String>>("board_wifi_ssids").ok().flatten(),
+        board_wifi_reported_at: row.get::<_, Option<String>>("board_wifi_reported_at").ok().flatten(),
     })
 }
 
@@ -746,6 +754,9 @@ impl Database {
             ("storage_kind", "ALTER TABLE frames ADD COLUMN storage_kind TEXT"),
             ("storage_total_kb", "ALTER TABLE frames ADD COLUMN storage_total_kb INTEGER"),
             ("storage_used_kb", "ALTER TABLE frames ADD COLUMN storage_used_kb INTEGER"),
+            ("wifi_ssid", "ALTER TABLE frames ADD COLUMN wifi_ssid TEXT"),
+            ("board_wifi_ssids", "ALTER TABLE frames ADD COLUMN board_wifi_ssids TEXT"),
+            ("board_wifi_reported_at", "ALTER TABLE frames ADD COLUMN board_wifi_reported_at TEXT"),
         ];
         for (col, ddl) in migrations {
             if !frame_cols.contains(col) {
@@ -1514,6 +1525,19 @@ impl Database {
         conn.execute(
             "UPDATE frames SET storage_kind = ?1, storage_total_kb = ?2, storage_used_kb = ?3 WHERE id = ?4",
             params![kind, total_kb.max(0), used_kb.clamp(0, total_kb.max(0)), frame_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Record the Wi-Fi network names the device reported (firmware >= 2.4.5).
+    /// `saved` is the full list of networks stored on the board, in priority order.
+    pub fn set_frame_board_wifi(&self, frame_id: &str, connected: Option<&str>, saved: &[String]) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_json = serde_json::to_string(saved).map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE frames SET wifi_ssid = ?1, board_wifi_ssids = ?2, board_wifi_reported_at = ?3 WHERE id = ?4",
+            params![connected, saved_json, utc_now_iso(), frame_id],
         )
         .map_err(|e| e.to_string())?;
         Ok(())

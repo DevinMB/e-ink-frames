@@ -37,7 +37,7 @@
 #include "root_cas.h"
 #include "spectra6_epd.h"
 
-static constexpr const char *FW_VERSION = "2.4.4";
+static constexpr const char *FW_VERSION = "2.4.5";
 #ifdef BOARD_INKY_FEATHER_S2
 static constexpr const char *BOARD_ID   = "inky-impression-73-feather-s2";
 static constexpr size_t MAX_PHOTOS_LITTLEFS = 4;  // 4MB flash dual-OTA layout (~896KB LittleFS)
@@ -413,6 +413,35 @@ void saveConfig() {
     }
   }
   prefs.end();
+}
+
+// Replace the saved Wi-Fi list. A blank password for a network that is already saved
+// keeps its existing password, so nobody has to retype a password the frame already
+// knows (the app lists saved network names but never sees the passwords).
+void applyWifiList(JsonArray incoming) {
+  std::vector<WifiCred> previous = cfg.wifiNets;
+  cfg.wifiNets.clear();
+  for (JsonObject n : incoming) {
+    if (cfg.wifiNets.size() >= MAX_WIFI_NETS) break;
+    String s = String(n["ssid"] | "");
+    String p = String(n["pass"] | "");
+    if (s.length() == 0) continue;
+    bool dup = false;
+    for (const auto &c : cfg.wifiNets) dup = dup || c.ssid == s;
+    if (dup) continue;
+    if (p.length() == 0) {
+      for (const auto &old : previous) {
+        if (old.ssid == s) { p = old.pass; break; }
+      }
+    }
+    cfg.wifiNets.push_back({s, p});
+  }
+}
+
+// Saved network names only (never passwords), for the app.
+void addSavedSsids(JsonDocument &doc, const char *key) {
+  JsonArray arr = doc[key].to<JsonArray>();
+  for (const auto &c : cfg.wifiNets) arr.add(c.ssid);
 }
 
 bool isConfigured() {
@@ -826,6 +855,8 @@ void postTelemetry(const BatteryReading &bat, size_t cachedCount, const String &
     doc["battery_mv"] = bat.mv;
   }
   doc["rssi"] = WiFi.RSSI();
+  doc["wifi_ssid"] = WiFi.SSID();
+  addSavedSsids(doc, "wifi_saved");
   doc["cached_count"] = static_cast<int>(cachedCount);
   doc["firmware_version"] = FW_VERSION;
   doc["board_id"] = BOARD_ID;
@@ -919,13 +950,7 @@ bool syncWithServer(const BatteryReading &bat) {
       cfg.allowOpenWifi = frameObj["allow_open_wifi"] | cfg.allowOpenWifi;
       JsonArray remoteWifi = doc["wifi"].as<JsonArray>();
       if (!remoteWifi.isNull() && remoteWifi.size() > 0) {
-        cfg.wifiNets.clear();
-        for (JsonObject w : remoteWifi) {
-          if (cfg.wifiNets.size() >= MAX_WIFI_NETS) break;
-          String s = String(w["ssid"] | "");
-          String p = String(w["pass"] | "");
-          if (s.length() > 0) cfg.wifiNets.push_back({s, p});
-        }
+        applyWifiList(remoteWifi);
       }
       cfg.wifiVersion = remoteWifiVer;
       Serial.printf("[wifi] Synced OTA Wi-Fi config v%d (%u networks, openWifi=%d)\n",
@@ -1120,6 +1145,34 @@ void handleSerialCommand(const String &line) {
     resp["pmu_ok"] = pmuOk;
     resp["storage"] = usingSdCard ? "sdcard" : "littlefs";
     resp["cached_count"] = static_cast<int>(listCachedPhotoIds().size());
+    addSavedSsids(resp, "wifi_ssids");
+    serializeJson(resp, Serial);
+    Serial.println();
+    return;
+  }
+
+  if (strcmp(cmd, "scan") == 0) {
+    // Nearby 2.4 GHz networks (names, signal, secured) so setup can offer a pick list.
+    WiFi.mode(WIFI_STA);
+    int found = WiFi.scanNetworks(false, false);
+    JsonDocument resp;
+    resp["ok"] = found >= 0;
+    JsonArray arr = resp["networks"].to<JsonArray>();
+    std::vector<int> order;
+    for (int i = 0; i < found; i++) order.push_back(i);
+    std::sort(order.begin(), order.end(), [](int a, int b) { return WiFi.RSSI(a) > WiFi.RSSI(b); });
+    std::vector<String> seen;
+    for (int idx : order) {
+      String ssid = WiFi.SSID(idx);
+      if (ssid.isEmpty() || std::find(seen.begin(), seen.end(), ssid) != seen.end()) continue;
+      seen.push_back(ssid);
+      JsonObject n = arr.add<JsonObject>();
+      n["ssid"] = ssid;
+      n["rssi"] = WiFi.RSSI(idx);
+      n["secure"] = WiFi.encryptionType(idx) != WIFI_AUTH_OPEN;
+      if (seen.size() >= 15) break;
+    }
+    WiFi.scanDelete();
     serializeJson(resp, Serial);
     Serial.println();
     return;
@@ -1140,15 +1193,7 @@ void handleSerialCommand(const String &line) {
     cfg.token = String(doc["token"] | "");
     cfg.allowOpenWifi = doc["allow_open_wifi"] | false;
     cfg.rotate180 = doc["rotate_180"] | false;
-    cfg.wifiNets.clear();
-
-    JsonArray nets = doc["wifi"].as<JsonArray>();
-    for (JsonObject n : nets) {
-      if (cfg.wifiNets.size() >= MAX_WIFI_NETS) break;
-      String s = String(n["ssid"] | "");
-      String p = String(n["pass"] | "");
-      if (s.length() > 0) cfg.wifiNets.push_back({s, p});
-    }
+    applyWifiList(doc["wifi"].as<JsonArray>());
     saveConfig();
 
     JsonDocument resp;
@@ -1157,6 +1202,7 @@ void handleSerialCommand(const String &line) {
     resp["board"] = BOARD_ID;
     resp["slug"] = cfg.slug;
     resp["wifi_count"] = static_cast<int>(cfg.wifiNets.size());
+    addSavedSsids(resp, "wifi_ssids");
     serializeJson(resp, Serial);
     Serial.println();
     return;

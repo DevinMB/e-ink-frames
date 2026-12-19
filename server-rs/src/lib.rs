@@ -849,7 +849,9 @@ pub async fn run_self_tests() -> Result<(), String> {
                     "firmware_version": "2.4.2",
                     "storage": "sdcard",
                     "storage_total_kb": 15259648,
-                    "storage_used_kb": 32992
+                    "storage_used_kb": 32992,
+                    "wifi_ssid": "Home Net",
+                    "wifi_saved": ["Home Net", "Phone\u{7} Hotspot", "Home Net", "", "A-very-long-network-name-over-32-bytes"]
                 })
                 .to_string(),
             ))
@@ -879,6 +881,12 @@ pub async fn run_self_tests() -> Result<(), String> {
     assert_eq!(with_storage.storage_kind.as_deref(), Some("sdcard"));
     assert_eq!(with_storage.storage_total_kb, Some(15259648));
     assert_eq!(with_storage.storage_used_kb, Some(32992));
+    // Saved Wi-Fi names are kept (cleaned, de-duplicated, clipped to 32 bytes) and
+    // survive a later check-in from older firmware that doesn't report them.
+    assert_eq!(with_storage.wifi_ssid.as_deref(), Some("Home Net"));
+    let saved: Vec<String> = serde_json::from_str(with_storage.board_wifi_ssids.as_deref().unwrap()).unwrap();
+    assert_eq!(saved, vec!["Home Net", "Phone Hotspot", "A-very-long-network-name-over-32"]);
+    assert!(with_storage.board_wifi_reported_at.is_some());
     let after_phantom = state.db.get_frame(&frame.id).unwrap().unwrap();
     assert_eq!(after_phantom.battery_pct, Some(82));
     assert_eq!(after_phantom.battery_mv, Some(4010));

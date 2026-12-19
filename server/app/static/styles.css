@@ -4587,3 +4587,69 @@ body.diary-active .admin-body {
 .usb-health li .sub { display: block; color: var(--ink-muted); font-size: 12.5px; }
 .usb-log-actions { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; margin: 14px 0 6px; }
 .usb-log-note { font-size: 12px; color: var(--ink-soft); }
+
+/* Wi-Fi: "Saved on the frame" (Settings) + USB setup saved/nearby networks */
+.wifi-ic { width: 18px; height: 18px; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+.wifi-ic path.off { opacity: 0.22; }
+.lock-ic { width: 13px; height: 13px; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; color: var(--ink-soft); }
+
+.onframe-wifi {
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-subtle);
+  padding: 12px 14px; display: grid; gap: 8px;
+}
+.onframe-wifi-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+.onframe-wifi-kicker { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-muted); }
+.onframe-wifi-when { font-size: 12px; color: var(--ink-soft); }
+.onframe-wifi-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.onframe-wifi-list:empty { display: none; }
+.onframe-wifi-item {
+  display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: center; gap: 10px;
+  padding: 8px 10px; border-radius: 8px; background: var(--bg-surface); color: var(--ink-muted);
+}
+.onframe-wifi-item.is-connected { color: var(--ok); box-shadow: inset 0 0 0 1px rgba(21, 128, 61, 0.22); }
+.onframe-wifi-name { font-size: 13.5px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.onframe-wifi-tag { font-size: 12px; color: var(--ink-muted); white-space: nowrap; }
+.onframe-wifi-tag.ok { color: var(--ok); font-weight: 600; }
+.onframe-wifi-note { margin: 0; font-size: 12px; color: var(--ink-muted); line-height: 1.45; }
+.onframe-wifi-note.pending { color: var(--brass); font-weight: 600; }
+.wifi-edit-head { font-size: 12.5px; font-weight: 700; margin-top: 2px; }
+.wifi-edit-head + .field-hint { margin-top: -6px; }
+
+.label-row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.btn-link-sm {
+  border: 0; background: none; padding: 0; font: inherit; font-size: 12.5px; font-weight: 600;
+  color: var(--brass); cursor: pointer; text-decoration: underline; text-underline-offset: 3px;
+}
+.btn-link-sm:hover:not(:disabled) { color: var(--ink); }
+.btn-link-sm:disabled { color: var(--ink-soft); cursor: default; text-decoration: none; }
+
+.usb-nearby { margin: 4px 0 12px; display: grid; gap: 8px; }
+.usb-nearby-head { font-size: 12.5px; font-weight: 700; color: var(--ink); }
+.usb-nearby-hint { font-weight: 500; color: var(--ink-soft); margin-left: 6px; }
+.usb-nearby-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.usb-nearby-empty { margin: 0; font-size: 12.5px; color: var(--ink-muted); line-height: 1.45; }
+.nearby-chip {
+  display: inline-flex; align-items: center; gap: 7px; max-width: 100%;
+  padding: 7px 12px; border: 1px solid var(--border); border-radius: 999px;
+  background: var(--bg-surface); color: var(--ink-muted); font: inherit; font-size: 13px; cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+.nearby-chip:hover { border-color: var(--border-strong); box-shadow: var(--shadow-sm); }
+.nearby-chip:focus-visible { outline: 2px solid var(--brass); outline-offset: 2px; }
+.nearby-chip.selected { border-color: var(--brass); background: var(--brass-soft); color: var(--brass); }
+.nearby-name { color: var(--ink); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+.nearby-tag { font-size: 11px; font-weight: 700; color: var(--ok); background: var(--ok-bg); border-radius: 999px; padding: 1px 7px; }
+
+.usb-saved-wifi {
+  display: grid; grid-template-columns: 18px 1fr; gap: 8px; margin: 4px 0 12px; padding: 12px 14px;
+  border: 1px solid rgba(21, 128, 61, 0.22); border-radius: var(--radius-sm); background: var(--ok-bg);
+  font-size: 13.5px; color: var(--ink);
+}
+.usb-saved-wifi .ic { color: var(--ok); font-weight: 700; text-align: center; }
+.usb-saved-wifi .names { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 4px; }
+.usb-saved-wifi .ssid-chip {
+  font-size: 12.5px; font-weight: 600; padding: 2px 10px; border-radius: 999px;
+  background: var(--bg-surface); border: 1px solid rgba(21, 128, 61, 0.2); color: var(--ink);
+}
+.usb-saved-wifi .sub { display: block; color: var(--ink-muted); font-size: 12.5px; }
+input.has-saved::placeholder { color: var(--ok); opacity: 0.85; }
