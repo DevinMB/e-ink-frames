@@ -342,11 +342,11 @@ class BoardParams:
     width: float = 64.96
     pcb_t: float = 1.6
     hole_d: float = 3.16
-    # hole centre insets from the board edges, in board coordinates
-    hole_in_left: float = 3.1       # from the left long edge (component face up, notch end away)
-    hole_in_right: float = 2.9
-    hole_in_notch: float = 2.0
-    hole_in_usb: float = 2.4
+    # Hole pattern from CALIPERS (jaw tips spread in the holes, minus hole_d):
+    #   short side 66.2 - 3.16 = 63.05, long side 123.58 - 3.16 = 120.42 (centre-centre).
+    # The holes sit out on the board's corner ears, so they are near the body edges.
+    hole_span_short: float = 63.05
+    hole_span_long: float = 120.42
     # component positions (from left edge, from notch end) on the component face
     btn_pwr: tuple = (53.2, 63.5)
     btn_boot: tuple = (53.2, 73.6)
@@ -376,9 +376,15 @@ def board_xy(bx: float, by: float) -> tuple[float, float]:
     return (B.left_x + bx, B.notch_end_y + by)
 
 
+def board_hole_offsets() -> tuple[tuple[float, float], tuple[float, float]]:
+    """Hole centres in board coordinates (pattern centred on the board outline)."""
+    cx, cy = B.width / 2.0, B.length / 2.0
+    return ((cx - B.hole_span_short / 2.0, cx + B.hole_span_short / 2.0),
+            (cy - B.hole_span_long / 2.0, cy + B.hole_span_long / 2.0))
+
+
 def board_holes() -> list[tuple[float, float]]:
-    xs = (B.hole_in_left, B.width - B.hole_in_right)
-    ys = (B.hole_in_notch, B.length - B.hole_in_usb)
+    xs, ys = board_hole_offsets()
     return [board_xy(x, y) for x in xs for y in ys]
 
 
@@ -478,11 +484,11 @@ def build_photopainter_backplate(p: FrameParams) -> m3d.Manifold:
         sg.box(kx - tab_w / 2 - 2, tab_top - 0.01, kx + tab_w / 2 + 2, tab_top + 2))
     back = back - extrude_geom(slot, Z_BTN_FLOOR + 0.4, z0=-0.2)
     back = back - extrude_geom(tab.buffer(-0.01), 1.0 + 0.2, z0=-0.2)       # 1.0 mm thin flexure
-    back = back + m3d.Manifold.cylinder(0.3 + 0.01, 2.2, 2.2, 24).translate((kx, ky, Z_BTN_FLOOR - 0.01))
+    back = back + m3d.Manifold.cylinder(0.3 + 0.01, 3.0, 3.0, 24).translate((kx, ky, Z_BTN_FLOOR - 0.01))
 
     # PWR (reset) + BOOT paperclip pinholes.
     for hx, hy in ((px, py), (ox, oy)):
-        back = back - m3d.Manifold.cylinder(Z_FLOOR + 1.0, 1.15, 1.15, 16).translate((hx, hy, -0.5))
+        back = back - m3d.Manifold.cylinder(Z_FLOOR + 1.0, 1.75, 1.75, 16).translate((hx, hy, -0.5))
 
     # USB-C tunnel through the top edge, sized for a cable overmold, with a lead-in.
     ux, _ = board_xy(B.usb_x, 0.0)
@@ -517,29 +523,15 @@ def build_photopainter_backplate(p: FrameParams) -> m3d.Manifold:
 
 
 def build_board_fit_template() -> m3d.Manifold:
-    """15-minute check before the big print. Board-face coordinates (component face DOWN
-    onto it): 4 bosses identical to the backplate's, plus windows under PWR/BOOT/KEY1 and
-    a USB-C marker notch. Screw the board on: if all 4 screws start straight and each
-    button is centred in its window, the backplate will fit."""
-    w, l = B.width, B.length
-    # Board seen component-face-down: x mirrors (left edge appears on the right).
-    def tx(bx: float) -> float:
-        return w - bx
-    plate = sg.box(-3.0, -3.0, w + 3.0, l + 3.0).buffer(2.0, resolution=8)
-    plate = plate.difference(sg.box(10.0, 12.0, w - 10.0, l - 14.0).buffer(2.0, resolution=8))  # save plastic
-    windows = [sg.Point(tx(bx), by).buffer(3.4, resolution=20) for bx, by in (B.btn_pwr, B.btn_boot, B.btn_key1)]
-    spine = sg.box(tx(B.btn_pwr[0]) - 6.0, B.btn_pwr[1] - 6.0, tx(B.btn_pwr[0]) + 6.0, B.btn_key1[1] + 6.0)
-    usb_mark = sg.box(tx(B.usb_x) - 4.5, l + 1.0, tx(B.usb_x) + 4.5, l + 5.0)
-    plate = so.unary_union([plate, spine]).difference(so.unary_union(windows)).difference(usb_mark)
-    t = 1.6
-    solid = extrude_geom(plate, t, z0=0.0)
-    boss_h = Z_COMP_FACE - Z_FLOOR + 1.0   # +1 mm so the tactile caps clear the table
-    xs = (B.hole_in_left, w - B.hole_in_right)
-    ys = (B.hole_in_notch, l - B.hole_in_usb)
-    for bx in xs:
-        for by in ys:
-            solid = solid + m3d.Manifold.cylinder(boss_h, 2.9, 2.9, 32).translate((tx(bx), by, t))
-            solid = solid - m3d.Manifold.cylinder(boss_h + t + 0.2, 1.1, 1.1, 20).translate((tx(bx), by, -0.1))
+    """~10-minute hole-pattern check: a thin frame with 4 pegs (d=2.7, fits the 3.16 holes)
+    on the exact rectangle the backplate bosses use. The pattern is symmetric, so the board
+    can be laid either face/either way round. Pass = all 4 pegs drop into the holes."""
+    sx, sy = B.hole_span_short, B.hole_span_long
+    ring = sg.box(-5.0, -5.0, sx + 5.0, sy + 5.0).difference(sg.box(5.0, 5.0, sx - 5.0, sy - 5.0))
+    solid = extrude_geom(ring.buffer(1.0, resolution=8), 1.2, z0=0.0)
+    for x in (0.0, sx):
+        for y in (0.0, sy):
+            solid = solid + m3d.Manifold.cylinder(4.2, 1.35, 1.35, 24).translate((x, y, 1.0))
     return solid
 
 
@@ -759,7 +751,7 @@ def main() -> None:
     outputs = [
         ("filigree_front_bezel.stl", build_front_bezel(P), "Ornate Filigree Front Bezel (PhotoPainter 7.3\")", 68, -72, "#c59c54", False),
         ("photopainter_magnetic_backplate.stl", build_photopainter_backplate(P), "PhotoPainter Backplate v2 (Interior)", 58, -55, "#464440", False),
-        ("board_fit_template.stl", build_board_fit_template(), "Board Fit Template (15-min check)", 55, -60, "#c59c54", False),
+        ("board_fit_template.stl", build_board_fit_template(), "Board Hole-Pattern Check (10-min)", 55, -60, "#c59c54", False),
         ("inky_impression_magnetic_backplate.stl", build_inky_impression_backplate(P), "Inky Impression 7.3\" + ESP32-S2 Feather Backplate (Interior)", 58, -55, "#3d4652", False),
         ("tabletop_kickstand.stl", build_kickstand(), "Snap-In Tabletop Kickstand", 35, -50, "#66625c", False),
         ("van_magnet_mount_plate.stl", build_van_magnet_mount_plate(P), "Optional Stock-Wood-Frame Magnetic Van Plate", 60, -65, "#464440", True),
