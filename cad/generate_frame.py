@@ -348,15 +348,17 @@ class BoardParams:
     hole_span_short: float = 63.05
     hole_span_long: float = 120.42
     # component positions (from left edge, from notch end) on the component face
-    btn_pwr: tuple = (53.2, 63.5)
-    btn_boot: tuple = (53.2, 73.6)
-    btn_key1: tuple = (53.2, 84.3)
-    usb_x: float = 41.8             # USB-C centre from left edge (at the USB end)
-    fpc_x: float = 44.1             # ribbon centreline from left edge
+    # Re-measured relative to the CONFIRMED hole pattern (4-peg check photo, homography,
+    # switch bodies used instead of cap tops to cancel parallax).
+    btn_pwr: tuple = (52.2, 64.9)
+    btn_boot: tuple = (52.2, 74.6)
+    btn_key1: tuple = (52.2, 85.4)
+    usb_x: float = 39.8             # USB-C centre from left edge (at the USB end)
+    fpc_x: float = 42.9             # ribbon centreline from left edge
     btn_height: float = 9.92        # tactile cap tip above the component face
     usb_h: float = 3.5              # USB-C receptacle height on the component face
     # placement in the frame (front view)
-    left_x: float = -42.8           # board left edge x  -> ribbon centre at x = +1.3
+    left_x: float = -41.6           # board left edge x  -> ribbon centre at x = +1.3
     notch_end_y: float = -67.5      # folded notch end y (glass bottom edge is at -57.35)
 
 
