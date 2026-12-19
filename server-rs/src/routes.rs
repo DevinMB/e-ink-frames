@@ -118,6 +118,9 @@ fn serialize_frame(
         "rssi": f.rssi,
         "cached_count": f.cached_count,
         "current_photo_id": f.current_photo_id,
+        "storage_kind": f.storage_kind,
+        "storage_total_kb": f.storage_total_kb,
+        "storage_used_kb": f.storage_used_kb,
         "allow_open_wifi": f.allow_open_wifi,
         "wifi_version": f.wifi_version,
         "firmware_channel": f.firmware_channel,
@@ -3240,6 +3243,10 @@ pub struct TelemetryIn {
     pub current_photo_id: Option<String>,
     pub firmware_version: Option<String>,
     pub board_id: Option<String>,
+    /// "sdcard" | "littlefs" (firmware >= 2.4.4)
+    pub storage: Option<String>,
+    pub storage_total_kb: Option<i64>,
+    pub storage_used_kb: Option<i64>,
 }
 
 pub async fn device_telemetry(
@@ -3285,6 +3292,11 @@ pub async fn device_telemetry(
             clean_board.as_deref(),
         )
         .map_err(db_err)?;
+    if let (Some(kind), Some(total), Some(used)) = (body.storage.as_deref(), body.storage_total_kb, body.storage_used_kb) {
+        if matches!(kind, "sdcard" | "littlefs") && total > 0 {
+            let _ = state.db.set_frame_storage(&frame.id, kind, total, used);
+        }
+    }
     state
         .metrics
         .record_device_telemetry(&frame.slug, battery_pct, body.rssi);

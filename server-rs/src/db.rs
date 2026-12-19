@@ -150,6 +150,10 @@ pub struct FrameRow {
     pub latest_note_body: Option<String>,
     pub latest_note_author: Option<String>,
     pub pending_friend_photos: i64,
+    /// Photo storage on the device as last reported ("sdcard" | "littlefs"), in KiB.
+    pub storage_kind: Option<String>,
+    pub storage_total_kb: Option<i64>,
+    pub storage_used_kb: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -463,6 +467,9 @@ fn map_frame_row(row: &Row<'_>, with_stats: bool) -> rusqlite::Result<FrameRow> 
         } else {
             0
         },
+        storage_kind: row.get::<_, Option<String>>("storage_kind").ok().flatten(),
+        storage_total_kb: row.get::<_, Option<i64>>("storage_total_kb").ok().flatten(),
+        storage_used_kb: row.get::<_, Option<i64>>("storage_used_kb").ok().flatten(),
     })
 }
 
@@ -736,6 +743,9 @@ impl Database {
             ("is_nsfw", "ALTER TABLE frames ADD COLUMN is_nsfw INTEGER NOT NULL DEFAULT 0"),
             ("guest_mode", "ALTER TABLE frames ADD COLUMN guest_mode INTEGER NOT NULL DEFAULT 0"),
             ("friend_photo_mode", "ALTER TABLE frames ADD COLUMN friend_photo_mode TEXT NOT NULL DEFAULT 'off'"),
+            ("storage_kind", "ALTER TABLE frames ADD COLUMN storage_kind TEXT"),
+            ("storage_total_kb", "ALTER TABLE frames ADD COLUMN storage_total_kb INTEGER"),
+            ("storage_used_kb", "ALTER TABLE frames ADD COLUMN storage_used_kb INTEGER"),
         ];
         for (col, ddl) in migrations {
             if !frame_cols.contains(col) {
@@ -1496,6 +1506,17 @@ impl Database {
             .map_err(|e| e.to_string())?;
         }
         self.get_frame(frame_id)
+    }
+
+    /// Record the device's reported photo storage (kind + capacity/usage in KiB).
+    pub fn set_frame_storage(&self, frame_id: &str, kind: &str, total_kb: i64, used_kb: i64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE frames SET storage_kind = ?1, storage_total_kb = ?2, storage_used_kb = ?3 WHERE id = ?4",
+            params![kind, total_kb.max(0), used_kb.clamp(0, total_kb.max(0)), frame_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn set_low_battery_alerted(&self, frame_id: &str, alerted_at: Option<&str>) -> Result<(), String> {

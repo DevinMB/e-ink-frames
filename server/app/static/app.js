@@ -820,6 +820,106 @@ async function saveInlineRename(e) {
   }
 }
 
+function fmtSpan(secs) {
+  const s = Math.max(0, Math.round(secs));
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))} min`;
+  if (s < 86400) return `${Math.round(s / 3600)} hr`;
+  const d = Math.round(s / 86400);
+  return `${d} day${d === 1 ? "" : "s"}`;
+}
+
+const EINK_BIN_KB = 188; // one cached photo (800x480 4-bit = 192,000 bytes)
+
+// Plain-language "what's on the glass and is it healthy" card above the gallery.
+function renderFrameStatus(frame, approvedPhotos) {
+  const box = $("#frameStatus");
+  if (!box) return;
+  if (!frame.last_seen_at) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+
+  // Thumbnail of the photo the frame reported it is showing.
+  const thumb = $("#fsThumb");
+  const img = $("#fsThumbImg");
+  const cur = approvedPhotos.find((p) => p.id === frame.current_photo_id);
+  const isPrivate = Boolean(cur && cur.is_sensitive && (frame.guest_mode || !state.revealedSensitivePhotos.has(cur.id)));
+  thumb.classList.toggle("is-empty", !cur);
+  thumb.classList.toggle("is-private", isPrivate);
+  $("#fsThumbPrivate").classList.toggle("hidden", !isPrivate);
+  if (cur) {
+    img.src = cur.preview_url;
+    img.classList.remove("hidden");
+    thumb.onclick = () => openLightbox(cur);
+    $("#fsTitle").textContent = cur.caption || "Untitled photo";
+  } else {
+    img.removeAttribute("src");
+    img.classList.add("hidden");
+    thumb.onclick = null;
+    $("#fsTitle").textContent = frame.current_photo_id ? "A photo you can't view" : "Shows a photo after its next check-in";
+  }
+
+  // Check-in health: on time / running late / not heard from.
+  const now = Date.now();
+  const seenMs = new Date(frame.last_seen_at).getTime();
+  const periodS = Math.max(1, frame.refresh_hours || 24) * 3600;
+  const sinceS = (now - seenMs) / 1000;
+  const untilS = periodS - sinceS;
+  const dot = $("#fsDot");
+  dot.className = "fs-dot";
+  let line;
+  if (sinceS <= periodS + 1800) {
+    dot.classList.add("ok");
+    line = `Checked in ${fmtSpan(sinceS)} ago · next update in about ${fmtSpan(Math.max(60, untilS))}`;
+  } else if (sinceS <= periodS * 2 + 3600) {
+    dot.classList.add("late");
+    line = `Checked in ${fmtSpan(sinceS)} ago · next update is running late (it retries automatically)`;
+  } else {
+    dot.classList.add("warn");
+    line = `Not heard from in ${fmtSpan(sinceS)} · check its Wi-Fi or battery`;
+  }
+  $("#fsCheckin").textContent = line;
+
+  // Facts: battery, photos on the device vs album, storage room, firmware.
+  const facts = $("#fsFacts");
+  facts.textContent = "";
+  const parts = [];
+  if (frame.battery_pct != null) {
+    parts.push(frame.battery_pct <= 20 ? { warn: true, t: `Battery low (${frame.battery_pct}%)` } : { t: `Battery ${frame.battery_pct}%` });
+  }
+  const album = approvedPhotos.length;
+  const onFrame = frame.cached_count ?? 0;
+  if (album > 0) {
+    parts.push({
+      t: onFrame >= album
+        ? album === 1 ? "Photo saved on the frame" : `All ${album} photos saved on the frame`
+        : `${onFrame} of ${album} photos saved on the frame (the rest arrive at its next check-in)`,
+    });
+  }
+  if (frame.storage_total_kb > 0) {
+    const freeKb = Math.max(0, frame.storage_total_kb - (frame.storage_used_kb || 0));
+    const room = Math.floor(freeKb / EINK_BIN_KB);
+    const where = frame.storage_kind === "sdcard" ? "SD card" : "built-in memory";
+    parts.push({ t: `Room for ${room.toLocaleString()} more photos (${where})` });
+  }
+  if (frame.firmware_version) {
+    const latest = frame.latest_firmware_version;
+    parts.push({
+      t: latest && frame.firmware_version !== latest
+        ? `Firmware ${frame.firmware_version} (updating to ${latest} at a check-in)`
+        : `Firmware ${frame.firmware_version} · up to date`,
+    });
+  }
+  parts.forEach((p, i) => {
+    if (i) facts.append(" · ");
+    const el = document.createElement("span");
+    if (p.warn) el.className = "warn";
+    el.textContent = p.t;
+    facts.appendChild(el);
+  });
+}
+
 function renderStage() {
   const frame = activeFrame();
   if (!frame) return renderEmptyApp();
@@ -866,25 +966,15 @@ function renderStage() {
   const metaParts = [];
   const rowEl = $("#telemetryRow");
   rowEl.textContent = "";
-  if (frame.battery_pct != null && frame.battery_pct <= 20) {
-    const low = document.createElement("span");
-    low.className = "meta-chip warn";
-    low.textContent = `Low battery ${frame.battery_pct}%`;
-    rowEl.appendChild(low);
-  } else if (frame.battery_pct != null) {
-    metaParts.push(`Battery ${frame.battery_pct}%`);
-  }
-  if (frame.last_seen_at) {
-    metaParts.push(fmtRelative(frame.last_seen_at));
-  } else {
-    metaParts.push("Not paired yet");
-  }
+  // Battery + check-in live in the frame status card once the frame has synced.
+  if (!frame.last_seen_at) metaParts.push("Not paired yet");
   metaParts.push(`Every ${frame.refresh_hours}h${frame.shuffle ? " · Shuffle" : ""}`);
   metaParts.push(`${approvedPhotos.length} photo${approvedPhotos.length === 1 ? "" : "s"}`);
   const summary = document.createElement("span");
   summary.className = "meta-summary-line";
   summary.textContent = metaParts.join(" · ");
   rowEl.appendChild(summary);
+  renderFrameStatus(frame, approvedPhotos);
 
   // Pending Friend Photo Drops Review Banner (owners & editors only)
   const pendSec = $("#pendingDropsSection");
