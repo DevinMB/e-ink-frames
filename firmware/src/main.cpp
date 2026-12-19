@@ -205,11 +205,36 @@ bool initPmu() {
   delay(200);
   pinMode(photopainter::PIN_PMU_IRQ, INPUT);
 
-  recoverI2cBus();
-  Wire.begin(photopainter::PIN_I2C_SDA, photopainter::PIN_I2C_SCL, 100000);
-
-  if (!pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, photopainter::PIN_I2C_SDA, photopainter::PIN_I2C_SCL)) {
-    Serial.println("[pmu] AXP2101 init failed!");
+  // The AXP2101 shares ESP_I2C with the RTC, SHTC3 and the ES8311/ES7210 audio codecs.
+  // Retry with bus recovery: a single failed probe used to leave the frame with no
+  // EPD_VCC, no USB detection and a phantom 0% battery for the whole wake.
+  bool found = false;
+  for (int attempt = 1; attempt <= 5 && !found; attempt++) {
+    recoverI2cBus();
+    Wire.begin(photopainter::PIN_I2C_SDA, photopainter::PIN_I2C_SCL, 100000);
+    found = pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, photopainter::PIN_I2C_SDA, photopainter::PIN_I2C_SCL);
+    if (!found) {
+      Serial.printf("[pmu] AXP2101 probe %d/5 failed, retrying...\n", attempt);
+      Wire.end();
+      delay(60 * attempt);
+    }
+  }
+  if (!found) {
+    Serial.println("[pmu] AXP2101 init failed after 5 attempts!");
+    // Diagnostics: idle line levels + which I2C devices still answer.
+    Wire.end();
+    pinMode(photopainter::PIN_I2C_SDA, INPUT);
+    pinMode(photopainter::PIN_I2C_SCL, INPUT);
+    delay(2);
+    Serial.printf("[pmu] idle levels SDA=%d SCL=%d\n", digitalRead(photopainter::PIN_I2C_SDA),
+                  digitalRead(photopainter::PIN_I2C_SCL));
+    Wire.begin(photopainter::PIN_I2C_SDA, photopainter::PIN_I2C_SCL, 100000);
+    String seen;
+    for (uint8_t a = 0x08; a < 0x78; a++) {
+      Wire.beginTransmission(a);
+      if (Wire.endTransmission() == 0) seen += String(" 0x") + String(a, HEX);
+    }
+    Serial.printf("[pmu] i2c scan:%s\n", seen.length() ? seen.c_str() : " (none)");
     return false;
   }
 
@@ -231,18 +256,21 @@ bool initPmu() {
   pmu.enableButtonBatteryCharge();
   pmu.setDC1Voltage(3300);
   // Rail map per Waveshare ESP32-S3-PhotoPainter schematic:
-  //   ALDO3 = Audio_VCC (codec/amp, unused by FrameHub -> kept off)
+  //   ALDO3 = Audio_VCC (ES8311 + ES7210 codecs). FrameHub doesn't use audio, but both
+  //           codecs hang on the shared ESP_I2C bus: unpowered, they clamp SDA/SCL and
+  //           the AXP2101 stops answering. Keep ALDO3 on at all times (incl. deep sleep).
   //   ALDO4 = EPD_VCC   (panel logic + high-voltage booster feed)
   // The AXP2101 stays powered through ESP32 deep sleep, so rail state persists:
   // EPD_VCC MUST be explicitly re-enabled on every wake (see setEpdPower). If it
   // stays off, the panel is parasitically fed through its SPI pins and renders
   // badly wrong colors (e.g. white snow drawn blue).
+  pmu.setALDO3Voltage(3300);
+  pmu.enableALDO3();
   pmu.setALDO4Voltage(3300);
   pmu.enableBattVoltageMeasure();
   pmu.enableBattDetection();
 
-  // Keep unused audio codec rails powered down
-  pmu.disableALDO3();
+  // Rails with nothing attached on this board stay powered down
   pmu.disableDC2();
   pmu.disableDC3();
   pmu.disableDC4();
@@ -317,7 +345,8 @@ void preparePmuForDeepSleep() {
   pmu.disableDC5();
   pmu.disableALDO1();
   pmu.disableALDO2();
-  pmu.disableALDO3();
+  // ALDO3 (Audio_VCC) deliberately stays ON: see initPmu() - it keeps the shared I2C
+  // bus healthy so the AXP2101 answers reliably on the next wake.
   pmu.disableALDO4();
   pmu.disableBLDO1();
   pmu.disableBLDO2();
@@ -453,6 +482,7 @@ String photoShaPath(const String &id) {
 }
 
 String readCachedSha(const String &id) {
+  if (!photoFs->exists(photoShaPath(id))) return "";
   File f = photoFs->open(photoShaPath(id), FILE_READ);
   if (!f) return "";
   String sha = f.readString();
@@ -1044,6 +1074,8 @@ bool hasPendingPinnedPhoto() {
 
 // ---------- Browser Web-Serial USB Provisioning ----------
 
+void goToDeepSleepFor(uint64_t seconds);
+
 void handleSerialCommand(const String &line) {
   JsonDocument doc;
   if (deserializeJson(doc, line)) return;
@@ -1062,10 +1094,20 @@ void handleSerialCommand(const String &line) {
     resp["battery_mv"] = bat.mv;
     resp["battery_pct"] = bat.pct;
     resp["usb_charging"] = bat.usbCharging;
+    resp["pmu_ok"] = pmuOk;
     resp["storage"] = usingSdCard ? "sdcard" : "littlefs";
     resp["cached_count"] = static_cast<int>(listCachedPhotoIds().size());
     serializeJson(resp, Serial);
     Serial.println();
+    return;
+  }
+
+  if (strcmp(cmd, "sleep_test") == 0) {
+    // Diagnostic: exercise a real deep-sleep -> wake -> render cycle while on USB.
+    int secs = constrain(static_cast<int>(doc["seconds"] | 15), 5, 300);
+    Serial.printf("{\"ok\":true,\"sleep_test\":%d}\n", secs);
+    Serial.flush();
+    goToDeepSleepFor(static_cast<uint64_t>(secs));
     return;
   }
 
@@ -1134,9 +1176,10 @@ void runUsbConfigWindow(uint32_t durationMs) {
 
 // ---------- Deep Sleep & USB Charging LED Monitor ----------
 
-void goToDeepSleep() {
-  uint64_t sleepUs = static_cast<uint64_t>(max(1, cfg.refreshHours)) * 3600ULL * 1000000ULL;
-  Serial.printf("[sleep] Entering ultra-low-power deep sleep for %d hours.\n", cfg.refreshHours);
+void goToDeepSleepFor(uint64_t seconds) {
+  uint64_t sleepUs = seconds * 1000000ULL;
+  Serial.printf("[sleep] Entering ultra-low-power deep sleep for %llu s.\n",
+                static_cast<unsigned long long>(seconds));
   Serial.flush();
 
   setLeds(false, false);
@@ -1162,6 +1205,10 @@ void goToDeepSleep() {
   esp_sleep_enable_ext1_wakeup(wakeMask, ESP_EXT1_WAKEUP_ANY_LOW);
 #endif
   esp_deep_sleep_start();
+}
+
+void goToDeepSleep() {
+  goToDeepSleepFor(static_cast<uint64_t>(max(1, cfg.refreshHours)) * 3600ULL);
 }
 
 // Stays awake on USB wall power to drive charging status LEDs without touching the screen:
