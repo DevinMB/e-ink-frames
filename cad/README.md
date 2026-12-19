@@ -16,11 +16,16 @@ Parametric, watertight, zero-support STLs sized for off-the-shelf hardware:
    - Recommended: **0.16 mm layer height**, 3 walls, 15% gyroid infill.
    - Filament: **PETG** for vehicle/travel frames (won't warp in summer cabin heat!); Silk Gold / Bronze / Wood-Fill / decorative PLA or PETG for indoor frames.
    - Features: Baroque corner acanthus rosettes, symmetrical vine scrollwork, inner pearl fillet, exact `159.4 × 95.4 mm` active aperture, 6× M2.5 heat-set insert holes (`Ø3.65 mm × 5.0 mm`), and 2× asymmetric locating pin sockets.
-2. **[`stl/photopainter_magnetic_backplate.stl`](stl/photopainter_magnetic_backplate.stl)** (`208.4 × 144.4 × 21.2 mm` incl. 2.4 mm locating pins)
-   - Print **BACK-DOWN** (magnet pockets facing the bed — **zero overhangs, zero supports**).
-   - Recommended: **0.20 mm layer height**, 3 walls, 20% gyroid infill.
-   - Features: Flush `208.4 × 144.4 mm` outer edge matching the bezel, upward-facing `171.1 × 112.1 × 1.9 mm` recessed glass display pocket over a `165 × 106 × 12.5 mm` PCB/battery bay, open-top 46 mm right-edge I/O U-notch (USB-C + BOOT/KEY/PWR + microSD + charge LEDs, zero bridge), 6× `12.35 × 3.2 mm` magnet pockets, 6× `9.0 × 1.3 mm` silicone grip pockets, 6× 45° self-supporting M2.5 counterbored screw channels (for M2.5 × 8–10 mm screws), 2× asymmetric locating pins, keyhole wall hanger, and kickstand slot.
-3. **[`stl/tabletop_kickstand.stl`](stl/tabletop_kickstand.stl)** (`60.2 × 38.0 × 23.6 mm`) *(optional)*
+2. **[`stl/board_fit_template.stl`](stl/board_fit_template.stl)** (~30 min) — **print this first**
+   - Lay the PhotoPainter board on it **component side down** and screw it on (M2.5 self-tapping into the posts).
+   - Pass: all 4 screws start straight, and PWR / BOOT / KEY1 each sit centred in their windows. If anything is off, adjust `BoardParams` in `generate_frame.py` before printing the backplate.
+3. **[`stl/photopainter_magnetic_backplate.stl`](stl/photopainter_magnetic_backplate.stl)** (`208.4 × 144.4 × 21.3 mm`, v2) — mates with the existing `filigree_front_bezel.stl`
+   - Print **BACK-DOWN**, zero supports, 0.20 mm layers.
+   - The board screws to 4 bosses with its components facing the backplate; the display ribbon folds 180° around the glass bottom edge.
+   - **KEY1 "next photo"** flexure button in the back, plus paperclip pinholes for **PWR (reset)** and **BOOT**.
+   - **USB-C** exits the top edge through a lead-in tunnel sized for a cable overmold (≤ 12.5 × 7 mm).
+   - Battery bay (63 × 41 × 4.3 mm cell), panel support ribs, 6 magnets + 6 silicone grips, 2 level keyholes, kickstand slot, and 4 corner bezel screws (the bezel's two centre inserts go unused).
+4. **[`stl/tabletop_kickstand.stl`](stl/tabletop_kickstand.stl)** (`60.2 × 38.0 × 23.6 mm`) *(optional)*
    - Print **FLAT ON ITS SIDE** (zero supports) — snaps into the rear slot for dresser/shelf display.
 
 ### Bonus Fast-Backup STL (If Keeping Any Stock Solid Wood Frame)

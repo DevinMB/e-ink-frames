@@ -316,84 +316,231 @@ def build_front_bezel(p: FrameParams) -> m3d.Manifold:
     return bezel
 
 
-# ---------- Part 2: PhotoPainter Universal Magnetic Core Backplate ----------
+# ---------- Part 2: PhotoPainter Backplate v2 (board-mounted, ribbon-folded layout) ----------
+#
+# Coordinates are FRONT-VIEW (as seen looking at the picture), origin = frame centre, mm.
+# Both the bezel (printed face-up) and the backplate (printed back-down, z up toward the
+# glass) are modelled in this same XY frame.
+#
+# Hardware facts (calipers + GoodDisplay GDEP073E01 datasheet + top-down photo ratios):
+#   * Panel 170.2 x 111.2 x 0.91; ribbon (FPC) exits the BOTTOM long edge, ~centred,
+#     24 mm tail. Active area sits 4.7 mm from the top edge / 10.5 mm from the FPC edge
+#     (i.e. +2.9 mm above glass centre).
+#   * Board 128.17 x 64.96 x 1.6, components on one face. Notch/FPC-connector end and
+#     USB-C end are the two short ends. With the ribbon flat the board's notch end sits
+#     1.48 mm from the glass edge; folded 180 deg behind the glass (bare face toward the
+#     panel, components toward this backplate) the ribbon's minimum C-bend pushes the
+#     board's notch end ~8-10 mm below the glass edge. We place it slightly lower than
+#     the tightest bend so the ribbon is never tensioned.
+#   * Mounting holes d=3.16. Insets from the board edges are photo-derived (+-0.5 mm):
+#     confirm with board_fit_template.stl (15 min print) before printing this part.
+
+
+@dataclass
+class BoardParams:
+    length: float = 128.17          # notch end -> USB end
+    width: float = 64.96
+    pcb_t: float = 1.6
+    hole_d: float = 3.16
+    # hole centre insets from the board edges, in board coordinates
+    hole_in_left: float = 3.1       # from the left long edge (component face up, notch end away)
+    hole_in_right: float = 2.9
+    hole_in_notch: float = 2.0
+    hole_in_usb: float = 2.4
+    # component positions (from left edge, from notch end) on the component face
+    btn_pwr: tuple = (53.2, 63.5)
+    btn_boot: tuple = (53.2, 73.6)
+    btn_key1: tuple = (53.2, 84.3)
+    usb_x: float = 41.8             # USB-C centre from left edge (at the USB end)
+    fpc_x: float = 44.1             # ribbon centreline from left edge
+    btn_height: float = 9.92        # tactile cap tip above the component face
+    usb_h: float = 3.5              # USB-C receptacle height on the component face
+    # placement in the frame (front view)
+    left_x: float = -42.8           # board left edge x  -> ribbon centre at x = +1.3
+    notch_end_y: float = -67.5      # folded notch end y (glass bottom edge is at -57.35)
+
+
+B = BoardParams()
+
+# Panel pocket is shifted down so the panel's active area (+2.9 mm above glass centre)
+# lines up with the bezel window (+active_offset_y) - keeps the printed bezel reusable.
+PANEL_Y = P.active_offset_y - 2.9
+
+
+def board_xy(bx: float, by: float) -> tuple[float, float]:
+    """Board-face coordinates (from left edge, from notch end) -> front-view frame XY.
+
+    The 180 deg fold about the panel's bottom edge preserves x and flips the board so
+    its notch end is at the bottom and it extends upward behind the glass.
+    """
+    return (B.left_x + bx, B.notch_end_y + by)
+
+
+def board_holes() -> list[tuple[float, float]]:
+    xs = (B.hole_in_left, B.width - B.hole_in_right)
+    ys = (B.hole_in_notch, B.length - B.hole_in_usb)
+    return [board_xy(x, y) for x in xs for y in ys]
+
+
+# Backplate Z stack (z = 0 is the rear face on the build plate)
+Z_FLOOR = 4.4                       # solid floor (houses 3.2 mm magnet pockets)
+Z_BTN_FLOOR = 2.0                   # floor top inside the button recess
+Z_COMP_FACE = Z_BTN_FLOOR + 0.4 + B.btn_height   # board component face (caps 0.4 above recess floor)
+Z_PANEL = Z_COMP_FACE + B.pcb_t + 3.1            # glass back: clears M2.5 pan/socket heads on the bare face
+Z_TOP = Z_PANEL + P.panel_seat_depth
+
+
+def corner_screw_positions(p: FrameParams) -> list[tuple[float, float]]:
+    """Only the 4 corner bezel screws: the two centre ones would pass through the board."""
+    return [(x, y) for x, y in screw_positions(p) if abs(x) > 1.0]
+
+
+def keyhole_positions() -> list[tuple[float, float]]:
+    """Two keyholes (level hanging). The whole keyhole sits under open bay so the screw
+    head can slide up behind the slot; clear of magnets, board and battery bay."""
+    return [(-56.0, 39.0), (56.0, 39.0)]
+
+
+def grip_positions_v2() -> list[tuple[float, float]]:
+    """Grip pads moved off the keyholes (top pair shifted inboard)."""
+    return [(-52.0, -40.0), (52.0, -40.0), (-34.0, 46.0), (34.0, 46.0), (-68.0, 0.0), (68.0, 0.0)]
+
+
+def _keyhole(cx: float, cy: float) -> sg.base.BaseGeometry:
+    return so.unary_union([
+        sg.Point(cx, cy).buffer(4.5, resolution=16),
+        sg.box(cx - 2.3, cy, cx + 2.3, cy + 8.0),
+        sg.Point(cx, cy + 8.0).buffer(2.3, resolution=14),
+    ])
 
 
 def build_photopainter_backplate(p: FrameParams) -> m3d.Manifold:
-    """Print BACK-DOWN (magnet pockets on build plate, ZERO overhangs, ZERO supports).
+    """PhotoPainter backplate v2. Print BACK-DOWN, zero supports.
 
-    Flush 208.4 x 144.4 mm outer silhouette matching the front bezel:
-      - Z = 0.0 .. 4.4 mm:  solid rear floor with 6x magnet & 6x silicone bumper pockets
-      - Z = 4.4 .. 16.9 mm: spacious 165 x 106 x 12.5 mm electronics/battery bay
-      - Z = 16.9 .. 18.8 mm: upward-facing 171.1 x 112.1 x 1.9 mm recessed glass display pocket
+    - Board screws to 4 bosses (M2.5 self-tapping into PLA) with its components facing
+      the floor; the ribbon folds around the glass bottom edge.
+    - KEY1 ("next photo") gets a flexure push-button in the floor; PWR (reset) and BOOT
+      get paperclip pinholes. Buttons sit in a recessed floor pocket.
+    - USB-C exits through a lead-in tunnel in the TOP edge.
+    - Battery bay to the right of the board; panel support ribs; 4 corner bezel screws.
     """
-    z_pocket = p.back_wall_t + p.back_cavity_h
-    total_h = z_pocket + p.panel_seat_depth
-
     outer_poly = rounded_rect(p.outer_w, p.outer_h, 9.5)
-    cavity_poly = rounded_rect(165.0, 106.0, 4.0)
-    pocket_poly = rounded_rect(p.pocket_w, p.pocket_h, 1.2)
+    pocket = rounded_rect(p.pocket_w, p.pocket_h, 1.2, 0.0, PANEL_Y)
 
-    # 1. Solid rear floor (Z = 0 .. 4.4)
-    back = extrude_geom(outer_poly, p.back_wall_t, z0=0.0)
-    # 2. Main electronics cavity perimeter walls (Z = 4.4 .. 16.9) -> leaves 3.05mm glass support shelf
-    back = back + extrude_geom(outer_poly.difference(cavity_poly), p.back_cavity_h, z0=p.back_wall_t)
-    # 3. Upward-facing recessed glass display pocket rim (Z = 16.9 .. 18.8) -> zero overhangs!
-    back = back + extrude_geom(outer_poly.difference(pocket_poly), p.panel_seat_depth, z0=z_pocket)
+    # Cavity = main bay (3 mm glass shelf all round) + board column that runs past the
+    # glass at both ends (ribbon loop at the bottom, USB end at the top).
+    main_bay = rounded_rect(p.pocket_w - 6.0, p.pocket_h - 6.0, 4.0, 0.0, PANEL_Y)
+    bx0, by0 = board_xy(0.0, 0.0)
+    bx1, by1 = board_xy(B.width, B.length)
+    column = sg.box(bx0 - 2.5, by0 - 1.5, bx1 + 2.5, by1 + 1.8).buffer(1.5, resolution=8)
+    cavity = so.unary_union([main_bay, column])
 
-    # 2 x Asymmetric Locating Pins on top rim (Z = 18.8 .. 21.2)
+    back = extrude_geom(outer_poly, Z_FLOOR, z0=0.0)
+    back = back + extrude_geom(outer_poly.difference(cavity), Z_PANEL - Z_FLOOR, z0=Z_FLOOR)
+    # Glass pocket rim; skipped over the board column so nothing overhangs the cavity.
+    back = back + extrude_geom(outer_poly.difference(pocket).difference(column), P.panel_seat_depth, z0=Z_PANEL)
+
     pins = [sg.Point(px, py).buffer(1.9, resolution=18) for px, py in locating_pin_positions()]
-    back = back + extrude_geom(so.unary_union(pins), 2.4 + 0.5, z0=total_h - 0.5)
+    back = back + extrude_geom(so.unary_union(pins), 2.4 + 0.5, z0=Z_TOP - 0.5)
 
-    # Low internal stand-off ribs (2.2mm high) supporting the PhotoPainter PCB above the magnet pockets
+    # Panel support ribs (left/right of board + battery), floor -> glass back.
     ribs = so.unary_union([
-        rounded_rect(12.0, 56.0, 2.0, cx=-45.0, cy=0.0),
-        rounded_rect(12.0, 56.0, 2.0, cx=45.0, cy=0.0),
+        rounded_rect(2.4, 92.0, 1.0, cx=-74.0, cy=PANEL_Y),
+        rounded_rect(2.4, 92.0, 1.0, cx=76.0, cy=PANEL_Y),
     ])
-    back = back + extrude_geom(ribs, 2.2, z0=p.back_wall_t)
+    back = back + extrude_geom(ribs, Z_PANEL - Z_FLOOR, z0=Z_FLOOR)
 
-    # 6 x Recessed 12mm x 3mm N52 Magnet Pockets (B0F4KQZ164)
+    # Board bosses (M2.5 self-tap pilot) from floor up to the component face.
+    boss_h = Z_COMP_FACE - Z_FLOOR
+    for hx, hy in board_holes():
+        back = back + m3d.Manifold.cylinder(boss_h, 2.9, 2.9, 32).translate((hx, hy, Z_FLOOR))
+        back = back - m3d.Manifold.cylinder(boss_h + 0.2, 1.1, 1.1, 20).translate((hx, hy, Z_COMP_FACE - 7.0))
+
+    # Battery bay (63.2 x 41.2 x 4.3 cell) with 3 mm retaining lips.
+    bat_cx = bx1 + 3.0 + 41.7 / 2.0
+    bat_in = rounded_rect(41.7, 64.2, 1.5, cx=bat_cx, cy=0.0)
+    bat_wall = bat_in.buffer(1.6, resolution=8).difference(bat_in).difference(
+        sg.box(bat_cx - 41.7 / 2 - 2.0, 24.0, bat_cx - 41.7 / 2 + 0.1, 33.0))  # wire exit toward BAT
+    back = back + extrude_geom(bat_wall, 3.0, z0=Z_FLOOR)
+
+    # Button recess (floor thinned to 2.0 mm under the PWR/BOOT/KEY1 column).
+    kx, ky = board_xy(*B.btn_key1)
+    px, py = board_xy(*B.btn_pwr)
+    ox, oy = board_xy(*B.btn_boot)
+    recess = rounded_rect(12.0, (ky + 11.0) - (py - 5.0), 2.0, cx=kx, cy=((ky + 11.0) + (py - 5.0)) / 2.0)
+    back = back - extrude_geom(recess, Z_FLOOR - Z_BTN_FLOOR + 0.2, z0=Z_BTN_FLOOR)
+
+    # KEY1 flexure: U-slot around a tab hinged at the top; tab thinned to 1.0 mm from the
+    # rear (finger dimple) with a 0.3 mm nub that meets the tactile cap.
+    tab_w, tab_bot, tab_top = 8.8, ky - 4.8, ky + 9.2
+    tab = sg.box(kx - tab_w / 2, tab_bot, kx + tab_w / 2, tab_top)
+    slot = tab.buffer(1.0, join_style=2).difference(tab).difference(
+        sg.box(kx - tab_w / 2 - 2, tab_top - 0.01, kx + tab_w / 2 + 2, tab_top + 2))
+    back = back - extrude_geom(slot, Z_BTN_FLOOR + 0.4, z0=-0.2)
+    back = back - extrude_geom(tab.buffer(-0.01), 1.0 + 0.2, z0=-0.2)       # 1.0 mm thin flexure
+    back = back + m3d.Manifold.cylinder(0.3 + 0.01, 2.2, 2.2, 24).translate((kx, ky, Z_BTN_FLOOR - 0.01))
+
+    # PWR (reset) + BOOT paperclip pinholes.
+    for hx, hy in ((px, py), (ox, oy)):
+        back = back - m3d.Manifold.cylinder(Z_FLOOR + 1.0, 1.15, 1.15, 16).translate((hx, hy, -0.5))
+
+    # USB-C tunnel through the top edge, sized for a cable overmold, with a lead-in.
+    ux, _ = board_xy(B.usb_x, 0.0)
+    uz = Z_COMP_FACE - B.usb_h / 2.0
+    tunnel = rounded_rect(13.0, 7.6, 2.4)
+    tunnel_cs = _poly_to_cross_section(tunnel)
+    t_len = p.outer_h / 2.0 - (by1 + 1.0) + 2.0
+    tun = m3d.Manifold.extrude(tunnel_cs, t_len).rotate([-90.0, 0.0, 0.0]).translate((ux, by1 + 1.0, uz))
+    back = back - tun
+    lead = m3d.Manifold.extrude(_poly_to_cross_section(rounded_rect(15.0, 9.6, 3.4)), 1.2).rotate(
+        [-90.0, 0.0, 0.0]).translate((ux, p.outer_h / 2.0 - 1.2, uz))
+    back = back - lead
+
+    # Magnets + silicone grips (rear face).
     mag_holes = [sg.Point(mx, my).buffer(p.mag_dia / 2.0, resolution=24) for mx, my in magnet_positions()]
     back = back - extrude_geom(so.unary_union(mag_holes), p.mag_depth + 0.2, z0=-0.2)
-
-    # 6 x Recessed 8.5mm Silicone Anti-Slip Bumper Pockets (B073W1B3G1)
-    grip_holes = [sg.Point(gx, gy).buffer(p.grip_dia / 2.0, resolution=18) for gx, gy in grip_positions()]
+    grip_holes = [sg.Point(gx, gy).buffer(p.grip_dia / 2.0, resolution=18) for gx, gy in grip_positions_v2()]
     back = back - extrude_geom(so.unary_union(grip_holes), p.grip_depth + 0.15, z0=-0.15)
 
-    # 6 x Deep Counterbored M2.5 Screw Channels with 45-degree self-supporting transition cones
-    # (5.0mm upper flange pairs cleanly with M2.5 x 8-10mm socket head screws from B0B88RFGY9)
-    cbore_h = total_h - p.screw_flange_t
-    r_big = p.screw_head_dia / 2.0
-    r_small = p.screw_thru_dia / 2.0
-    cone_h = r_big - r_small  # exact 45-degree cone -> prints cleanly with zero supports!
-    for sx, sy in screw_positions(p):
-        thru = m3d.Manifold.cylinder(total_h + 1.0, r_small, r_small, 20).translate((sx, sy, -0.5))
-        cbore = m3d.Manifold.cylinder(cbore_h + 0.2, r_big, r_big, 24).translate((sx, sy, -0.2))
-        cone = m3d.Manifold.cylinder(cone_h, r_big, r_small, 24).translate((sx, sy, cbore_h))
-        back = back - thru - cbore - cone
+    # 4 corner counterbored M2.5 screw channels (45 deg self-supporting cones).
+    cbore_h = Z_TOP - p.screw_flange_t
+    r_big, r_small = p.screw_head_dia / 2.0, p.screw_thru_dia / 2.0
+    for sx, sy in corner_screw_positions(p):
+        back = back - m3d.Manifold.cylinder(Z_TOP + 1.0, r_small, r_small, 20).translate((sx, sy, -0.5))
+        back = back - m3d.Manifold.cylinder(cbore_h + 0.2, r_big, r_big, 24).translate((sx, sy, -0.2))
+        back = back - m3d.Manifold.cylinder(r_big - r_small, r_big, r_small, 24).translate((sx, sy, cbore_h))
 
-    # Open-top Side I/O Access U-Notch on right edge (USB-C + BOOT/KEY/PWR + microSD + charge LEDs)
-    # Opens cleanly all the way to Z = total_h so there is ZERO horizontal bridge!
-    io_cut = sg.box(80.0, -p.io_slot_len / 2.0, p.outer_w / 2.0 + 2.0, p.io_slot_len / 2.0)
-    back = back - extrude_geom(io_cut, total_h - (p.back_wall_t + 2.5) + 1.0, z0=p.back_wall_t + 2.5)
-
-    # Rear recessed service window (optional access to PWR/KEY buttons + LED status check)
-    rear_slot = rounded_rect(26.0, 10.0, 3.0, cx=0.0, cy=0.0)
-    back = back - extrude_geom(rear_slot, p.back_wall_t + 1.0, z0=-0.5)
-
-    # Keyhole wall-hanging slot (center-top, clear of magnets)
-    keyhole = so.unary_union([
-        sg.Point(0.0, 16.0).buffer(4.5, resolution=16),
-        sg.box(-2.3, 16.0, 2.3, 26.0),
-        sg.Point(0.0, 26.0).buffer(2.3, resolution=14),
-    ])
-    back = back - extrude_geom(keyhole, p.back_wall_t + 1.0, z0=-0.5)
-
-    # Snap-in tabletop kickstand slot (center-bottom, clear of magnets)
-    stand_slot = rounded_rect(24.4, 4.4, 1.0, cx=0.0, cy=-20.0)
-    back = back - extrude_geom(stand_slot, p.back_wall_t + 1.0, z0=-0.5)
-
+    # Wall keyholes + kickstand slot (moved clear of the button recess).
+    back = back - extrude_geom(so.unary_union([_keyhole(x, y) for x, y in keyhole_positions()]), Z_FLOOR + 1.0, z0=-0.5)
+    back = back - extrude_geom(rounded_rect(24.4, 4.4, 1.0, cx=0.0, cy=-30.0), Z_FLOOR + 1.0, z0=-0.5)
     return back
+
+
+def build_board_fit_template() -> m3d.Manifold:
+    """15-minute check before the big print. Board-face coordinates (component face DOWN
+    onto it): 4 bosses identical to the backplate's, plus windows under PWR/BOOT/KEY1 and
+    a USB-C marker notch. Screw the board on: if all 4 screws start straight and each
+    button is centred in its window, the backplate will fit."""
+    w, l = B.width, B.length
+    # Board seen component-face-down: x mirrors (left edge appears on the right).
+    def tx(bx: float) -> float:
+        return w - bx
+    plate = sg.box(-3.0, -3.0, w + 3.0, l + 3.0).buffer(2.0, resolution=8)
+    plate = plate.difference(sg.box(10.0, 12.0, w - 10.0, l - 14.0).buffer(2.0, resolution=8))  # save plastic
+    windows = [sg.Point(tx(bx), by).buffer(3.4, resolution=20) for bx, by in (B.btn_pwr, B.btn_boot, B.btn_key1)]
+    spine = sg.box(tx(B.btn_pwr[0]) - 6.0, B.btn_pwr[1] - 6.0, tx(B.btn_pwr[0]) + 6.0, B.btn_key1[1] + 6.0)
+    usb_mark = sg.box(tx(B.usb_x) - 4.5, l + 1.0, tx(B.usb_x) + 4.5, l + 5.0)
+    plate = so.unary_union([plate, spine]).difference(so.unary_union(windows)).difference(usb_mark)
+    t = 1.6
+    solid = extrude_geom(plate, t, z0=0.0)
+    boss_h = Z_COMP_FACE - Z_FLOOR + 1.0   # +1 mm so the tactile caps clear the table
+    xs = (B.hole_in_left, w - B.hole_in_right)
+    ys = (B.hole_in_notch, l - B.hole_in_usb)
+    for bx in xs:
+        for by in ys:
+            solid = solid + m3d.Manifold.cylinder(boss_h, 2.9, 2.9, 32).translate((tx(bx), by, t))
+            solid = solid - m3d.Manifold.cylinder(boss_h + t + 0.2, 1.1, 1.1, 20).translate((tx(bx), by, -0.1))
+    return solid
 
 
 # ---------- Part 2B: Pimoroni Inky Impression 7.3" (PIM773) + Adafruit ESP32-S2 Feather Backplate ----------
@@ -611,7 +758,8 @@ def main() -> None:
 
     outputs = [
         ("filigree_front_bezel.stl", build_front_bezel(P), "Ornate Filigree Front Bezel (PhotoPainter 7.3\")", 68, -72, "#c59c54", False),
-        ("photopainter_magnetic_backplate.stl", build_photopainter_backplate(P), "PhotoPainter Magnetic Core Backplate (Interior)", 58, -55, "#464440", False),
+        ("photopainter_magnetic_backplate.stl", build_photopainter_backplate(P), "PhotoPainter Backplate v2 (Interior)", 58, -55, "#464440", False),
+        ("board_fit_template.stl", build_board_fit_template(), "Board Fit Template (15-min check)", 55, -60, "#c59c54", False),
         ("inky_impression_magnetic_backplate.stl", build_inky_impression_backplate(P), "Inky Impression 7.3\" + ESP32-S2 Feather Backplate (Interior)", 58, -55, "#3d4652", False),
         ("tabletop_kickstand.stl", build_kickstand(), "Snap-In Tabletop Kickstand", 35, -50, "#66625c", False),
         ("van_magnet_mount_plate.stl", build_van_magnet_mount_plate(P), "Optional Stock-Wood-Frame Magnetic Van Plate", 60, -65, "#464440", True),
