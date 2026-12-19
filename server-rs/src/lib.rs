@@ -375,10 +375,10 @@ pub async fn run_self_tests() -> Result<(), String> {
     assert!(share(&white, 0x1) > 0.99, "white field should be white ink");
     let black = flat_codes([0, 0, 0])?;
     assert!(share(&black, 0x0) > 0.99, "black field should be black ink");
-    let panel_green = flat_codes([44, 90, 54])?;
-    assert!(share(&panel_green, 0x6) > 0.9, "measured-green field should be green ink");
-    let panel_blue = flat_codes([0, 61, 144])?;
-    assert!(share(&panel_blue, 0x5) > 0.9, "measured-blue field should be blue ink");
+    let panel_green = flat_codes([44, 134, 62])?;
+    assert!(share(&panel_green, 0x6) > 0.9, "palette-green field should be green ink");
+    let panel_blue = flat_codes([34, 82, 178])?;
+    assert!(share(&panel_blue, 0x5) > 0.9, "palette-blue field should be blue ink");
 
     // 7. AES-256-GCM Wi-Fi encryption round-trip + OTA manifest
     let enc = crypto::encrypt_secret("VanHotspotSecret!2026", &cfg)?;
@@ -776,6 +776,29 @@ pub async fn run_self_tests() -> Result<(), String> {
         serde_json::from_str(&state.db.get_photo_render_opts(&pid)?.unwrap()).map_err(|e| e.to_string())?;
     assert_eq!(legacy_opts.fit_mode, "auto");
     assert!(state.db.photos_needing_render(imaging::RENDER_VERSION)?.is_empty());
+
+    // 13b. A photo still on the untouched v2 defaults (contrast 1.0 / saturation 1.1)
+    // moves to the current defaults on upgrade; a hand-tuned photo keeps its settings.
+    let v2_defaults = imaging::ProcessOptions {
+        contrast: imaging::V2_DEFAULT_CONTRAST,
+        saturation: imaging::V2_DEFAULT_SATURATION,
+        fit_mode: "contain".to_string(),
+        ..Default::default()
+    };
+    state.db.set_photo_render(&pid, &serde_json::to_string(&v2_defaults).unwrap(), 2)?;
+    let (n, _) = routes::rerender_stale_photos(&state);
+    assert_eq!(n, 1);
+    let migrated: imaging::ProcessOptions =
+        serde_json::from_str(&state.db.get_photo_render_opts(&pid)?.unwrap()).map_err(|e| e.to_string())?;
+    assert_eq!(migrated.saturation, imaging::DEFAULT_SATURATION);
+    assert_eq!(migrated.contrast, imaging::DEFAULT_CONTRAST);
+    assert_eq!(migrated.fit_mode, "contain");
+    let tuned = imaging::ProcessOptions { saturation: 1.6, contrast: 1.0, ..Default::default() };
+    state.db.set_photo_render(&pid, &serde_json::to_string(&tuned).unwrap(), 2)?;
+    routes::rerender_stale_photos(&state);
+    let kept: imaging::ProcessOptions =
+        serde_json::from_str(&state.db.get_photo_render_opts(&pid)?.unwrap()).map_err(|e| e.to_string())?;
+    assert_eq!(kept.saturation, 1.6);
 
     let (st, _, edit_body) = send(
         &app,

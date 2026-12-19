@@ -100,23 +100,29 @@ function fmtExpiresRemaining(iso) {
 }
 
 // Spectra 6 calibrated quantization + realistic pigment preview palettes
-// Measured Spectra 6 panel appearance (white-balanced). Mirrors server-rs/src/displays.rs
-// so the live preview shows what the glass can really display. Used only until
-// /api/displays loads.
+// Spectra 6 palette (mirrors server-rs/src/displays.rs; validated on real glass).
+// Used only until /api/displays loads.
 const QUANT_PALETTE = [
-  [3, 3, 3],
-  [240, 238, 230],
-  [255, 241, 0],
-  [157, 13, 0],
-  [0, 61, 144],
-  [44, 90, 54],
+  [20, 20, 20],
+  [242, 240, 234],
+  [238, 212, 32],
+  [195, 42, 34],
+  [34, 82, 178],
+  [44, 134, 62],
 ];
 
-const PREVIEW_PALETTE = QUANT_PALETTE;
+const PREVIEW_PALETTE = [
+  [28, 28, 30],
+  [239, 236, 228],
+  [232, 206, 52],
+  [184, 52, 42],
+  [44, 88, 166],
+  [52, 126, 70],
+];
 
 // Default tone settings (mirror imaging::DEFAULT_CONTRAST / DEFAULT_SATURATION).
-const DEFAULT_CONTRAST = 1.0;
-const DEFAULT_SATURATION = 1.1;
+const DEFAULT_CONTRAST = 1.08;
+const DEFAULT_SATURATION = 1.25;
 
 // Interactive Crop Studio state
 const crop = {
@@ -1535,18 +1541,19 @@ function renderEinkPreview() {
 
   const imgData = ctx.getImageData(0, 0, pw, ph);
   const d = imgData.data;
-  // Same algorithm as the server (imaging.rs dither_for_profile): linear-light error
-  // diffusion, OKLab nearest-ink matching, serpentine scan.
+  // Same algorithm as the server (imaging.rs dither_for_profile): OKLab nearest-ink
+  // matching, sRGB-space error diffusion, serpentine scan.
   const lut = SRGB_TO_LINEAR_LUT;
   const buf = new Float32Array(pw * ph * 3);
   for (let i = 0, j = 0; i < d.length; i += 4, j += 3) {
-    buf[j] = lut[d[i]];
-    buf[j + 1] = lut[d[i + 1]];
-    buf[j + 2] = lut[d[i + 2]];
+    buf[j] = d[i] / 255;
+    buf[j + 1] = d[i + 1] / 255;
+    buf[j + 2] = d[i + 2] / 255;
   }
-  const palLin = quantPal.map((c) => [lut[c[0]], lut[c[1]], lut[c[2]]]);
-  const palLab = palLin.map((c) => linearToOklab(c[0], c[1], c[2]));
+  const palSrgb = quantPal.map((c) => [c[0] / 255, c[1] / 255, c[2] / 255]);
+  const palLab = quantPal.map((c) => linearToOklab(lut[c[0]], lut[c[1]], lut[c[2]]));
   const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+  const toLin = (v) => lut[Math.round(clamp01(v) * 255)];
   const clampErr = (v) => (v < -0.5 ? -0.5 : v > 1.5 ? 1.5 : v);
 
   for (let y = 0; y < ph; y++) {
@@ -1558,7 +1565,7 @@ function renderEinkPreview() {
       const r0 = buf[idx];
       const g0 = buf[idx + 1];
       const b0 = buf[idx + 2];
-      const lab = linearToOklab(clamp01(r0), clamp01(g0), clamp01(b0));
+      const lab = linearToOklab(toLin(r0), toLin(g0), toLin(b0));
 
       let best = 0;
       let bestDist = Infinity;
@@ -1573,9 +1580,9 @@ function renderEinkPreview() {
         }
       }
 
-      const er = r0 - palLin[best][0];
-      const eg = g0 - palLin[best][1];
-      const eb = b0 - palLin[best][2];
+      const er = r0 - palSrgb[best][0];
+      const eg = g0 - palSrgb[best][1];
+      const eb = b0 - palSrgb[best][2];
 
       const px = (y * pw + x) * 4;
       d[px] = prevPal[best][0];

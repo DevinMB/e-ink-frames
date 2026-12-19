@@ -37,7 +37,7 @@
 #include "root_cas.h"
 #include "spectra6_epd.h"
 
-static constexpr const char *FW_VERSION = "2.4.2";
+static constexpr const char *FW_VERSION = "2.4.3";
 #ifdef BOARD_INKY_FEATHER_S2
 static constexpr const char *BOARD_ID   = "inky-impression-73-feather-s2";
 static constexpr size_t MAX_PHOTOS_LITTLEFS = 4;  // 4MB flash dual-OTA layout (~896KB LittleFS)
@@ -1134,6 +1134,18 @@ void handleSerialCommand(const String &line) {
     resp["board"] = BOARD_ID;
     resp["slug"] = cfg.slug;
     resp["wifi_count"] = static_cast<int>(cfg.wifiNets.size());
+    serializeJson(resp, Serial);
+    Serial.println();
+    return;
+  }
+
+  if (strcmp(cmd, "show") == 0) {
+    // Render a specific cached photo now (diagnostics / "show this on the frame").
+    String id = String(doc["id"] | "");
+    bool ok = id.length() > 0 && renderPhotoById(id, false);
+    JsonDocument resp;
+    resp["ok"] = ok;
+    resp["id"] = id;
     serializeJson(resp, Serial);
     Serial.println();
     return;

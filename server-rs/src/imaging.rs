@@ -3,8 +3,8 @@
 //! - Decompression-bomb dimension guard (rejects >40 MP before allocating pixel buffers)
 //! - EXIF/metadata stripping (re-encodes clean RGB JPEG)
 //! - Museum-placard bottom caption bar renderer (embedded crisp 5x7 pixel font, zero OS font deps)
-//! - Panel-calibrated error-diffusion dithering for any DisplayProfile (4bpp or 1bpp):
-//!   linear-light error diffusion, perceptual (OKLab) palette matching, serpentine scan
+//! - Error-diffusion dithering for any DisplayProfile (4bpp or 1bpp):
+//!   perceptual (OKLab) palette matching + serpentine Floyd-Steinberg in sRGB space
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -33,13 +33,16 @@ pub struct ProcessedPhoto {
 /// Bump whenever the rendering pipeline changes in a way that should reach existing
 /// photos. On startup the server re-renders any photo stored with an older version
 /// (using its saved edit settings), and frames pick up the new renders via SHA-256.
-pub const RENDER_VERSION: i64 = 2;
+pub const RENDER_VERSION: i64 = 3;
 
-/// Default tone settings, tuned against the panel's measured gamut: the Spectra 6 inks
-/// are already the most saturated colors it can show, so a large saturation boost only
-/// pushes pixels out of gamut and turns into red/yellow speckle on skin.
-pub const DEFAULT_CONTRAST: f64 = 1.0;
-pub const DEFAULT_SATURATION: f64 = 1.1;
+/// Default tone settings (chosen with the palette in the on-glass A/B test).
+pub const DEFAULT_CONTRAST: f64 = 1.08;
+pub const DEFAULT_SATURATION: f64 = 1.25;
+
+/// Tone settings that were the defaults for render v2. Photos carrying exactly these
+/// were never hand-tuned, so later pipeline upgrades move them to the current defaults.
+pub const V2_DEFAULT_CONTRAST: f64 = 1.0;
+pub const V2_DEFAULT_SATURATION: f64 = 1.1;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -407,36 +410,33 @@ fn linear_to_oklab(r: f32, g: f32, b: f32) -> [f32; 3] {
 
 /// Error-diffuse `img` onto the profile's palette.
 ///
-/// - The palette is the panel's *measured* appearance, so the error that gets diffused
-///   reflects what the glass can actually show (no phantom bright greens/blues).
-/// - Error is accumulated in linear light, which keeps mid-tones and shadows at the
-///   right brightness instead of crushing them.
 /// - Nearest-ink choice uses OKLab distance (perceptual), not weighted sRGB.
+/// - Error is diffused in sRGB space. (Linear-light diffusion was tried and lost the
+///   on-glass test: it scatters sparse saturated dots through skin and highlights.)
 /// - Serpentine (boustrophedon) scan avoids the directional "worm" artifacts of
 ///   left-to-right Floyd-Steinberg.
 fn dither_for_profile(img: &RgbImage, profile: &DisplayProfile) -> (Vec<u8>, RgbImage) {
     let w = img.width() as usize;
     let h = img.height() as usize;
 
-    let mut lut = [0.0f32; 256];
-    for (i, v) in lut.iter_mut().enumerate() {
-        *v = srgb_to_linear(i as f32);
-    }
-
+    // sRGB 0..1 working buffer (error lives here); linear LUT only for perceptual matching.
     let mut buf = vec![0.0f32; w * h * 3];
     for (i, p) in img.pixels().enumerate() {
-        buf[i * 3] = lut[p[0] as usize];
-        buf[i * 3 + 1] = lut[p[1] as usize];
-        buf[i * 3 + 2] = lut[p[2] as usize];
+        buf[i * 3] = p[0] as f32 / 255.0;
+        buf[i * 3 + 1] = p[1] as f32 / 255.0;
+        buf[i * 3 + 2] = p[2] as f32 / 255.0;
     }
 
     let quant = profile.quant_palette;
     let prev = profile.preview_palette;
-    let pal_lin: Vec<[f32; 3]> = quant
+    let pal_srgb: Vec<[f32; 3]> = quant
         .iter()
-        .map(|c| [lut[c[0] as usize], lut[c[1] as usize], lut[c[2] as usize]])
+        .map(|c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0])
         .collect();
-    let pal_lab: Vec<[f32; 3]> = pal_lin.iter().map(|c| linear_to_oklab(c[0], c[1], c[2])).collect();
+    let pal_lab: Vec<[f32; 3]> = quant
+        .iter()
+        .map(|c| linear_to_oklab(srgb_to_linear(c[0] as f32), srgb_to_linear(c[1] as f32), srgb_to_linear(c[2] as f32)))
+        .collect();
 
     let mut indices = vec![0u8; w * h];
     let mut preview = RgbImage::new(img.width(), img.height());
@@ -451,7 +451,11 @@ fn dither_for_profile(img: &RgbImage, profile: &DisplayProfile) -> (Vec<u8>, Rgb
             let g0 = buf[idx + 1];
             let b0 = buf[idx + 2];
 
-            let lab = linear_to_oklab(r0.clamp(0.0, 1.0), g0.clamp(0.0, 1.0), b0.clamp(0.0, 1.0));
+            let lab = linear_to_oklab(
+                srgb_to_linear(r0.clamp(0.0, 1.0) * 255.0),
+                srgb_to_linear(g0.clamp(0.0, 1.0) * 255.0),
+                srgb_to_linear(b0.clamp(0.0, 1.0) * 255.0),
+            );
             let mut best = 0usize;
             let mut best_dist = f32::MAX;
             for (p_idx, pl) in pal_lab.iter().enumerate() {
@@ -469,9 +473,9 @@ fn dither_for_profile(img: &RgbImage, profile: &DisplayProfile) -> (Vec<u8>, Rgb
             let pp = prev[best];
             preview.put_pixel(x as u32, y as u32, Rgb([pp[0], pp[1], pp[2]]));
 
-            let er = r0 - pal_lin[best][0];
-            let eg = g0 - pal_lin[best][1];
-            let eb = b0 - pal_lin[best][2];
+            let er = r0 - pal_srgb[best][0];
+            let eg = g0 - pal_srgb[best][1];
+            let eb = b0 - pal_srgb[best][2];
 
             let mut diffuse = |dx: isize, dy: usize, weight: f32| {
                 let nx = x as isize + dx * dir;
