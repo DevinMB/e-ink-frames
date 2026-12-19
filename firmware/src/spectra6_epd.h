@@ -11,7 +11,7 @@
  *   RST  = GPIO 12
  *   BUSY = GPIO 13
  *   I2C  = SDA GPIO 47, SCL GPIO 48 (AXP2101 PMIC @ 0x34, IRQ GPIO 21)
- *   EPD_VCC = AXP2101 ALDO3 (3.3V)
+ *   EPD_VCC = AXP2101 ALDO4 (3.3V)  [ALDO3 is Audio_VCC]
  *   Buttons = BOOT (GPIO 0), KEY (GPIO 4)
  *   LEDs    = GREEN (GPIO 42, active-low), RED (GPIO 45, active-low)
  */

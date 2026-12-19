@@ -3193,12 +3193,22 @@ pub async fn device_telemetry(
     let clean_fw = clean_ident(body.firmware_version.as_deref(), 32);
     let clean_board = clean_ident(body.board_id.as_deref(), 64);
 
+    // Firmware <= 2.4.1 read the PMIC's battery ADC before it settled after deep sleep
+    // and reported a phantom "0% / 0 mV". A real LiPo can never sit at 0 mV, so treat
+    // any sub-2.5 V sample as "unknown" rather than raising a false low-battery alert.
+    let battery_valid = body.battery_mv.map(|mv| mv >= 2500).unwrap_or(true);
+    let (battery_pct, battery_mv) = if battery_valid {
+        (body.battery_pct, body.battery_mv)
+    } else {
+        (None, None)
+    };
+
     let updated = state
         .db
         .record_telemetry(
             &frame.id,
-            body.battery_pct,
-            body.battery_mv,
+            battery_pct,
+            battery_mv,
             body.rssi,
             body.cached_count,
             body.current_photo_id.as_deref(),
@@ -3208,9 +3218,9 @@ pub async fn device_telemetry(
         .map_err(db_err)?;
     state
         .metrics
-        .record_device_telemetry(&frame.slug, body.battery_pct, body.rssi);
+        .record_device_telemetry(&frame.slug, battery_pct, body.rssi);
 
-    if let (Some(ref fr), Some(pct)) = (&updated, body.battery_pct) {
+    if let (Some(ref fr), Some(pct)) = (&updated, battery_pct) {
         let thresh = state.cfg.low_battery_threshold;
         if pct >= thresh + 10 && fr.low_battery_alerted_at.is_some() {
             let _ = state.db.set_low_battery_alerted(&fr.id, None);
