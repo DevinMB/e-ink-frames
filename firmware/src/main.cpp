@@ -37,7 +37,7 @@
 #include "root_cas.h"
 #include "spectra6_epd.h"
 
-static constexpr const char *FW_VERSION = "2.4.0";
+static constexpr const char *FW_VERSION = "2.4.1";
 #ifdef BOARD_INKY_FEATHER_S2
 static constexpr const char *BOARD_ID   = "inky-impression-73-feather-s2";
 static constexpr size_t MAX_PHOTOS_LITTLEFS = 4;  // 4MB flash dual-OTA layout (~896KB LittleFS)
@@ -326,9 +326,12 @@ void loadConfig() {
 
   cfg.wifiNets.clear();
   for (int i = 0; i < MAX_WIFI_NETS; i++) {
-    String s = prefs.getString(("ssid_" + String(i)).c_str(), "");
+    String sKey = "ssid_" + String(i);
+    if (!prefs.isKey(sKey.c_str())) continue;
+    String s = prefs.getString(sKey.c_str(), "");
     if (s.length() > 0) {
-      cfg.wifiNets.push_back({s, prefs.getString(("pass_" + String(i)).c_str(), "")});
+      String pKey = "pass_" + String(i);
+      cfg.wifiNets.push_back({s, prefs.isKey(pKey.c_str()) ? prefs.getString(pKey.c_str(), "") : ""});
     }
   }
   prefs.end();
@@ -354,8 +357,8 @@ void saveConfig() {
       prefs.putString(sKey.c_str(), cfg.wifiNets[i].ssid);
       prefs.putString(pKey.c_str(), cfg.wifiNets[i].pass);
     } else {
-      prefs.remove(sKey.c_str());
-      prefs.remove(pKey.c_str());
+      if (prefs.isKey(sKey.c_str())) prefs.remove(sKey.c_str());
+      if (prefs.isKey(pKey.c_str())) prefs.remove(pKey.c_str());
     }
   }
   prefs.end();
@@ -486,6 +489,7 @@ bool connectToNetwork(const String &ssid, const String &pass, uint32_t timeoutMs
                   ssid.c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
     return true;
   }
+  Serial.printf("[wifi] Failed '%s' (status=%d)\n", ssid.c_str(), static_cast<int>(WiFi.status()));
   return false;
 }
 
@@ -561,6 +565,16 @@ void confirmRunningOtaIfPending() {
   }
 }
 
+bool isSemverNewer(const String &remoteVer, const String &localVer) {
+  int rMaj = 0, rMin = 0, rPat = 0;
+  int lMaj = 0, lMin = 0, lPat = 0;
+  if (sscanf(remoteVer.c_str(), "%d.%d.%d", &rMaj, &rMin, &rPat) < 2) return false;
+  if (sscanf(localVer.c_str(), "%d.%d.%d", &lMaj, &lMin, &lPat) < 2) return false;
+  if (rMaj != lMaj) return rMaj > lMaj;
+  if (rMin != lMin) return rMin > lMin;
+  return rPat > lPat;
+}
+
 bool performOtaUpdate(const String &url, const String &expectedSha256, size_t expectedSize,
                       const String &targetVer) {
   if (url.isEmpty() || expectedSha256.length() != 64 || expectedSize < 65536) {
@@ -604,18 +618,18 @@ bool performOtaUpdate(const String &url, const String &expectedSha256, size_t ex
   mbedtls_sha256_starts(&shaCtx, 0);
 
   WiFiClient *stream = http.getStreamPtr();
-  uint8_t buf[2048];
+  static uint8_t otaIoBuf[2048];
   size_t total = 0;
   uint32_t lastData = millis();
 
   while (total < expectedSize && (millis() - lastData) < 20000) {
     size_t avail = stream->available();
     if (avail > 0) {
-      size_t toRead = min(avail, min(sizeof(buf), expectedSize - total));
-      size_t got = stream->readBytes(buf, toRead);
+      size_t toRead = min(avail, min(sizeof(otaIoBuf), expectedSize - total));
+      size_t got = stream->readBytes(otaIoBuf, toRead);
       if (got > 0) {
-        mbedtls_sha256_update(&shaCtx, buf, got);
-        if (Update.write(buf, got) != got) {
+        mbedtls_sha256_update(&shaCtx, otaIoBuf, got);
+        if (Update.write(otaIoBuf, got) != got) {
           Serial.printf("[ota] Flash write failed: %s\n", Update.errorString());
           Update.abort();
           mbedtls_sha256_free(&shaCtx);
@@ -688,15 +702,15 @@ bool downloadPhotoBin(const String &photoId) {
   }
 
   WiFiClient *stream = http.getStreamPtr();
-  uint8_t buf[2048];
+  static uint8_t photoIoBuf[2048];
   size_t written = 0;
   uint32_t lastData = millis();
 
   while (http.connected() && written < photopainter::E6_BIN_BYTES && (millis() - lastData) < 15000) {
     size_t avail = stream->available();
     if (avail > 0) {
-      size_t n = stream->readBytes(buf, min(avail, sizeof(buf)));
-      f.write(buf, n);
+      size_t n = stream->readBytes(photoIoBuf, min(avail, sizeof(photoIoBuf)));
+      f.write(photoIoBuf, n);
       written += n;
       lastData = millis();
     } else {
@@ -708,7 +722,7 @@ bool downloadPhotoBin(const String &photoId) {
 
   if (written == photopainter::E6_BIN_BYTES) {
     String finalPath = photoPath(photoId);
-    photoFs->remove(finalPath);
+    if (photoFs->exists(finalPath)) photoFs->remove(finalPath);
     photoFs->rename(tmpPath, finalPath);
     Serial.printf("[sync] Cached %s (%u bytes)\n", photoId.c_str(), static_cast<unsigned>(written));
     return true;
@@ -758,27 +772,32 @@ bool syncWithServer(const BatteryReading &bat) {
   while (url.endsWith("/")) url.remove(url.length() - 1);
   url += "/api/device/" + cfg.slug + "/manifest";
 
-  WiFiClient plainClient;
-  WiFiClientSecure tlsClient;
-  HTTPClient http;
-  beginHttp(http, plainClient, tlsClient, url);
+  String body;
+  {
+    WiFiClient plainClient;
+    WiFiClientSecure tlsClient;
+    HTTPClient http;
+    beginHttp(http, plainClient, tlsClient, url);
 
-  int code = http.GET();
-  if (code != 200) {
-    Serial.printf("[sync] Manifest HTTP %d (captive portal or server offline)\n", code);
+    int code = http.GET();
+    if (code != 200) {
+      Serial.printf("[sync] Manifest HTTP %d (captive portal or server offline)\n", code);
+      http.end();
+      WiFi.disconnect(true);
+      setLeds(false, true);
+      delay(250);
+      setLeds(false, false);
+      return false;
+    }
+
+    body = http.getString();
     http.end();
-    WiFi.disconnect(true);
-    setLeds(false, true);
-    delay(250);
-    setLeds(false, false);
-    return false;
   }
 
-  String body = http.getString();
-  http.end();
-
   JsonDocument doc;
-  if (deserializeJson(doc, body)) {
+  DeserializationError jsonErr = deserializeJson(doc, body);
+  body = "";
+  if (jsonErr) {
     Serial.println("[sync] Invalid JSON manifest (likely captive portal).");
     WiFi.disconnect(true);
     setLeds(false, false);
@@ -828,7 +847,7 @@ bool syncWithServer(const BatteryReading &bat) {
     size_t remoteSize = static_cast<size_t>(fwObj["size"] | 0);
     bool powerOk = bat.usbCharging || bat.pct >= OTA_MIN_BATTERY_PCT;
 
-    if (remoteVer.length() > 0 && remoteVer != FW_VERSION && remoteBoard == BOARD_ID) {
+    if (remoteVer.length() > 0 && isSemverNewer(remoteVer, FW_VERSION) && remoteBoard == BOARD_ID) {
       if (powerOk) {
         performOtaUpdate(remoteUrl, remoteSha, remoteSize, remoteVer);
       } else {
@@ -845,6 +864,8 @@ bool syncWithServer(const BatteryReading &bat) {
     const char *id = p["id"];
     if (id) remoteIds.push_back(String(id));
   }
+  doc.clear();
+  Serial.printf("[sync] Manifest OK (%u photos on server)\n", static_cast<unsigned>(remoteIds.size()));
 
   // Prune deleted photos first
   auto localIds = listCachedPhotoIds();

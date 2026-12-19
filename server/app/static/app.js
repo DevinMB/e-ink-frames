@@ -1762,11 +1762,339 @@ function logSerial(line) {
   box.scrollTop = box.scrollHeight;
 }
 
+function setUsbStepProgress({ step1 = "active", step2 = "idle", step3 = "idle", badge1 = "", badge2 = "", badge3 = "" } = {}) {
+  const states = [
+    ["#usbProg1", "#usbStep1", "#usbStep1Num", "#usbStep1Badge", step1, badge1, "1"],
+    ["#usbProg2", "#usbStep2", "#usbStep2Num", "#usbStep2Badge", step2, badge2, "2"],
+    ["#usbProg3", "#usbStep3", "#usbStep3Num", "#usbStep3Badge", step3, badge3, "3"],
+  ];
+  for (const [progSel, secSel, numSel, badgeSel, st, badgeText, numLabel] of states) {
+    const prog = $(progSel);
+    const sec = $(secSel);
+    const num = $(numSel);
+    const badge = $(badgeSel);
+    if (prog) {
+      prog.classList.toggle("is-active", st === "active");
+      prog.classList.toggle("is-done", st === "done");
+    }
+    if (sec) {
+      sec.classList.toggle("is-done", st === "done");
+      sec.classList.toggle("is-muted", st === "done" && secSel === "#usbStep2");
+    }
+    if (num) num.textContent = st === "done" ? "✓" : numLabel;
+    if (badge) {
+      if (badgeText) {
+        badge.textContent = badgeText;
+        badge.classList.remove("hidden");
+        badge.classList.toggle("is-done", st === "done");
+      } else {
+        badge.classList.add("hidden");
+      }
+    }
+  }
+}
+
+function setUsbLiveStatus(kind, title, detail) {
+  const strip = $("#usbLiveStatus");
+  if (!strip) return;
+  strip.classList.remove("is-ready", "is-working", "is-needs-flash", "is-error");
+  if (kind) strip.classList.add(`is-${kind}`);
+  if ($("#usbLiveTitle")) $("#usbLiveTitle").textContent = title;
+  if ($("#usbLiveDetail")) $("#usbLiveDetail").textContent = detail;
+}
+
+function updateUsbSaveBtnLabel() {
+  const btn = $("#usbWriteConfigBtn");
+  if (!btn || btn.dataset.busy === "1") return;
+  const autoSync = $("#usbAutoSyncCheck")?.checked !== false;
+  btn.textContent = autoSync ? "Save & Sync Frame" : "Save Config to Frame";
+}
+
+function boardUnplugHint(boardKey) {
+  if (boardKey === "inky_feather_s2") {
+    return "Tap the small Reset button on the Adafruit Feather once, wait 2 seconds, and try again.";
+  }
+  return "Unplug USB-C (and the white 2-pin battery plug if attached) for 2 seconds, plug USB-C back in without holding any buttons, and try again.";
+}
+
+function espSlipFrame(op, payload) {
+  const header = new Uint8Array(8 + payload.length);
+  const dv = new DataView(header.buffer);
+  header[0] = 0x00;
+  header[1] = op;
+  dv.setUint16(2, payload.length, true);
+  dv.setUint32(4, 0, true);
+  header.set(payload, 8);
+  const out = [0xC0];
+  for (let i = 0; i < header.length; i++) {
+    const b = header[i];
+    if (b === 0xC0) out.push(0xDB, 0xDC);
+    else if (b === 0xDB) out.push(0xDB, 0xDD);
+    else out.push(b);
+  }
+  out.push(0xC0);
+  return new Uint8Array(out);
+}
+
+function espWriteRegPacket(addr, value) {
+  const p = new Uint8Array(16);
+  const dv = new DataView(p.buffer);
+  dv.setUint32(0, addr >>> 0, true);
+  dv.setUint32(4, value >>> 0, true);
+  dv.setUint32(8, 0xFFFFFFFF, true);
+  dv.setUint32(12, 0, true);
+  return espSlipFrame(0x09, p);
+}
+
+function containsBytes(haystack, needle) {
+  outer: for (let i = 0; i <= haystack.length - needle.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return true;
+  }
+  return false;
+}
+
+async function probeAndWatchdogResetRom(reader, writer, boardKey, usbInfo) {
+  const syncPayload = new Uint8Array(36);
+  syncPayload.set([0x07, 0x07, 0x12, 0x20], 0);
+  syncPayload.fill(0x55, 4);
+  const syncPkt = espSlipFrame(0x08, syncPayload);
+
+  const rx = [];
+  let inRom = false;
+  for (let attempt = 0; attempt < 2 && !inRom; attempt++) {
+    await writer.write(syncPkt);
+    const until = Date.now() + 380;
+    while (Date.now() < until) {
+      const res = await Promise.race([
+        reader.read(),
+        new Promise((r) => setTimeout(() => r({ timeout: true }), 140)),
+      ]);
+      if (res.timeout) continue;
+      if (res.done) break;
+      for (const b of res.value) rx.push(b);
+      if (containsBytes(rx, [0xC0, 0x01, 0x08])) {
+        inRom = true;
+        break;
+      }
+    }
+  }
+  if (!inRom) return false;
+
+  logSerial("Detected ESP32 ROM flash bootloader — sending automatic watchdog reboot...");
+  const isS2 = usbInfo?.usbProductId === 0x0002 || boardKey === "inky_feather_s2";
+  const wprotect = isS2 ? 0x3F4080AC : 0x600080B0;
+  const wdtCfg1  = isS2 ? 0x3F408098 : 0x6000809C;
+  const wdtCfg0  = isS2 ? 0x3F408094 : 0x60008098;
+
+  const packets = [
+    espWriteRegPacket(wprotect, 0x50D83AA1),
+    espWriteRegPacket(wdtCfg1, 2000),
+    espWriteRegPacket(wdtCfg0, 0xD0000102),
+    espWriteRegPacket(wprotect, 0),
+  ];
+  for (const pkt of packets) {
+    await writer.write(pkt);
+    await new Promise((r) => setTimeout(r, 35));
+  }
+  return true;
+}
+
+async function waitForReenumeratedPort(prevInfo, timeoutMs = 4500) {
+  if (!navigator.serial?.getPorts) return null;
+  await new Promise((r) => setTimeout(r, 1200));
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const ports = await navigator.serial.getPorts();
+      const match = ports.find((p) => {
+        const info = p.getInfo ? p.getInfo() : {};
+        if (prevInfo?.usbVendorId && info.usbVendorId) {
+          return info.usbVendorId === prevInfo.usbVendorId;
+        }
+        return true;
+      });
+      if (match) {
+        try {
+          await match.open({ baudRate: 115200 });
+          return match;
+        } catch (_) {
+          // Port may still be re-enumerating; keep polling
+        }
+      }
+    } catch (_) {}
+    await new Promise((r) => setTimeout(r, 350));
+  }
+  return null;
+}
+
+async function readUntilJsonOrReady(reader, decoder, stateRef, { stopOnReady = false, waitMs = 2500 } = {}) {
+  const deadline = Date.now() + waitMs;
+  let sawReady = false;
+  let sawDownload = false;
+  let jsonReply = null;
+  while (Date.now() < deadline) {
+    const res = await Promise.race([
+      reader.read(),
+      new Promise((r) => setTimeout(() => r({ timeout: true }), 220)),
+    ]);
+    if (res.timeout) continue;
+    if (res.done) break;
+    stateRef.buf += decoder.decode(res.value, { stream: true });
+    const lines = stateRef.buf.split("\n");
+    stateRef.buf = lines.pop() || "";
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      logSerial(line);
+      if (line.includes("waiting for download") || line.includes("DOWNLOAD(USB")) {
+        sawDownload = true;
+      }
+      if (line.startsWith("{") && line.endsWith("}")) {
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed.event === "ready") {
+            sawReady = true;
+            if (stopOnReady) return { sawReady, sawDownload, jsonReply };
+          }
+          if ("ok" in parsed) {
+            jsonReply = parsed;
+            return { sawReady, sawDownload, jsonReply };
+          }
+        } catch (_) {}
+      }
+    }
+    if (sawDownload && stopOnReady) return { sawReady, sawDownload, jsonReply };
+  }
+  return { sawReady, sawDownload, jsonReply };
+}
+
+async function closeSerialSession(session) {
+  if (!session) return;
+  try { if (session.reader) { await session.reader.cancel(); session.reader.releaseLock(); } } catch (_) {}
+  try { if (session.writer) { session.writer.releaseLock(); } } catch (_) {}
+  try { if (session.port) { await session.port.close(); } } catch (_) {}
+}
+
+async function openFrameSerialSession(boardKey, { allowRebootRecovery = true } = {}) {
+  const port = await navigator.serial.requestPort();
+  const info = port.getInfo ? port.getInfo() : {};
+  await port.open({ baudRate: 115200 });
+  logSerial("Connected to USB serial port (115200 baud).");
+
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  let session = {
+    port,
+    info,
+    writer: port.writable.getWriter(),
+    reader: port.readable.getReader(),
+    encoder,
+    decoder,
+    bufState: { buf: "" },
+    rebootedFromRom: false,
+  };
+
+  // Opening native USB-Serial/JTAG on Linux/macOS resets ESP32-S3 (~600ms to reach ready)
+  const boot = await readUntilJsonOrReady(session.reader, decoder, session.bufState, {
+    stopOnReady: true,
+    waitMs: 1300,
+  });
+
+  if (boot.sawDownload && allowRebootRecovery) {
+    setUsbLiveStatus("working", "Exiting flash mode automatically...", "Your board was still in flash bootloader mode — rebooting it into FrameHub now.");
+    const didReset = await probeAndWatchdogResetRom(session.reader, session.writer, boardKey, info);
+    await closeSerialSession(session);
+    if (didReset) {
+      const nextPort = await waitForReenumeratedPort(info);
+      if (!nextPort) return { needsReselectAfterReboot: true, info };
+      session = {
+        port: nextPort,
+        info: nextPort.getInfo ? nextPort.getInfo() : info,
+        writer: nextPort.writable.getWriter(),
+        reader: nextPort.readable.getReader(),
+        encoder,
+        decoder,
+        bufState: { buf: "" },
+        rebootedFromRom: true,
+      };
+      await readUntilJsonOrReady(session.reader, decoder, session.bufState, {
+        stopOnReady: true,
+        waitMs: 1800,
+      });
+    }
+  }
+  return session;
+}
+
+async function sendOnSession(session, payloadObj, waitMs = 6000, { boardKey = "photopainter_73", allowRebootRecovery = true } = {}) {
+  const msg = JSON.stringify(payloadObj) + "\n";
+  await session.writer.write(session.encoder.encode(msg));
+  logSerial(`Sent command: ${payloadObj.cmd}`);
+
+  const firstWait = Math.min(waitMs, payloadObj.cmd === "sync" ? waitMs : 2400);
+  let res = await readUntilJsonOrReady(session.reader, session.decoder, session.bufState, { waitMs: firstWait });
+  if (res.jsonReply) return { reply: res.jsonReply, session };
+
+  // One clean retry in case board finished booting right after the first write
+  if (payloadObj.cmd !== "sync") {
+    await session.writer.write(session.encoder.encode(msg));
+    logSerial(`Retrying command: ${payloadObj.cmd}`);
+    res = await readUntilJsonOrReady(session.reader, session.decoder, session.bufState, {
+      waitMs: Math.max(2200, waitMs - firstWait),
+    });
+    if (res.jsonReply) return { reply: res.jsonReply, session };
+  }
+
+  // Still silent? Probe if chip is sitting in ROM download mode (common right after esp-web-tools flash)
+  if (allowRebootRecovery && payloadObj.cmd !== "sync") {
+    const didReset = await probeAndWatchdogResetRom(session.reader, session.writer, boardKey, session.info);
+    if (didReset) {
+      setUsbLiveStatus("working", "Board was in flash mode — rebooting automatically...", "Waiting ~2 seconds for FrameHub firmware to start...");
+      const prevInfo = session.info;
+      await closeSerialSession(session);
+      const nextPort = await waitForReenumeratedPort(prevInfo);
+      if (!nextPort) {
+        return { reply: null, session: null, needsReselectAfterReboot: true };
+      }
+      const nextSession = {
+        port: nextPort,
+        info: nextPort.getInfo ? nextPort.getInfo() : prevInfo,
+        writer: nextPort.writable.getWriter(),
+        reader: nextPort.readable.getReader(),
+        encoder: session.encoder,
+        decoder: session.decoder,
+        bufState: { buf: "" },
+        rebootedFromRom: true,
+      };
+      await readUntilJsonOrReady(nextSession.reader, nextSession.decoder, nextSession.bufState, {
+        stopOnReady: true,
+        waitMs: 1800,
+      });
+      await nextSession.writer.write(nextSession.encoder.encode(msg));
+      logSerial(`Re-sent command after automatic reboot: ${payloadObj.cmd}`);
+      const retryRes = await readUntilJsonOrReady(nextSession.reader, nextSession.decoder, nextSession.bufState, {
+        waitMs: 3500,
+      });
+      return { reply: retryRes.jsonReply, session: nextSession, rebootedFromRom: true };
+    }
+  }
+
+  return { reply: null, session };
+}
+
 async function refreshFlashBoardStatus() {
   const board = $("#flashBoardSelect")?.value || "photopainter_73";
   const btn = $("#espInstallBtn");
   if (btn) btn.setAttribute("manifest", `/api/firmware/manifest.json?board=${encodeURIComponent(board)}`);
   $("#inkyWiringBox")?.classList.toggle("hidden", board !== "inky_feather_s2");
+  if ($("#usbBootHelpText")) {
+    $("#usbBootHelpText").innerHTML = board === "inky_feather_s2"
+      ? "On the Adafruit ESP32-S2 Feather, hold <strong>BOOT</strong>, tap <strong>Reset</strong>, release BOOT, and click Install again."
+      : "On the Waveshare PhotoPainter, unplug USB-C and disconnect the small white 2-pin battery plug, hold the middle <strong>BOOT</strong> button while plugging USB-C back in, release BOOT, and click Install again.";
+  }
   try {
     const fw = await api(`/api/firmware/status?board=${encodeURIComponent(board)}`);
     if (fw.available) {
@@ -1819,80 +2147,106 @@ async function detectUsbBoard() {
     return;
   }
   const hint = $("#usbDetectHint");
-  let port = null;
-  let reader = null;
-  let writer = null;
+  const detectBtn = $("#detectUsbBoardBtn");
+  if (detectBtn) { detectBtn.disabled = true; detectBtn.textContent = "Checking..."; }
+  setUsbLiveStatus("working", "Checking connected board...", "Reading USB ID and pinging FrameHub firmware...");
+  let session = null;
   try {
-    port = await navigator.serial.requestPort();
-    const info = port.getInfo ? port.getInfo() : {};
+    const currentKey = $("#flashBoardSelect")?.value || "photopainter_73";
+    session = await openFrameSerialSession(currentKey, { allowRebootRecovery: true });
+    if (session?.needsReselectAfterReboot) {
+      setUsbLiveStatus("ready", "Board rebooted out of flash mode!", "Click Check Board once more (or go straight to Step 3 and click Save & Sync Frame).");
+      toast("Board rebooted — click once more to continue");
+      return;
+    }
+
+    const info = session.info || {};
     const vidHex = info.usbVendorId ? `0x${info.usbVendorId.toString(16).toUpperCase().padStart(4, "0")}` : "unknown";
     const pidHex = info.usbProductId ? `0x${info.usbProductId.toString(16).toUpperCase().padStart(4, "0")}` : "unknown";
     logSerial(`USB port selected (VID=${vidHex}, PID=${pidHex}).`);
 
     let detected = matchBoardFromUsbInfo(info);
+    const probeKey = detected?.key || currentKey;
+    const pingOutcome = await sendOnSession(session, { cmd: "ping" }, 3200, {
+      boardKey: probeKey,
+      allowRebootRecovery: true,
+    });
+    session = pingOutcome.session;
 
-    // If board already runs FrameHub firmware, also try a quick 1.5s ping for exact board_id
-    try {
-      await port.open({ baudRate: 115200 });
-      writer = port.writable.getWriter();
-      reader = port.readable.getReader();
-      await writer.write(new TextEncoder().encode('{"cmd":"ping"}\n'));
-      const decoder = new TextDecoder();
-      const deadline = Date.now() + 1500;
-      let buf = "";
-      while (Date.now() < deadline) {
-        const res = await Promise.race([
-          reader.read(),
-          new Promise((r) => setTimeout(() => r({ timeout: true }), 300)),
-        ]);
-        if (res.timeout || res.done) break;
-        buf += decoder.decode(res.value, { stream: true });
-        for (const line of buf.split("\n")) {
-          const t = line.trim();
-          if (t.startsWith("{") && t.endsWith("}")) {
-            try {
-              const p = JSON.parse(t);
-              if (p.board) {
-                const match = state.boards.find((b) => b.board_id === p.board || b.key === p.board);
-                if (match) detected = match;
-              }
-            } catch (_) {}
-          }
-        }
+    if (pingOutcome.needsReselectAfterReboot) {
+      if (detected) {
+        if ($("#flashBoardSelect")) $("#flashBoardSelect").value = detected.key;
+        await refreshFlashBoardStatus();
+        await saveFrameBoardSelection(detected.board_id);
       }
-    } catch (_) {
-      // Brand-new or bootloader-mode board won't answer ping — USB VID/PID match is enough!
+      setUsbStepProgress({ step1: "done", step2: "done", step3: "active", badge1: detected?.short_name || "Detected", badge2: "Rebooted" });
+      setUsbLiveStatus("ready", "Board rebooted out of flash mode!", "Now enter your Wi-Fi in Step 3 and click Save & Sync Frame.");
+      toast("Board rebooted — ready for Step 3!");
+      return;
+    }
+
+    const pingReply = pingOutcome.reply;
+    if (pingReply?.board) {
+      const match = state.boards.find((b) => b.board_id === pingReply.board || b.key === pingReply.board);
+      if (match) detected = match;
     }
 
     if (detected) {
       if ($("#flashBoardSelect")) $("#flashBoardSelect").value = detected.key;
       await refreshFlashBoardStatus();
       await saveFrameBoardSelection(detected.board_id);
-      const msg = `Detected ${detected.short_name || detected.name} (USB ${vidHex}:${pidHex}) — firmware & storage budget updated.`;
+    }
+
+    if (pingReply?.ok) {
+      const boardLabel = detected?.short_name || detected?.name || pingReply.board || "FrameHub board";
+      const storageLabel = pingReply.storage === "sdcard" ? "microSD" : "internal flash";
+      const rebootNote = (session?.rebootedFromRom || pingOutcome.rebootedFromRom) ? " (auto-rebooted from flash mode)" : "";
+      const msg = `${boardLabel} running FrameHub v${pingReply.version || "?"} · ${storageLabel}${rebootNote}`;
+      logSerial(`Verified: ${msg}`);
+      if (hint) { hint.textContent = msg; hint.classList.remove("hidden"); }
+      setUsbStepProgress({
+        step1: "done",
+        step2: "done",
+        step3: "active",
+        badge1: boardLabel,
+        badge2: `Installed v${pingReply.version || "?"}`,
+      });
+      setUsbLiveStatus("ready", `Ready for Wi-Fi — ${boardLabel} (v${pingReply.version || "?"})`, `FrameHub firmware is running (${storageLabel}). Enter Wi-Fi below and click Save & Sync Frame.`);
+      toast(`Ready: ${boardLabel} (v${pingReply.version || "?"})`);
+      $("#wifiSsid1")?.focus();
+    } else if (detected) {
+      const boardLabel = detected.short_name || detected.name;
+      const msg = `Detected ${boardLabel} (USB ${vidHex}:${pidHex}) — FrameHub firmware not running yet.`;
       logSerial(msg);
-      if (hint) {
-        hint.textContent = msg;
-        hint.classList.remove("hidden");
-      }
-      toast(`Detected ${detected.short_name || detected.name}`);
+      if (hint) { hint.textContent = msg; hint.classList.remove("hidden"); }
+      setUsbStepProgress({
+        step1: "done",
+        step2: "active",
+        step3: "idle",
+        badge1: boardLabel,
+        badge2: "Needs install",
+      });
+      setUsbLiveStatus("needs-flash", `Detected ${boardLabel} — install firmware next`, "Click Install Firmware via USB in Step 2. Once it finishes, move right to Step 3.");
+      toast(`Detected ${boardLabel} — run Step 2 to install firmware`);
     } else {
       const msg = `Unknown USB device (${vidHex}:${pidHex}) — pick your board manually above.`;
       logSerial(msg);
-      if (hint) {
-        hint.textContent = msg;
-        hint.classList.remove("hidden");
-      }
+      if (hint) { hint.textContent = msg; hint.classList.remove("hidden"); }
+      setUsbLiveStatus("needs-flash", "Board not recognized automatically", `USB ${vidHex}:${pidHex}. Pick your board from the dropdown above, then continue to Step 2.`);
       toast("Board not recognized — choose manually from the list");
     }
   } catch (err) {
     if (err?.name !== "NotFoundError") {
       logSerial(`USB detect error: ${err.message}`);
+      setUsbLiveStatus("error", "Could not open USB port", `${err.message} Make sure no other tab or app is using this port.`);
+      if ($("#usbLogDetails")) $("#usbLogDetails").open = true;
       toast(err.message);
+    } else {
+      setUsbLiveStatus("", "Plug your frame into USB-C", "Click Check Board below — we'll detect your board and tell you what to do next.");
     }
   } finally {
-    try { if (reader) { await reader.cancel(); reader.releaseLock(); } } catch (_) {}
-    try { if (writer) { writer.releaseLock(); } } catch (_) {}
-    try { if (port) { await port.close(); } } catch (_) {}
+    await closeSerialSession(session);
+    if (detectBtn) { detectBtn.disabled = !("serial" in navigator); detectBtn.textContent = "Check Board"; }
   }
 }
 
@@ -1904,99 +2258,52 @@ async function openFlashModal() {
   if ($("#flashBoardSelect")) $("#flashBoardSelect").value = defaultBoard;
   $("#usbDetectHint")?.classList.add("hidden");
 
-  $("#flashFrameTarget").textContent = `Provisioning "${f.name}" (${f.slug}) — Plug in USB-C and click Detect USB or pick a board`;
+  $("#flashFrameTarget").textContent = `Setting up "${f.name}" (${f.slug}) — follow the 3 quick steps below.`;
   const savedUrl = localStorage.getItem("framehub_usb_url");
   $("#usbServerUrl").value = savedUrl || window.location.origin;
-  $("#usbAllowOpenWifi").checked = f.slug.includes("van") || f.slug.includes("travel");
-  $("#usbRotate180").checked = false;
 
-  // Warn if browser doesn't expose Web Serial (e.g. non-localhost HTTP or Safari/Firefox)
+  const isVan = f.slug.includes("van") || f.slug.includes("travel") || Boolean(f.allow_open_wifi);
+  $("#usbAllowOpenWifi").checked = isVan;
+  $("#usbRotate180").checked = false;
+  if ($("#usbAutoSyncCheck")) $("#usbAutoSyncCheck").checked = true;
+  updateUsbSaveBtnLabel();
+
+  // Pre-fill Wi-Fi SSIDs (never passwords!) from the frame's saved Wi-Fi list or last-used SSID
+  const knownNets = Array.isArray(f.wifi_networks) ? f.wifi_networks : [];
+  const lastSsid = localStorage.getItem("framehub_last_wifi_ssid") || "";
+  if ($("#wifiSsid1") && !$("#wifiSsid1").value) {
+    $("#wifiSsid1").value = knownNets[0]?.ssid || lastSsid;
+  }
+  if ($("#wifiSsid2") && !$("#wifiSsid2").value && knownNets[1]?.ssid) {
+    $("#wifiSsid2").value = knownNets[1].ssid;
+  }
+  if ($("#wifiSsid3") && !$("#wifiSsid3").value && knownNets[2]?.ssid) {
+    $("#wifiSsid3").value = knownNets[2].ssid;
+  }
+  if ($("#usbMoreOptionsDetails")) {
+    $("#usbMoreOptionsDetails").open = isVan || knownNets.length > 1;
+  }
+  if ($("#usbLogDetails")) $("#usbLogDetails").open = false;
+
   const hasSerial = "serial" in navigator;
   $("#webSerialWarning").classList.toggle("hidden", hasSerial);
   if ($("#detectUsbBoardBtn")) $("#detectUsbBoardBtn").disabled = !hasSerial;
   $("#usbWriteConfigBtn").disabled = !hasSerial;
   $("#usbTestSyncBtn").disabled = !hasSerial;
 
-  $("#serialConsole").textContent = `Ready to configure "${f.name}" (${f.slug}). Plug in your ESP32 board via USB-C.`;
+  setUsbStepProgress({ step1: "active", step2: "idle", step3: "idle", badge2: "Once per new board" });
+  setUsbLiveStatus("", "Plug your frame into USB-C", "Click Check Board below — or jump straight to Step 2 if this is a brand-new board.");
+
+  $("#serialConsole").textContent = `Ready to set up "${f.name}" (${f.slug}). Plug in your frame via USB-C.`;
   $("#flashModal").classList.remove("hidden");
   await refreshFlashBoardStatus();
-}
-
-async function sendUsbCommand(payloadObj, waitMs = 6000) {
-  if (!("serial" in navigator)) {
-    toast("Web Serial requires Chrome/Edge on localhost or HTTPS");
-    return null;
-  }
-
-  let port = null;
-  let reader = null;
-  let writer = null;
-  try {
-    port = await navigator.serial.requestPort();
-    await port.open({ baudRate: 115200 });
-    logSerial("Connected to USB serial port (115200 baud).");
-
-    const encoder = new TextEncoder();
-    const decoder = new TextDecoder();
-    writer = port.writable.getWriter();
-    reader = port.readable.getReader();
-
-    // Send a ping first, then the requested JSON command
-    const msg = JSON.stringify(payloadObj) + "\n";
-    await writer.write(encoder.encode(msg));
-    logSerial(`Sent command: ${payloadObj.cmd}`);
-
-    const deadline = Date.now() + waitMs;
-    let buf = "";
-    let jsonReply = null;
-
-    while (Date.now() < deadline) {
-      const timeoutPromise = new Promise((r) => setTimeout(() => r({ timeout: true }), 400));
-      const res = await Promise.race([reader.read(), timeoutPromise]);
-      if (res.timeout) continue;
-      if (res.done) break;
-      buf += decoder.decode(res.value, { stream: true });
-
-      const lines = buf.split("\n");
-      buf = lines.pop() || "";
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line) continue;
-        logSerial(line);
-        if (line.startsWith("{") && line.endsWith("}")) {
-          try {
-            const parsed = JSON.parse(line);
-            if ("ok" in parsed) {
-              jsonReply = parsed;
-              break;
-            }
-          } catch (_) {}
-        }
-      }
-      if (jsonReply) break;
-    }
-
-    return jsonReply;
-  } catch (err) {
-    logSerial(`USB error: ${err.message}`);
-    toast(err.message);
-    return null;
-  } finally {
-    try { if (reader) { await reader.cancel(); reader.releaseLock(); } } catch (_) {}
-    try { if (writer) { writer.releaseLock(); } } catch (_) {}
-    try { if (port) { await port.close(); } } catch (_) {}
-  }
 }
 
 async function writeConfigViaUsb() {
   const f = activeFrame();
   if (!f) return;
 
-  const serverUrl = $("#usbServerUrl").value.trim().replace(/\/+$/, "");
-  if (!serverUrl) {
-    toast("Enter the FrameHub Server URL first");
-    return;
-  }
+  const serverUrl = $("#usbServerUrl").value.trim().replace(/\/+$/, "") || window.location.origin;
   localStorage.setItem("framehub_usb_url", serverUrl);
 
   const wifi = [];
@@ -2006,37 +2313,159 @@ async function writeConfigViaUsb() {
     if (ssid) wifi.push({ ssid, pass });
   }
   if (!wifi.length && !$("#usbAllowOpenWifi").checked) {
-    toast("Add at least one Wi-Fi network (or enable Van open Wi-Fi mode)");
+    toast("Enter your Wi-Fi network name first (or enable Van open Wi-Fi mode)");
+    $("#wifiSsid1")?.focus();
     return;
   }
+  if (wifi[0]?.ssid) localStorage.setItem("framehub_last_wifi_ssid", wifi[0].ssid);
 
-  const reply = await sendUsbCommand({
-    cmd: "configure",
-    server_url: serverUrl,
-    slug: f.slug,
-    token: f.token,
-    allow_open_wifi: $("#usbAllowOpenWifi").checked,
-    rotate_180: $("#usbRotate180").checked,
-    wifi,
-  });
+  const autoSync = $("#usbAutoSyncCheck")?.checked !== false;
+  const boardKey = $("#flashBoardSelect")?.value || "photopainter_73";
+  const btn = $("#usbWriteConfigBtn");
+  const syncBtn = $("#usbTestSyncBtn");
+  if (btn) { btn.disabled = true; btn.dataset.busy = "1"; btn.textContent = "Connecting..."; }
+  if (syncBtn) syncBtn.disabled = true;
 
-  if (reply?.ok) {
-    const selectedBoard = reply.board || $("#flashBoardSelect")?.value;
+  setUsbLiveStatus("working", "Connecting to your frame...", "Pick your USB serial port — if the board is still in flash mode, we'll reboot it automatically.");
+
+  let session = null;
+  try {
+    session = await openFrameSerialSession(boardKey, { allowRebootRecovery: true });
+    if (session?.needsReselectAfterReboot) {
+      setUsbStepProgress({ step1: "done", step2: "done", step3: "active", badge2: "Rebooted" });
+      setUsbLiveStatus("ready", "Board rebooted out of flash mode!", "Click Save & Sync Frame one more time and select the restarted USB port.");
+      toast("Board rebooted! Click Save & Sync Frame once more.");
+      return;
+    }
+
+    if (btn) btn.textContent = "Saving Wi-Fi...";
+    setUsbLiveStatus("working", "Saving Wi-Fi & frame settings...", `Writing "${f.name}" credentials to your board...`);
+
+    const cfgOutcome = await sendOnSession(session, {
+      cmd: "configure",
+      server_url: serverUrl,
+      slug: f.slug,
+      token: f.token,
+      allow_open_wifi: $("#usbAllowOpenWifi").checked,
+      rotate_180: $("#usbRotate180").checked,
+      wifi,
+    }, 5500, { boardKey, allowRebootRecovery: true });
+    session = cfgOutcome.session;
+
+    if (cfgOutcome.needsReselectAfterReboot) {
+      setUsbStepProgress({ step1: "done", step2: "done", step3: "active", badge2: "Rebooted" });
+      setUsbLiveStatus("ready", "Board rebooted out of flash mode!", "Click Save & Sync Frame one more time and pick the restarted USB port.");
+      toast("Board rebooted! Click Save & Sync Frame once more.");
+      return;
+    }
+
+    const reply = cfgOutcome.reply;
+    if (!reply?.ok) {
+      setUsbLiveStatus(
+        "error",
+        "No reply from FrameHub firmware",
+        `If this is a new board, run Step 2 (Install Firmware via USB) first. Already installed? ${boardUnplugHint(boardKey)}`
+      );
+      if ($("#usbLogDetails")) $("#usbLogDetails").open = true;
+      toast("No reply from frame — see instructions above");
+      return;
+    }
+
+    const selectedBoard = reply.board || boardKey;
     if (selectedBoard) await saveFrameBoardSelection(selectedBoard);
-    toast(`Saved config for "${f.name}" to ESP32!`);
-  } else {
-    toast("No reply from ESP32 — press Reset or hold KEY2 on boot and try again");
+
+    if (!autoSync) {
+      setUsbStepProgress({ step1: "done", step2: "done", step3: "done", badge2: "Installed", badge3: "Saved" });
+      setUsbLiveStatus("ready", `Saved settings for "${f.name}"!`, "Click Sync Only anytime to pull your first photo right now, or unplug USB to let it sync on its own.");
+      toast(`Saved config for "${f.name}"!`);
+      return;
+    }
+
+    // Seamless one-click sync on the exact same open serial session!
+    if (btn) btn.textContent = "Syncing first photo (~25s)...";
+    setUsbStepProgress({ step1: "done", step2: "done", step3: "active", badge2: "Installed", badge3: "Syncing..." });
+    setUsbLiveStatus("working", "Wi-Fi saved! Downloading & showing your first photo...", "Connecting to Wi-Fi and refreshing the Spectra 6 e-ink display (~25–35 seconds). Keep USB plugged in.");
+
+    const syncOutcome = await sendOnSession(session, { cmd: "sync" }, 55000, {
+      boardKey,
+      allowRebootRecovery: false,
+    });
+    session = syncOutcome.session;
+
+    if (syncOutcome.reply?.ok) {
+      const count = syncOutcome.reply.cached_count ?? 0;
+      setUsbStepProgress({ step1: "done", step2: "done", step3: "done", badge2: "Installed", badge3: `${count} cached` });
+      setUsbLiveStatus("ready", `All set! "${f.name}" is live (${count} photo${count === 1 ? "" : "s"} cached)`, "Reconnect the battery plug (if disconnected) and unplug USB whenever you're ready.");
+      toast(`All set! ${count} photo${count === 1 ? "" : "s"} synced to "${f.name}"`);
+      await loadFrames(true);
+    } else {
+      setUsbStepProgress({ step1: "done", step2: "done", step3: "active", badge2: "Installed", badge3: "Wi-Fi saved" });
+      setUsbLiveStatus("needs-flash", "Settings saved, but Wi-Fi sync didn't finish", "Double-check your 2.4 GHz Wi-Fi password (use Show to verify) or check the technical log below.");
+      if ($("#usbLogDetails")) $("#usbLogDetails").open = true;
+      toast("Config saved, but sync did not complete — check Wi-Fi password & log");
+    }
+  } catch (err) {
+    if (err?.name !== "NotFoundError") {
+      logSerial(`USB error: ${err.message}`);
+      setUsbLiveStatus("error", "USB connection failed", `${err.message}`);
+      if ($("#usbLogDetails")) $("#usbLogDetails").open = true;
+      toast(err.message);
+    }
+  } finally {
+    await closeSerialSession(session);
+    if (btn) {
+      btn.dataset.busy = "0";
+      btn.disabled = !("serial" in navigator);
+      updateUsbSaveBtnLabel();
+    }
+    if (syncBtn) syncBtn.disabled = !("serial" in navigator);
   }
 }
 
 async function triggerUsbSync() {
+  const boardKey = $("#flashBoardSelect")?.value || "photopainter_73";
+  const btn = $("#usbTestSyncBtn");
+  const saveBtn = $("#usbWriteConfigBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "Syncing (~25s)..."; }
+  if (saveBtn) saveBtn.disabled = true;
   logSerial("Requesting immediate Wi-Fi sync & Spectra 6 refresh (may take ~25s)...");
-  const reply = await sendUsbCommand({ cmd: "sync" }, 45000);
-  if (reply?.ok) {
-    toast(`Synced! ${reply.cached_count} photos cached on frame`);
-    await loadFrames(true);
-  } else {
-    toast("Sync command finished — check serial log above");
+  setUsbLiveStatus("working", "Syncing photos & refreshing e-ink (~25–35s)...", "Connecting to Wi-Fi and updating your display...");
+
+  let session = null;
+  try {
+    session = await openFrameSerialSession(boardKey, { allowRebootRecovery: true });
+    if (session?.needsReselectAfterReboot) {
+      setUsbLiveStatus("ready", "Board rebooted out of flash mode!", "Click Sync Only once more to pick the restarted USB port.");
+      toast("Board rebooted! Click Sync Only once more.");
+      return;
+    }
+    const outcome = await sendOnSession(session, { cmd: "sync" }, 55000, {
+      boardKey,
+      allowRebootRecovery: false,
+    });
+    session = outcome.session;
+    if (outcome.reply?.ok) {
+      const count = outcome.reply.cached_count ?? 0;
+      setUsbStepProgress({ step1: "done", step2: "done", step3: "done", badge2: "Installed", badge3: `${count} cached` });
+      setUsbLiveStatus("ready", `Synced! ${count} photo${count === 1 ? "" : "s"} cached on frame`, "Your Spectra 6 display has been refreshed.");
+      toast(`Synced! ${count} photos cached on frame`);
+      await loadFrames(true);
+    } else {
+      setUsbLiveStatus("needs-flash", "Sync didn't finish", "Check that your Wi-Fi is 2.4 GHz WPA2 and open the technical USB log below for details.");
+      if ($("#usbLogDetails")) $("#usbLogDetails").open = true;
+      toast("Sync did not finish — check the USB log below");
+    }
+  } catch (err) {
+    if (err?.name !== "NotFoundError") {
+      logSerial(`USB sync error: ${err.message}`);
+      setUsbLiveStatus("error", "USB sync failed", err.message);
+      if ($("#usbLogDetails")) $("#usbLogDetails").open = true;
+      toast(err.message);
+    }
+  } finally {
+    await closeSerialSession(session);
+    if (btn) { btn.disabled = !("serial" in navigator); btn.textContent = "Sync Only"; }
+    if (saveBtn) saveBtn.disabled = !("serial" in navigator);
   }
 }
 
@@ -3795,6 +4224,16 @@ function bindEvents() {
   $("#usbWriteConfigBtn").addEventListener("click", writeConfigViaUsb);
   $("#usbTestSyncBtn").addEventListener("click", triggerUsbSync);
   $("#detectUsbBoardBtn")?.addEventListener("click", detectUsbBoard);
+  $("#usbAutoSyncCheck")?.addEventListener("change", updateUsbSaveBtnLabel);
+  $("#toggleWifiPass1Btn")?.addEventListener("click", () => {
+    const inp = $("#wifiPass1");
+    const btn = $("#toggleWifiPass1Btn");
+    if (!inp || !btn) return;
+    const showing = inp.type === "text";
+    inp.type = showing ? "password" : "text";
+    btn.textContent = showing ? "Show" : "Hide";
+    btn.setAttribute("aria-label", showing ? "Show password" : "Hide password");
+  });
   $("#flashBoardSelect")?.addEventListener("change", async () => {
     await refreshFlashBoardStatus();
     await saveFrameBoardSelection($("#flashBoardSelect").value);

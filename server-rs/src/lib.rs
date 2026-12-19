@@ -549,7 +549,7 @@ pub async fn run_self_tests() -> Result<(), String> {
             None,
             None,
             None,
-            Some("2.4.0"),
+            Some("2.4.1"),
             Some("inky-impression-73-feather-s2"),
         );
         let (mst, _, mbody) = send(
@@ -779,7 +779,7 @@ pub async fn run_self_tests() -> Result<(), String> {
                     "battery_mv": 4010,
                     "rssi": -58,
                     "cached_count": 1,
-                    "firmware_version": "2.4.0"
+                    "firmware_version": "2.4.1"
                 })
                 .to_string(),
             ))

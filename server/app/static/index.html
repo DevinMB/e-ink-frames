@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=27" />
+  <link rel="stylesheet" href="/static/styles.css?v=28" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -759,24 +759,41 @@
     <div class="modal-card modal-flash">
       <div class="modal-header">
         <div>
-          <h2 id="flashModalTitle">Flash &amp; Pair Frame via USB</h2>
-          <p class="modal-sub" id="flashFrameTarget">Plug your ESP32 board into USB-C to flash firmware and save Wi-Fi credentials.</p>
+          <h2 id="flashModalTitle">Set Up Frame via USB</h2>
+          <p class="modal-sub" id="flashFrameTarget">Plug your frame into USB-C and follow the 3 quick steps below.</p>
         </div>
         <button class="icon-close" data-close="flashModal" type="button" aria-label="Close">✕</button>
       </div>
 
       <div class="flash-body">
         <div class="alert-banner hidden" id="webSerialWarning">
-          <strong>USB Web Serial requires localhost or HTTPS.</strong>
-          Open FrameHub in Chrome or Edge at <code>http://localhost:8088</code> (on the computer connected via USB) or over HTTPS to enable one-click flashing.
+          <strong>USB setup requires Chrome or Edge on a computer.</strong>
+          Open FrameHub in Chrome or Edge over HTTPS (or <code>http://localhost:8088</code>) to flash and configure frames via USB-C.
         </div>
 
-        <section class="flash-step">
+        <ol class="usb-stepper" id="usbStepper" aria-label="USB setup steps">
+          <li class="usb-stepper-item is-active" id="usbProg1"><span class="usb-stepper-dot">1</span><span>Check board</span></li>
+          <li class="usb-stepper-item" id="usbProg2"><span class="usb-stepper-dot">2</span><span>Install firmware</span></li>
+          <li class="usb-stepper-item" id="usbProg3"><span class="usb-stepper-dot">3</span><span>Wi-Fi &amp; sync</span></li>
+        </ol>
+
+        <div class="usb-status-strip" id="usbLiveStatus" role="status" aria-live="polite">
+          <span class="usb-status-dot" aria-hidden="true"></span>
+          <div class="usb-status-copy">
+            <strong id="usbLiveTitle">Plug your frame into USB-C</strong>
+            <span id="usbLiveDetail">Click Check Connected Frame below — we'll detect your board and tell you if it needs firmware or is ready for Wi-Fi.</span>
+          </div>
+        </div>
+
+        <section class="flash-step" id="usbStep1">
           <div class="step-head">
-            <span class="step-num">1</span>
-            <div>
-              <h3>Flash E-Ink Firmware</h3>
-              <p class="step-sub" id="fwStatusText">Checking compiled firmware...</p>
+            <span class="step-num" id="usbStep1Num">1</span>
+            <div class="step-head-body">
+              <div class="step-head-row">
+                <h3>Connect &amp; Check Board</h3>
+                <span class="usb-step-badge hidden" id="usbStep1Badge"></span>
+              </div>
+              <p class="step-sub">Automatically detects your hardware, checks if FrameHub is already installed, and reboots stuck boards out of flash mode.</p>
             </div>
           </div>
           <div class="form-group">
@@ -786,7 +803,7 @@
                 <option value="photopainter_73">Waveshare ESP32-S3-PhotoPainter 7.3" (16MB Flash + MicroSD)</option>
                 <option value="inky_feather_s2">Pimoroni Inky Impression 7.3" + Adafruit ESP32-S2 Feather (4MB)</option>
               </select>
-              <button class="btn-secondary btn-sm" id="detectUsbBoardBtn" type="button">Detect USB</button>
+              <button class="btn-secondary btn-sm" id="detectUsbBoardBtn" type="button" style="white-space:nowrap">Check Board</button>
             </div>
             <p class="field-hint hidden" id="usbDetectHint"></p>
           </div>
@@ -794,80 +811,115 @@
             <strong>8-Wire M/F Jumper Pinout (Adafruit ESP32-S2 Feather → Pimoroni PIM773 40-pin Header):</strong><br/>
             <code>SCK→Pin 23</code> · <code>MO→Pin 19</code> · <code>D10→Pin 24 (CS)</code> · <code>D9→Pin 15 (DC)</code> · <code>D6→Pin 13 (RST)</code> · <code>D5→Pin 11 (BUSY)</code> · <code>3V→Pin 1</code> · <code>GND→Pin 6</code>
           </div>
+        </section>
+
+        <section class="flash-step" id="usbStep2">
+          <div class="step-head">
+            <span class="step-num" id="usbStep2Num">2</span>
+            <div class="step-head-body">
+              <div class="step-head-row">
+                <h3>Install FrameHub Firmware</h3>
+                <span class="usb-step-badge" id="usbStep2Badge">Once per new board</span>
+              </div>
+              <p class="step-sub" id="fwStatusText">Checking compiled firmware...</p>
+            </div>
+          </div>
           <div class="flash-action-row">
             <esp-web-install-button id="espInstallBtn" manifest="/api/firmware/manifest.json?board=photopainter_73">
               <button slot="activate" class="btn-primary-pill" id="espFlashTriggerBtn" type="button">
-                Flash Firmware via USB
+                Install Firmware via USB
               </button>
               <span slot="unsupported" class="step-sub">Use Chrome or Edge on localhost/HTTPS for USB flashing.</span>
             </esp-web-install-button>
-            <span class="step-tip">Tip: Hold <strong>BOOT</strong> while plugging in USB-C if the port doesn't appear.</span>
+            <span class="step-tip" id="usbFlashTip">When installation finishes, click <strong>Close</strong> and move right to Step 3 — we'll automatically reboot the board if needed.</span>
           </div>
+          <details class="usb-help-details">
+            <summary>Port not showing up or install can't connect?</summary>
+            <p id="usbBootHelpText">On the Waveshare PhotoPainter, unplug USB-C and disconnect the small white 2-pin battery plug, hold the middle <strong>BOOT</strong> button while plugging USB-C back in, release BOOT, and click Install again.</p>
+          </details>
         </section>
 
-        <section class="flash-step">
+        <section class="flash-step" id="usbStep3">
           <div class="step-head">
-            <span class="step-num">2</span>
-            <div>
-              <h3>Save Frame Credentials &amp; Wi-Fi over USB</h3>
-              <p class="step-sub">Pushes this frame's unique album feed, token, and up to 3 Wi-Fi networks directly into ESP32 NVS memory.</p>
+            <span class="step-num" id="usbStep3Num">3</span>
+            <div class="step-head-body">
+              <div class="step-head-row">
+                <h3>Connect Wi-Fi &amp; Display First Photo</h3>
+                <span class="usb-step-badge hidden" id="usbStep3Badge"></span>
+              </div>
+              <p class="step-sub">Saves this frame's feed and Wi-Fi credentials directly to the board, then pulls your first photo onto the screen.</p>
             </div>
-          </div>
-
-          <div class="form-group">
-            <label for="usbServerUrl">FrameHub Server URL (reachable by the frame)</label>
-            <input type="text" id="usbServerUrl" placeholder="https://frames.example.com" />
           </div>
 
           <div class="wifi-grid">
             <div class="form-row-2">
               <div class="form-group">
-                <label for="wifiSsid1">Wi-Fi #1 (Primary / Home)</label>
-                <input type="text" id="wifiSsid1" placeholder="Network name (SSID)" />
+                <label for="wifiSsid1">Wi-Fi Network (SSID)</label>
+                <input type="text" id="wifiSsid1" placeholder="Home Wi-Fi name" autocomplete="off" />
               </div>
               <div class="form-group">
-                <label for="wifiPass1">Password</label>
-                <input type="password" id="wifiPass1" placeholder="Wi-Fi password" />
-              </div>
-            </div>
-            <div class="form-row-2">
-              <div class="form-group">
-                <label for="wifiSsid2">Wi-Fi #2 (Phone Hotspot / Backup)</label>
-                <input type="text" id="wifiSsid2" placeholder="Optional backup SSID" />
-              </div>
-              <div class="form-group">
-                <label for="wifiPass2">Password</label>
-                <input type="password" id="wifiPass2" placeholder="Hotspot password" />
-              </div>
-            </div>
-            <div class="form-row-2">
-              <div class="form-group">
-                <label for="wifiSsid3">Wi-Fi #3 (Extra)</label>
-                <input type="text" id="wifiSsid3" placeholder="Optional third SSID" />
-              </div>
-              <div class="form-group">
-                <label for="wifiPass3">Password</label>
-                <input type="password" id="wifiPass3" placeholder="Password" />
+                <label for="wifiPass1">Wi-Fi Password</label>
+                <div class="pass-input-wrap">
+                  <input type="password" id="wifiPass1" placeholder="Wi-Fi password" autocomplete="off" />
+                  <button class="btn-ghost btn-xs pass-toggle-btn" id="toggleWifiPass1Btn" type="button" aria-label="Show password">Show</button>
+                </div>
               </div>
             </div>
           </div>
 
+          <details class="usb-more-details" id="usbMoreOptionsDetails">
+            <summary>Backup Wi-Fi, Van mode &amp; advanced options</summary>
+            <div class="usb-more-body">
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="wifiSsid2">Wi-Fi #2 (Phone Hotspot / Backup)</label>
+                  <input type="text" id="wifiSsid2" placeholder="Optional backup SSID" autocomplete="off" />
+                </div>
+                <div class="form-group">
+                  <label for="wifiPass2">Password</label>
+                  <input type="password" id="wifiPass2" placeholder="Hotspot password" autocomplete="off" />
+                </div>
+              </div>
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="wifiSsid3">Wi-Fi #3 (Extra)</label>
+                  <input type="text" id="wifiSsid3" placeholder="Optional third SSID" autocomplete="off" />
+                </div>
+                <div class="form-group">
+                  <label for="wifiPass3">Password</label>
+                  <input type="password" id="wifiPass3" placeholder="Password" autocomplete="off" />
+                </div>
+              </div>
+              <div class="form-group">
+                <label for="usbServerUrl">FrameHub Server URL (reachable by the frame)</label>
+                <input type="text" id="usbServerUrl" placeholder="https://frames.example.com" />
+              </div>
+              <label class="checkbox-inline">
+                <input type="checkbox" id="usbAllowOpenWifi" />
+                <span>Van mode: try open Wi-Fi when charging or when saved networks are out of range (skips captive portals)</span>
+              </label>
+              <label class="checkbox-inline">
+                <input type="checkbox" id="usbRotate180" />
+                <span>Flip image 180° (for stock wood frame; leave unchecked for 3D-printed frame)</span>
+              </label>
+            </div>
+          </details>
+
           <label class="checkbox-inline">
-            <input type="checkbox" id="usbAllowOpenWifi" />
-            <span>Van mode: try open Wi-Fi when charging or when saved networks are out of range (skips captive portals)</span>
-          </label>
-          <label class="checkbox-inline">
-            <input type="checkbox" id="usbRotate180" />
-            <span>Flip image 180° (for stock wood frame; leave unchecked for 3D-printed frame)</span>
+            <input type="checkbox" id="usbAutoSyncCheck" checked />
+            <span>Sync &amp; display first photo right after saving (~25 seconds)</span>
           </label>
 
           <div class="flash-action-row">
-            <button class="btn-primary-pill" id="usbWriteConfigBtn" type="button">Connect &amp; Save Config via USB</button>
-            <button class="btn-secondary" id="usbTestSyncBtn" type="button">Trigger Test Sync</button>
+            <button class="btn-primary-pill" id="usbWriteConfigBtn" type="button">Save &amp; Sync Frame</button>
+            <button class="btn-secondary" id="usbTestSyncBtn" type="button">Sync Only</button>
           </div>
-
-          <pre class="serial-console" id="serialConsole">Ready. Connect your frame via USB-C and click a button above.</pre>
         </section>
+
+        <details class="usb-log-details" id="usbLogDetails">
+          <summary>Technical USB log</summary>
+          <pre class="serial-console" id="serialConsole">Ready. Connect your frame via USB-C and click a button above.</pre>
+        </details>
       </div>
     </div>
   </div>
@@ -1267,6 +1319,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=27"></script>
+  <script src="/static/app.js?v=28"></script>
 </body>
 </html>
