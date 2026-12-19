@@ -3,7 +3,8 @@
 //! - Decompression-bomb dimension guard (rejects >40 MP before allocating pixel buffers)
 //! - EXIF/metadata stripping (re-encodes clean RGB JPEG)
 //! - Museum-placard bottom caption bar renderer (embedded crisp 5x7 pixel font, zero OS font deps)
-//! - Fast Floyd-Steinberg error-diffusion dithering for any DisplayProfile (4bpp or 1bpp)
+//! - Panel-calibrated error-diffusion dithering for any DisplayProfile (4bpp or 1bpp):
+//!   linear-light error diffusion, perceptual (OKLab) palette matching, serpentine scan
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -12,6 +13,7 @@ use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
 use image::{ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Rgb, RgbImage};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Cursor, Write};
 
@@ -28,7 +30,19 @@ pub struct ProcessedPhoto {
     pub height: u32,
 }
 
-#[derive(Clone, Debug)]
+/// Bump whenever the rendering pipeline changes in a way that should reach existing
+/// photos. On startup the server re-renders any photo stored with an older version
+/// (using its saved edit settings), and frames pick up the new renders via SHA-256.
+pub const RENDER_VERSION: i64 = 2;
+
+/// Default tone settings, tuned against the panel's measured gamut: the Spectra 6 inks
+/// are already the most saturated colors it can show, so a large saturation boost only
+/// pushes pixels out of gamut and turns into red/yellow speckle on skin.
+pub const DEFAULT_CONTRAST: f64 = 1.0;
+pub const DEFAULT_SATURATION: f64 = 1.1;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProcessOptions {
     pub orientation: String,
     pub rotate_deg: u16,     // 0, 90, 180, 270 clockwise
@@ -42,6 +56,8 @@ pub struct ProcessOptions {
     pub contrast: f64,
     pub saturation: f64,
     pub display_profile: String,
+    /// Board-note placard text is derived from live notes at render time, never stored.
+    #[serde(skip)]
     pub note_text: String,
 }
 
@@ -57,8 +73,8 @@ impl Default for ProcessOptions {
             crop_w: 1.0,
             crop_h: 1.0,
             brightness: 1.0,
-            contrast: 1.08,
-            saturation: 1.25,
+            contrast: DEFAULT_CONTRAST,
+            saturation: DEFAULT_SATURATION,
             display_profile: "spectra6_73".to_string(),
             note_text: String::new(),
         }
@@ -365,35 +381,84 @@ fn apply_enhancements(img: &RgbImage, brightness: f32, contrast: f32, saturation
     out
 }
 
+#[inline]
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = c / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Linear-light RGB -> OKLab (Björn Ottosson). Perceptually uniform, so "nearest ink"
+/// means nearest to the eye rather than nearest in raw RGB numbers.
+#[inline]
+fn linear_to_oklab(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let l = (0.412_221_47 * r + 0.536_332_55 * g + 0.051_445_995 * b).max(0.0).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).max(0.0).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).max(0.0).cbrt();
+    [
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    ]
+}
+
+/// Error-diffuse `img` onto the profile's palette.
+///
+/// - The palette is the panel's *measured* appearance, so the error that gets diffused
+///   reflects what the glass can actually show (no phantom bright greens/blues).
+/// - Error is accumulated in linear light, which keeps mid-tones and shadows at the
+///   right brightness instead of crushing them.
+/// - Nearest-ink choice uses OKLab distance (perceptual), not weighted sRGB.
+/// - Serpentine (boustrophedon) scan avoids the directional "worm" artifacts of
+///   left-to-right Floyd-Steinberg.
 fn dither_for_profile(img: &RgbImage, profile: &DisplayProfile) -> (Vec<u8>, RgbImage) {
     let w = img.width() as usize;
     let h = img.height() as usize;
+
+    let mut lut = [0.0f32; 256];
+    for (i, v) in lut.iter_mut().enumerate() {
+        *v = srgb_to_linear(i as f32);
+    }
+
     let mut buf = vec![0.0f32; w * h * 3];
     for (i, p) in img.pixels().enumerate() {
-        buf[i * 3] = p[0] as f32;
-        buf[i * 3 + 1] = p[1] as f32;
-        buf[i * 3 + 2] = p[2] as f32;
+        buf[i * 3] = lut[p[0] as usize];
+        buf[i * 3 + 1] = lut[p[1] as usize];
+        buf[i * 3 + 2] = lut[p[2] as usize];
     }
+
+    let quant = profile.quant_palette;
+    let prev = profile.preview_palette;
+    let pal_lin: Vec<[f32; 3]> = quant
+        .iter()
+        .map(|c| [lut[c[0] as usize], lut[c[1] as usize], lut[c[2] as usize]])
+        .collect();
+    let pal_lab: Vec<[f32; 3]> = pal_lin.iter().map(|c| linear_to_oklab(c[0], c[1], c[2])).collect();
 
     let mut indices = vec![0u8; w * h];
     let mut preview = RgbImage::new(img.width(), img.height());
-    let quant = profile.quant_palette;
-    let prev = profile.preview_palette;
 
     for y in 0..h {
-        for x in 0..w {
+        let forward = y % 2 == 0;
+        let dir: isize = if forward { 1 } else { -1 };
+        for step in 0..w {
+            let x = if forward { step } else { w - 1 - step };
             let idx = (y * w + x) * 3;
             let r0 = buf[idx];
             let g0 = buf[idx + 1];
             let b0 = buf[idx + 2];
 
+            let lab = linear_to_oklab(r0.clamp(0.0, 1.0), g0.clamp(0.0, 1.0), b0.clamp(0.0, 1.0));
             let mut best = 0usize;
             let mut best_dist = f32::MAX;
-            for (p_idx, pal) in quant.iter().enumerate() {
-                let dr = r0 - pal[0] as f32;
-                let dg = g0 - pal[1] as f32;
-                let db = b0 - pal[2] as f32;
-                let dist = dr * dr * 2.5 + dg * dg * 4.0 + db * db * 2.0;
+            for (p_idx, pl) in pal_lab.iter().enumerate() {
+                let dl = lab[0] - pl[0];
+                let da = lab[1] - pl[1];
+                let db = lab[2] - pl[2];
+                let dist = dl * dl + da * da + db * db;
                 if dist < best_dist {
                     best_dist = dist;
                     best = p_idx;
@@ -404,26 +469,27 @@ fn dither_for_profile(img: &RgbImage, profile: &DisplayProfile) -> (Vec<u8>, Rgb
             let pp = prev[best];
             preview.put_pixel(x as u32, y as u32, Rgb([pp[0], pp[1], pp[2]]));
 
-            let er = r0 - quant[best][0] as f32;
-            let eg = g0 - quant[best][1] as f32;
-            let eb = b0 - quant[best][2] as f32;
+            let er = r0 - pal_lin[best][0];
+            let eg = g0 - pal_lin[best][1];
+            let eb = b0 - pal_lin[best][2];
 
-            let mut diffuse = |nx: isize, ny: isize, weight: f32| {
-                if nx < 0 || nx >= w as isize || ny >= h as isize {
+            let mut diffuse = |dx: isize, dy: usize, weight: f32| {
+                let nx = x as isize + dx * dir;
+                let ny = y + dy;
+                if nx < 0 || nx >= w as isize || ny >= h {
                     return;
                 }
-                let ni = (ny as usize * w + nx as usize) * 3;
-                buf[ni] = (buf[ni] + er * weight).clamp(0.0, 255.0);
-                buf[ni + 1] = (buf[ni + 1] + eg * weight).clamp(0.0, 255.0);
-                buf[ni + 2] = (buf[ni + 2] + eb * weight).clamp(0.0, 255.0);
+                let ni = (ny * w + nx as usize) * 3;
+                // Bounded accumulation keeps runaway error from smearing across flat areas.
+                buf[ni] = (buf[ni] + er * weight).clamp(-0.5, 1.5);
+                buf[ni + 1] = (buf[ni + 1] + eg * weight).clamp(-0.5, 1.5);
+                buf[ni + 2] = (buf[ni + 2] + eb * weight).clamp(-0.5, 1.5);
             };
 
-            let xi = x as isize;
-            let yi = y as isize;
-            diffuse(xi + 1, yi, 7.0 / 16.0);
-            diffuse(xi - 1, yi + 1, 3.0 / 16.0);
-            diffuse(xi, yi + 1, 5.0 / 16.0);
-            diffuse(xi + 1, yi + 1, 1.0 / 16.0);
+            diffuse(1, 0, 7.0 / 16.0);
+            diffuse(-1, 1, 3.0 / 16.0);
+            diffuse(0, 1, 5.0 / 16.0);
+            diffuse(1, 1, 1.0 / 16.0);
         }
     }
 

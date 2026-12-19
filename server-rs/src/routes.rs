@@ -266,31 +266,89 @@ fn auth_device(
     Ok(frame)
 }
 
-fn rerender_photo_with_note(state: &AppState, frame: &FrameRow, photo: &PhotoRow, note_text: &str) {
-    let Ok(orig_path) = safe_join(&state.cfg.media_dir, &photo.original_rel) else {
-        return;
-    };
-    let Ok(raw_orig) = fs::read(&orig_path) else {
-        return;
-    };
-    let opts = ProcessOptions {
-        orientation: photo.orientation.clone(),
-        display_profile: frame.display_profile.clone(),
-        note_text: note_text.to_string(),
-        ..Default::default()
-    };
-    let Ok(processed) = imaging::process_photo_bytes(&raw_orig, &opts) else {
-        return;
-    };
-    let _ = fs::write(state.cfg.media_dir.join(&photo.preview_rel), &processed.preview_png);
-    let _ = fs::write(state.cfg.media_dir.join(&photo.bin_rel), &processed.eink_bin);
-    let _ = fs::write(state.cfg.media_dir.join(&photo.gz_rel), &processed.eink_gz);
-    let _ = state.db.update_photo_rendered(
+/// Persist the edit settings used for a render so it can be reproduced later
+/// (board-note placards, pipeline upgrades) without resetting the user's crop.
+fn save_render_opts(state: &AppState, photo_id: &str, opts: &ProcessOptions) {
+    if let Ok(json) = serde_json::to_string(opts) {
+        let _ = state.db.set_photo_render(photo_id, &json, imaging::RENDER_VERSION);
+    }
+}
+
+/// The edit settings a photo should be re-rendered with: its saved settings, or for
+/// photos uploaded before settings were saved, safe defaults. "auto" fit mats a photo
+/// whose shape doesn't match the frame instead of cropping heads off.
+fn stored_render_opts(state: &AppState, frame: &FrameRow, photo: &PhotoRow) -> ProcessOptions {
+    let mut opts = state
+        .db
+        .get_photo_render_opts(&photo.id)
+        .ok()
+        .flatten()
+        .and_then(|j| serde_json::from_str::<ProcessOptions>(&j).ok())
+        .unwrap_or_else(|| ProcessOptions {
+            fit_mode: "auto".to_string(),
+            ..Default::default()
+        });
+    opts.orientation = photo.orientation.clone();
+    opts.display_profile = frame.display_profile.clone();
+    opts
+}
+
+fn active_note_text(state: &AppState, frame_id: &str, photo_id: &str) -> String {
+    state
+        .db
+        .list_frame_notes(frame_id)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|n| n.show_on_screen && n.photo_id.as_deref() == Some(photo_id))
+        .map(|n| format!("{} - {}", n.body, n.author_name))
+        .unwrap_or_default()
+}
+
+/// Re-render a photo from its saved original, keeping its saved crop/rotation/tone.
+fn rerender_photo(state: &AppState, frame: &FrameRow, photo: &PhotoRow, note_text: &str) -> Result<(), String> {
+    let orig_path = safe_join(&state.cfg.media_dir, &photo.original_rel).map_err(|_| "bad path".to_string())?;
+    let raw_orig = fs::read(&orig_path).map_err(|e| format!("original missing: {e}"))?;
+    let mut opts = stored_render_opts(state, frame, photo);
+    opts.note_text = note_text.to_string();
+    let processed = imaging::process_photo_bytes(&raw_orig, &opts)?;
+    fs::write(state.cfg.media_dir.join(&photo.preview_rel), &processed.preview_png).map_err(|e| e.to_string())?;
+    fs::write(state.cfg.media_dir.join(&photo.bin_rel), &processed.eink_bin).map_err(|e| e.to_string())?;
+    fs::write(state.cfg.media_dir.join(&photo.gz_rel), &processed.eink_gz).map_err(|e| e.to_string())?;
+    state.db.update_photo_rendered(
         &photo.id,
         &processed.sha256,
         processed.eink_bin.len() as i64,
         processed.eink_gz.len() as i64,
-    );
+    )?;
+    save_render_opts(state, &photo.id, &opts);
+    Ok(())
+}
+
+fn rerender_photo_with_note(state: &AppState, frame: &FrameRow, photo: &PhotoRow, note_text: &str) {
+    let _ = rerender_photo(state, frame, photo, note_text);
+}
+
+/// One-time upgrade: re-render every photo produced by an older pipeline version so
+/// existing albums get the current image quality. Frames notice the new SHA-256 and
+/// re-download on their next sync. Runs in the background at startup.
+pub fn rerender_stale_photos(state: &AppState) -> (usize, usize) {
+    let stale = state.db.photos_needing_render(imaging::RENDER_VERSION).unwrap_or_default();
+    let (mut ok, mut failed) = (0usize, 0usize);
+    for (photo_id, frame_id) in stale {
+        let (Ok(Some(frame)), Ok(Some(photo))) = (state.db.get_frame(&frame_id), state.db.get_photo(&frame_id, &photo_id)) else {
+            failed += 1;
+            continue;
+        };
+        let note = active_note_text(state, &frame_id, &photo_id);
+        match rerender_photo(state, &frame, &photo, &note) {
+            Ok(()) => ok += 1,
+            Err(e) => {
+                failed += 1;
+                tracing::warn!("re-render of photo {photo_id} failed: {e}");
+            }
+        }
+    }
+    (ok, failed)
 }
 
 // ---------- Static, PWA & Health ----------
@@ -2316,8 +2374,8 @@ fn parse_opts(fields: &HashMap<String, String>) -> ProcessOptions {
         crop_w: f("crop_w", 1.0),
         crop_h: f("crop_h", 1.0),
         brightness: f("brightness", 1.0),
-        contrast: f("contrast", 1.08),
-        saturation: f("saturation", 1.25),
+        contrast: f("contrast", imaging::DEFAULT_CONTRAST),
+        saturation: f("saturation", imaging::DEFAULT_SATURATION),
         display_profile: fields
             .get("display_profile")
             .cloned()
@@ -2491,6 +2549,11 @@ pub async fn api_upload_photo(
             created_at: now.clone(),
         };
         state.db.insert_photo(&record).map_err(db_err)?;
+        {
+            let mut saved = base_opts.clone();
+            saved.display_profile = frame.display_profile.clone();
+            save_render_opts(&state, &photo_id, &saved);
+        }
         if pin_immediately {
             let _ = state.db.update_frame(
                 &frame.id,
@@ -2552,10 +2615,10 @@ fn default_one_f64() -> f64 {
     1.0
 }
 fn default_contrast() -> f64 {
-    1.08
+    imaging::DEFAULT_CONTRAST
 }
 fn default_saturation() -> f64 {
-    1.25
+    imaging::DEFAULT_SATURATION
 }
 
 pub async fn api_edit_photo(
@@ -2590,14 +2653,7 @@ pub async fn api_edit_photo(
         .map_err(|_| err(StatusCode::NOT_FOUND, "Original source photo missing"))?;
 
     // Preserve any active on-screen board note placard attached to this photo
-    let active_note_text = state
-        .db
-        .list_frame_notes(&frame_id)
-        .unwrap_or_default()
-        .into_iter()
-        .find(|n| n.show_on_screen && n.photo_id.as_deref() == Some(photo.id.as_str()))
-        .map(|n| format!("{} - {}", n.body, n.author_name))
-        .unwrap_or_default();
+    let note_text = active_note_text(&state, &frame_id, &photo.id);
 
     let orient = if body.orientation == "portrait" {
         "portrait".to_string()
@@ -2626,12 +2682,13 @@ pub async fn api_edit_photo(
         crop_w: if body.crop_w.is_finite() { body.crop_w } else { 1.0 },
         crop_h: if body.crop_h.is_finite() { body.crop_h } else { 1.0 },
         brightness: if body.brightness.is_finite() { body.brightness } else { 1.0 },
-        contrast: if body.contrast.is_finite() { body.contrast } else { 1.08 },
-        saturation: if body.saturation.is_finite() { body.saturation } else { 1.25 },
+        contrast: if body.contrast.is_finite() { body.contrast } else { imaging::DEFAULT_CONTRAST },
+        saturation: if body.saturation.is_finite() { body.saturation } else { imaging::DEFAULT_SATURATION },
         display_profile: frame.display_profile.clone(),
-        note_text: active_note_text,
+        note_text,
     };
 
+    let saved_opts = opts.clone();
     let in_len = raw_orig.len();
     let t0 = std::time::Instant::now();
     let res = tokio::task::spawn_blocking(move || imaging::process_photo_bytes(&raw_orig, &opts))
@@ -2669,6 +2726,8 @@ pub async fn api_edit_photo(
             processed.eink_gz.len() as i64,
         )
         .map_err(db_err)?;
+
+    save_render_opts(&state, &photo.id, &saved_opts);
 
     if let Some(sens) = body.is_sensitive {
         state
@@ -2817,6 +2876,7 @@ pub async fn api_friend_drop_photo(
         "landscape".to_string()
     };
 
+    let saved_opts = opts.clone();
     let in_len = raw.len();
     let t0 = std::time::Instant::now();
     let res = tokio::task::spawn_blocking(move || imaging::process_photo_bytes(&raw, &opts))
@@ -2884,6 +2944,7 @@ pub async fn api_friend_drop_photo(
         created_at: now,
     };
     state.db.insert_photo(&record).map_err(db_err)?;
+    save_render_opts(&state, &record.id, &saved_opts);
 
     if mode == "auto" {
         let _ = state.db.update_frame(

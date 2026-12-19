@@ -215,7 +215,7 @@ pub async fn run_self_tests() -> Result<(), String> {
     use axum::http::{header, Method, Request, StatusCode};
     use http_body_util::BodyExt;
     use image::codecs::jpeg::JpegEncoder;
-    use image::{ColorType, Rgb, RgbImage};
+    use image::{ColorType, ImageEncoder, Rgb, RgbImage};
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
@@ -357,6 +357,28 @@ pub async fn run_self_tests() -> Result<(), String> {
     };
     let mono = imaging::process_photo_bytes(&jpg, &mono_opts)?;
     assert_eq!(mono.eink_bin.len(), 800 * 480 / 8);
+
+    // 6b. Calibrated Spectra 6 dithering: flat fields of a panel ink must come out as
+    // (almost entirely) that ink, and neutral options keep flat fields clean.
+    let flat_codes = |rgb: [u8; 3]| -> Result<Vec<u8>, String> {
+        let img = RgbImage::from_pixel(800, 480, Rgb(rgb));
+        let mut buf = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut buf)
+            .write_image(img.as_raw(), 800, 480, ColorType::Rgb8.into())
+            .map_err(|e| e.to_string())?;
+        let neutral = imaging::ProcessOptions { contrast: 1.0, saturation: 1.0, ..Default::default() };
+        let out = imaging::process_photo_bytes(&buf, &neutral)?;
+        Ok(out.eink_bin.iter().flat_map(|b| [b >> 4, b & 0x0F]).collect())
+    };
+    let share = |codes: &[u8], code: u8| codes.iter().filter(|&&c| c == code).count() as f64 / codes.len() as f64;
+    let white = flat_codes([255, 255, 255])?;
+    assert!(share(&white, 0x1) > 0.99, "white field should be white ink");
+    let black = flat_codes([0, 0, 0])?;
+    assert!(share(&black, 0x0) > 0.99, "black field should be black ink");
+    let panel_green = flat_codes([44, 90, 54])?;
+    assert!(share(&panel_green, 0x6) > 0.9, "measured-green field should be green ink");
+    let panel_blue = flat_codes([0, 61, 144])?;
+    assert!(share(&panel_blue, 0x5) > 0.9, "measured-blue field should be blue ink");
 
     // 7. AES-256-GCM Wi-Fi encryption round-trip + OTA manifest
     let enc = crypto::encrypt_secret("VanHotspotSecret!2026", &cfg)?;
@@ -740,6 +762,21 @@ pub async fn run_self_tests() -> Result<(), String> {
         expires_at: None,
         created_at: db::utc_now_iso(),
     })?;
+
+    // 13a. Pipeline upgrade: a legacy photo (no saved settings, render_version 0) is
+    // re-rendered with safe "auto" fit, gets a new hash, and is then up to date.
+    assert!(state.db.get_photo_render_opts(&pid)?.is_none());
+    let (upgraded, upgrade_failed) = routes::rerender_stale_photos(&state);
+    assert!(upgraded >= 1 && upgrade_failed == 0);
+    // (This test photo was originally matted; "auto" fit picks the same mat, so the
+    // upgraded render reproduces it exactly instead of cropping.)
+    let after_upgrade = state.db.get_photo(&frame.id, &pid)?.unwrap();
+    assert_eq!(after_upgrade.sha256, matted.sha256);
+    let legacy_opts: imaging::ProcessOptions =
+        serde_json::from_str(&state.db.get_photo_render_opts(&pid)?.unwrap()).map_err(|e| e.to_string())?;
+    assert_eq!(legacy_opts.fit_mode, "auto");
+    assert!(state.db.photos_needing_render(imaging::RENDER_VERSION)?.is_empty());
+
     let (st, _, edit_body) = send(
         &app,
         Request::builder()
@@ -764,6 +801,13 @@ pub async fn run_self_tests() -> Result<(), String> {
     let ej: Value = serde_json::from_slice(&edit_body).unwrap();
     assert_eq!(ej["photo"]["caption"], "Rotated & framed!");
     assert_ne!(ej["photo"]["sha256"], matted.sha256);
+    // Edit settings are saved so later re-renders (notes, upgrades) keep the user's framing.
+    let saved: imaging::ProcessOptions =
+        serde_json::from_str(&state.db.get_photo_render_opts(&pid)?.unwrap()).map_err(|e| e.to_string())?;
+    assert_eq!(saved.rotate_deg, 90);
+    assert_eq!(saved.fit_mode, "contain");
+    assert_eq!(saved.matte_color, "black");
+    assert!(saved.note_text.is_empty());
 
     // 14. Observability Metrics Dashboard API + Prometheus /metrics fail-closed RBAC + telemetry history
     let (st, _, _) = send(

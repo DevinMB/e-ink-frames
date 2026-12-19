@@ -100,23 +100,23 @@ function fmtExpiresRemaining(iso) {
 }
 
 // Spectra 6 calibrated quantization + realistic pigment preview palettes
+// Measured Spectra 6 panel appearance (white-balanced). Mirrors server-rs/src/displays.rs
+// so the live preview shows what the glass can really display. Used only until
+// /api/displays loads.
 const QUANT_PALETTE = [
-  [20, 20, 20],
-  [242, 240, 234],
-  [238, 212, 32],
-  [195, 42, 34],
-  [34, 82, 178],
-  [44, 134, 62],
+  [3, 3, 3],
+  [240, 238, 230],
+  [255, 241, 0],
+  [157, 13, 0],
+  [0, 61, 144],
+  [44, 90, 54],
 ];
 
-const PREVIEW_PALETTE = [
-  [28, 28, 30],
-  [239, 236, 228],
-  [232, 206, 52],
-  [184, 52, 42],
-  [44, 88, 166],
-  [52, 126, 70],
-];
+const PREVIEW_PALETTE = QUANT_PALETTE;
+
+// Default tone settings (mirror imaging::DEFAULT_CONTRAST / DEFAULT_SATURATION).
+const DEFAULT_CONTRAST = 1.0;
+const DEFAULT_SATURATION = 1.1;
 
 // Interactive Crop Studio state
 const crop = {
@@ -133,8 +133,8 @@ const crop = {
   offsetX: 0, // normalized pan offset (-0.5..0.5)
   offsetY: 0,
   brightness: 1.0,
-  contrast: 1.08,
-  saturation: 1.25,
+  contrast: DEFAULT_CONTRAST,
+  saturation: DEFAULT_SATURATION,
   dragging: false,
   dragStartX: 0,
   dragStartY: 0,
@@ -1147,8 +1147,8 @@ function resetCropStudio() {
   crop.offsetX = 0;
   crop.offsetY = 0;
   crop.brightness = 1.0;
-  crop.contrast = 1.08;
-  crop.saturation = 1.25;
+  crop.contrast = DEFAULT_CONTRAST;
+  crop.saturation = DEFAULT_SATURATION;
   $("#uploadModalTitle").textContent = "Upload & frame photo";
   $("#uploadTargetsGroup")?.classList.remove("hidden");
   $("#pinImmediateLabel")?.classList.remove("hidden");
@@ -1157,11 +1157,11 @@ function resetCropStudio() {
   $("#changeImageBtn")?.classList.remove("hidden");
   $("#zoomSlider").value = "1";
   $("#brightnessSlider").value = "1.0";
-  $("#contrastSlider").value = "1.08";
-  $("#saturationSlider").value = "1.25";
+  $("#contrastSlider").value = String(DEFAULT_CONTRAST);
+  $("#saturationSlider").value = String(DEFAULT_SATURATION);
   $("#valBrightness").textContent = "1.00";
-  $("#valContrast").textContent = "1.08";
-  $("#valSaturation").textContent = "1.25";
+  $("#valContrast").textContent = DEFAULT_CONTRAST.toFixed(2);
+  $("#valSaturation").textContent = DEFAULT_SATURATION.toFixed(2);
   $("#captionInput").value = "";
   $("#pinImmediateCheckbox").checked = false;
   if ($("#sensitivePhotoCheckbox")) $("#sensitivePhotoCheckbox").checked = false;
@@ -1487,6 +1487,27 @@ function scheduleEinkPreview() {
   crop.previewTimer = setTimeout(renderEinkPreview, 40);
 }
 
+const SRGB_TO_LINEAR_LUT = (() => {
+  const t = new Float32Array(256);
+  for (let i = 0; i < 256; i++) {
+    const c = i / 255;
+    t[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  }
+  return t;
+})();
+
+// Linear-light RGB -> OKLab (perceptual). Mirrors imaging.rs linear_to_oklab.
+function linearToOklab(r, g, b) {
+  const l = Math.cbrt(Math.max(0, 0.41222147 * r + 0.53633255 * g + 0.051445995 * b));
+  const m = Math.cbrt(Math.max(0, 0.2119035 * r + 0.6806995 * g + 0.10739696 * b));
+  const s = Math.cbrt(Math.max(0, 0.08830246 * r + 0.28171885 * g + 0.6299787 * b));
+  return [
+    0.21045426 * l + 0.7936178 * m - 0.004072047 * s,
+    1.9779985 * l - 2.4285922 * m + 0.4505937 * s,
+    0.025904037 * l + 0.78277177 * m - 0.80867577 * s,
+  ];
+}
+
 function renderEinkPreview() {
   if (!crop.img) return;
   const prof = activeDisplayProfile();
@@ -1514,39 +1535,47 @@ function renderEinkPreview() {
 
   const imgData = ctx.getImageData(0, 0, pw, ph);
   const d = imgData.data;
+  // Same algorithm as the server (imaging.rs dither_for_profile): linear-light error
+  // diffusion, OKLab nearest-ink matching, serpentine scan.
+  const lut = SRGB_TO_LINEAR_LUT;
   const buf = new Float32Array(pw * ph * 3);
   for (let i = 0, j = 0; i < d.length; i += 4, j += 3) {
-    buf[j] = d[i];
-    buf[j + 1] = d[i + 1];
-    buf[j + 2] = d[i + 2];
+    buf[j] = lut[d[i]];
+    buf[j + 1] = lut[d[i + 1]];
+    buf[j + 2] = lut[d[i + 2]];
   }
+  const palLin = quantPal.map((c) => [lut[c[0]], lut[c[1]], lut[c[2]]]);
+  const palLab = palLin.map((c) => linearToOklab(c[0], c[1], c[2]));
+  const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+  const clampErr = (v) => (v < -0.5 ? -0.5 : v > 1.5 ? 1.5 : v);
 
   for (let y = 0; y < ph; y++) {
-    for (let x = 0; x < pw; x++) {
+    const forward = y % 2 === 0;
+    const dir = forward ? 1 : -1;
+    for (let step = 0; step < pw; step++) {
+      const x = forward ? step : pw - 1 - step;
       const idx = (y * pw + x) * 3;
       const r0 = buf[idx];
       const g0 = buf[idx + 1];
       const b0 = buf[idx + 2];
+      const lab = linearToOklab(clamp01(r0), clamp01(g0), clamp01(b0));
 
       let best = 0;
-      let bestDist = 1e18;
-      for (let p = 0; p < quantPal.length; p++) {
-        const dr = r0 - quantPal[p][0];
-        const dg = g0 - quantPal[p][1];
-        const db = b0 - quantPal[p][2];
-        const dist = dr * dr * 2.5 + dg * dg * 4.0 + db * db * 2.0;
+      let bestDist = Infinity;
+      for (let p = 0; p < palLab.length; p++) {
+        const dl = lab[0] - palLab[p][0];
+        const da = lab[1] - palLab[p][1];
+        const db = lab[2] - palLab[p][2];
+        const dist = dl * dl + da * da + db * db;
         if (dist < bestDist) {
           bestDist = dist;
           best = p;
         }
       }
 
-      const qr = quantPal[best][0];
-      const qg = quantPal[best][1];
-      const qb = quantPal[best][2];
-      const er = r0 - qr;
-      const eg = g0 - qg;
-      const eb = b0 - qb;
+      const er = r0 - palLin[best][0];
+      const eg = g0 - palLin[best][1];
+      const eb = b0 - palLin[best][2];
 
       const px = (y * pw + x) * 4;
       d[px] = prevPal[best][0];
@@ -1554,18 +1583,20 @@ function renderEinkPreview() {
       d[px + 2] = prevPal[best][2];
       d[px + 3] = 255;
 
-      const diffuse = (nx, ny, w) => {
+      const diffuse = (dx, dy, w) => {
+        const nx = x + dx * dir;
+        const ny = y + dy;
         if (nx < 0 || nx >= pw || ny >= ph) return;
         const ni = (ny * pw + nx) * 3;
-        buf[ni] = Math.max(0, Math.min(255, buf[ni] + er * w));
-        buf[ni + 1] = Math.max(0, Math.min(255, buf[ni + 1] + eg * w));
-        buf[ni + 2] = Math.max(0, Math.min(255, buf[ni + 2] + eb * w));
+        buf[ni] = clampErr(buf[ni] + er * w);
+        buf[ni + 1] = clampErr(buf[ni + 1] + eg * w);
+        buf[ni + 2] = clampErr(buf[ni + 2] + eb * w);
       };
 
-      diffuse(x + 1, y, 7 / 16);
-      diffuse(x - 1, y + 1, 3 / 16);
-      diffuse(x, y + 1, 5 / 16);
-      diffuse(x + 1, y + 1, 1 / 16);
+      diffuse(1, 0, 7 / 16);
+      diffuse(-1, 1, 3 / 16);
+      diffuse(0, 1, 5 / 16);
+      diffuse(1, 1, 1 / 16);
     }
   }
   ctx.putImageData(imgData, 0, 0);
@@ -1608,8 +1639,8 @@ async function submitBatchUpload() {
       form.append("crop_w", "1");
       form.append("crop_h", "1");
       form.append("brightness", "1.0");
-      form.append("contrast", "1.08");
-      form.append("saturation", "1.25");
+      form.append("contrast", String(DEFAULT_CONTRAST));
+      form.append("saturation", String(DEFAULT_SATURATION));
       form.append("pin_immediately", "false");
       form.append("is_sensitive", $("#batchSensitiveCheckbox")?.checked ? "true" : "false");
       await api("/api/photos/upload", { method: "POST", body: form });
