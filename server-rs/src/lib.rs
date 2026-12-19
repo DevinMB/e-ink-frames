@@ -549,7 +549,7 @@ pub async fn run_self_tests() -> Result<(), String> {
             None,
             None,
             None,
-            Some("2.4.1"),
+            Some("2.4.2"),
             Some("inky-impression-73-feather-s2"),
         );
         let (mst, _, mbody) = send(
@@ -779,7 +779,7 @@ pub async fn run_self_tests() -> Result<(), String> {
                     "battery_mv": 4010,
                     "rssi": -58,
                     "cached_count": 1,
-                    "firmware_version": "2.4.1"
+                    "firmware_version": "2.4.2"
                 })
                 .to_string(),
             ))
@@ -787,6 +787,28 @@ pub async fn run_self_tests() -> Result<(), String> {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+
+    // Legacy firmware phantom battery sample (0% / 0 mV read before the PMIC ADC settled)
+    // must be ignored: the last real reading stays and no low-battery alert is raised.
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/device/{}/telemetry", frame.slug))
+            .header(header::AUTHORIZATION, format!("Bearer {}", frame.token))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "battery_pct": 0, "battery_mv": 0, "rssi": -60, "firmware_version": "2.4.1" })
+                    .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let after_phantom = state.db.get_frame(&frame.id).unwrap().unwrap();
+    assert_eq!(after_phantom.battery_pct, Some(82));
+    assert_eq!(after_phantom.battery_mv, Some(4010));
+    assert!(after_phantom.low_battery_alerted_at.is_none());
 
     // Unauthenticated & non-admin MUST be blocked from /api/admin/metrics and /metrics
     let (st, _, _) = send(&app, Request::builder().uri("/api/admin/metrics").body(Body::empty()).unwrap()).await;
