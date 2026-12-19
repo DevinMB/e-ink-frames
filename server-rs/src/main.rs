@@ -54,6 +54,19 @@ async fn main() {
 
     let cfg = AppConfig::from_env();
     let state = AppState::new(cfg).expect("Failed to initialize FrameHub state");
+
+    // Upgrade photos rendered by an older image pipeline in the background, so the
+    // server is serving immediately and frames pick up new renders on their next sync.
+    {
+        let st = state.clone();
+        tokio::task::spawn_blocking(move || {
+            let (ok, failed) = framehub::routes::rerender_stale_photos(&st);
+            if ok + failed > 0 {
+                tracing::info!("Image pipeline upgrade: re-rendered {ok} photo(s), {failed} failed");
+            }
+        });
+    }
+
     let app = build_router(state);
 
     let port: u16 = std::env::var("PORT")

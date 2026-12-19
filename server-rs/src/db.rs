@@ -762,6 +762,10 @@ impl Database {
             ("sender_user_id", "ALTER TABLE photos ADD COLUMN sender_user_id TEXT"),
             ("sender_name", "ALTER TABLE photos ADD COLUMN sender_name TEXT NOT NULL DEFAULT ''"),
             ("expires_at", "ALTER TABLE photos ADD COLUMN expires_at TEXT"),
+            // Saved edit settings (crop/rotate/fit/tone) as JSON + the pipeline version that
+            // produced the current render, so photos can be faithfully re-rendered later.
+            ("render_opts", "ALTER TABLE photos ADD COLUMN render_opts TEXT"),
+            ("render_version", "ALTER TABLE photos ADD COLUMN render_version INTEGER NOT NULL DEFAULT 0"),
         ];
         for (col, ddl) in photo_migrations {
             if !photo_cols.contains(col) {
@@ -1709,6 +1713,42 @@ impl Database {
             }
         }
         Ok(removed)
+    }
+
+    /// Persist the edit settings + pipeline version used for a photo's current render.
+    pub fn set_photo_render(&self, photo_id: &str, opts_json: &str, version: i64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE photos SET render_opts = ?1, render_version = ?2 WHERE id = ?3",
+            params![opts_json, version, photo_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Saved edit settings JSON for a photo, if any were recorded.
+    pub fn get_photo_render_opts(&self, photo_id: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT render_opts FROM photos WHERE id = ?1",
+            params![photo_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(|o| o.flatten())
+        .map_err(|e| e.to_string())
+    }
+
+    /// (photo_id, frame_id) for every photo rendered by an older pipeline version.
+    pub fn photos_needing_render(&self, version: i64) -> Result<Vec<(String, String)>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare("SELECT id, frame_id FROM photos WHERE render_version < ?1 ORDER BY created_at")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![version], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
     }
 
     pub fn update_photo_rendered(
