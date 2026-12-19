@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=30" />
+  <link rel="stylesheet" href="/static/styles.css?v=31" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -237,6 +237,23 @@
           </button>
         </div>
       </header>
+
+      <!-- Frame status: what's on the glass right now + health, in plain language -->
+      <section class="frame-status hidden" id="frameStatus" aria-label="Frame status">
+        <button class="fs-thumb" id="fsThumb" type="button" aria-label="Open the photo that is on the frame now">
+          <img id="fsThumbImg" alt="" />
+          <span class="fs-thumb-private hidden" id="fsThumbPrivate">Private</span>
+        </button>
+        <div class="fs-body">
+          <div class="fs-kicker">On the frame now</div>
+          <div class="fs-title" id="fsTitle">—</div>
+          <div class="fs-line">
+            <span class="fs-dot" id="fsDot" aria-hidden="true"></span>
+            <span id="fsCheckin">—</span>
+          </div>
+          <div class="fs-facts" id="fsFacts"></div>
+        </div>
+      </section>
 
       <!-- Empty State -->
       <section class="empty-state hidden" id="emptyState">
@@ -1319,6 +1336,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=30"></script>
+  <script src="/static/app.js?v=31"></script>
 </body>
 </html>

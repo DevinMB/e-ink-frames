@@ -571,7 +571,7 @@ pub async fn run_self_tests() -> Result<(), String> {
             None,
             None,
             None,
-            Some("2.4.2"),
+            Some("2.4.4"),
             Some("inky-impression-73-feather-s2"),
         );
         let (mst, _, mbody) = send(
@@ -846,7 +846,10 @@ pub async fn run_self_tests() -> Result<(), String> {
                     "battery_mv": 4010,
                     "rssi": -58,
                     "cached_count": 1,
-                    "firmware_version": "2.4.2"
+                    "firmware_version": "2.4.2",
+                    "storage": "sdcard",
+                    "storage_total_kb": 15259648,
+                    "storage_used_kb": 32992
                 })
                 .to_string(),
             ))
@@ -872,6 +875,10 @@ pub async fn run_self_tests() -> Result<(), String> {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    let with_storage = state.db.get_frame(&frame.id).unwrap().unwrap();
+    assert_eq!(with_storage.storage_kind.as_deref(), Some("sdcard"));
+    assert_eq!(with_storage.storage_total_kb, Some(15259648));
+    assert_eq!(with_storage.storage_used_kb, Some(32992));
     let after_phantom = state.db.get_frame(&frame.id).unwrap().unwrap();
     assert_eq!(after_phantom.battery_pct, Some(82));
     assert_eq!(after_phantom.battery_mv, Some(4010));

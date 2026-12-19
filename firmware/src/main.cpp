@@ -37,7 +37,7 @@
 #include "root_cas.h"
 #include "spectra6_epd.h"
 
-static constexpr const char *FW_VERSION = "2.4.3";
+static constexpr const char *FW_VERSION = "2.4.4";
 #ifdef BOARD_INKY_FEATHER_S2
 static constexpr const char *BOARD_ID   = "inky-impression-73-feather-s2";
 static constexpr size_t MAX_PHOTOS_LITTLEFS = 4;  // 4MB flash dual-OTA layout (~896KB LittleFS)
@@ -82,6 +82,10 @@ struct BatteryReading {
 
 Preferences prefs;
 FrameConfig cfg;
+// Photo chosen during sync (after downloads) so telemetry reports what the screen is
+// ABOUT to show; showNextCachedPhoto() then renders exactly this one.
+String g_nextPhotoId;
+String pickNextPhotoId();
 #ifndef BOARD_INKY_FEATHER_S2
 XPowersAXP2101 pmu;
 #endif
@@ -825,6 +829,23 @@ void postTelemetry(const BatteryReading &bat, size_t cachedCount, const String &
   doc["cached_count"] = static_cast<int>(cachedCount);
   doc["firmware_version"] = FW_VERSION;
   doc["board_id"] = BOARD_ID;
+  // Photo storage so the app can show "room for N more photos".
+  uint64_t totalB = 0, usedB = 0;
+#ifndef BOARD_INKY_FEATHER_S2
+  if (usingSdCard) {
+    totalB = SD_MMC.totalBytes();
+    usedB = SD_MMC.usedBytes();
+  } else
+#endif
+  {
+    totalB = LittleFS.totalBytes();
+    usedB = LittleFS.usedBytes();
+  }
+  if (totalB > 0) {
+    doc["storage"] = usingSdCard ? "sdcard" : "littlefs";
+    doc["storage_total_kb"] = static_cast<long long>(totalB / 1024ULL);
+    doc["storage_used_kb"] = static_cast<long long>(usedB / 1024ULL);
+  }
   if (currentPhotoId.length() > 0) {
     doc["current_photo_id"] = currentPhotoId;
   }
@@ -832,8 +853,10 @@ void postTelemetry(const BatteryReading &bat, size_t cachedCount, const String &
   serializeJson(doc, payload);
 
   int code = http.POST(payload);
-  Serial.printf("[telemetry] POST HTTP %d (bat=%d%%, %dmV, usb=%d, cached=%u)\n",
-                code, bat.pct, bat.mv, bat.usbCharging ? 1 : 0, static_cast<unsigned>(cachedCount));
+  Serial.printf("[telemetry] POST HTTP %d (bat=%d%%, %dmV, usb=%d, cached=%u, showing=%s, storage=%lluKB/%lluKB)\n",
+                code, bat.pct, bat.mv, bat.usbCharging ? 1 : 0, static_cast<unsigned>(cachedCount),
+                currentPhotoId.c_str(), static_cast<unsigned long long>(usedB / 1024ULL),
+                static_cast<unsigned long long>(totalB / 1024ULL));
   http.end();
 }
 
@@ -982,10 +1005,8 @@ bool syncWithServer(const BatteryReading &bat) {
   }
 
   auto afterIds = listCachedPhotoIds();
-  prefs.begin("framehub", true);
-  String lastShown = prefs.getString("last_id", "");
-  prefs.end();
-  postTelemetry(bat, afterIds.size(), lastShown);
+  g_nextPhotoId = pickNextPhotoId();
+  postTelemetry(bat, afterIds.size(), g_nextPhotoId);
 
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
@@ -1056,7 +1077,9 @@ bool renderPhotoById(const String &photoId, bool showLowBat) {
 }
 
 void showNextCachedPhoto(bool showLowBat) {
-  String nextId = pickNextPhotoId();
+  String nextId = g_nextPhotoId;
+  g_nextPhotoId = "";
+  if (nextId.isEmpty() || !photoFs->exists(photoPath(nextId))) nextId = pickNextPhotoId();
   if (nextId.isEmpty()) {
     Serial.println("[display] No cached photos yet.");
     return;
