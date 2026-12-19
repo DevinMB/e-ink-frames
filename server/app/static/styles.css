@@ -1229,6 +1229,19 @@ html, body {
   gap: 12px;
 }
 
+.step-head-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.step-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .step-num {
   width: 26px;
   height: 26px;
@@ -1241,6 +1254,220 @@ html, body {
   place-items: center;
   flex-shrink: 0;
   margin-top: 1px;
+  transition: background 0.2s ease, color 0.2s ease;
+}
+
+.flash-step.is-done {
+  border-color: rgba(34, 122, 74, 0.26);
+  background: linear-gradient(180deg, rgba(34, 122, 74, 0.04) 0%, var(--bg-paper) 100%);
+}
+
+.flash-step.is-done .step-num {
+  background: var(--success, #1f7a4c);
+}
+
+.flash-step.is-muted {
+  opacity: 0.78;
+}
+
+.usb-stepper {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.usb-stepper-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-paper);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.usb-stepper-dot {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--border);
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.usb-stepper-item.is-active {
+  border-color: var(--ink);
+  color: var(--ink);
+  background: #fff;
+}
+
+.usb-stepper-item.is-active .usb-stepper-dot {
+  background: var(--ink);
+  color: #fff;
+}
+
+.usb-stepper-item.is-done {
+  border-color: rgba(31, 122, 76, 0.35);
+  color: #165b38;
+  background: #f2fbf6;
+}
+
+.usb-stepper-item.is-done .usb-stepper-dot {
+  background: #1f7a4c;
+  color: #fff;
+}
+
+.usb-status-strip {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: #fff;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.usb-status-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  margin-top: 4px;
+  flex-shrink: 0;
+  background: var(--ink-muted);
+}
+
+.usb-status-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.usb-status-copy strong {
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.usb-status-copy span {
+  color: var(--ink-muted);
+}
+
+.usb-status-strip.is-ready {
+  border-color: rgba(31, 122, 76, 0.35);
+  background: #f2fbf6;
+}
+
+.usb-status-strip.is-ready .usb-status-dot {
+  background: #1f7a4c;
+}
+
+.usb-status-strip.is-working {
+  border-color: rgba(161, 118, 49, 0.38);
+  background: var(--brass-soft);
+}
+
+.usb-status-strip.is-working .usb-status-dot {
+  background: var(--brass, #a17631);
+}
+
+.usb-status-strip.is-needs-flash {
+  border-color: rgba(161, 118, 49, 0.45);
+  background: var(--brass-soft);
+}
+
+.usb-status-strip.is-needs-flash .usb-status-dot {
+  background: var(--brass, #a17631);
+}
+
+.usb-status-strip.is-error {
+  border-color: rgba(185, 28, 28, 0.32);
+  background: #fef2f2;
+}
+
+.usb-status-strip.is-error .usb-status-dot {
+  background: #b91c1c;
+}
+
+.usb-step-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-subtle, #f3f1ec);
+  color: var(--ink-muted);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.usb-step-badge.is-done {
+  background: #e8f7ef;
+  border-color: rgba(31, 122, 76, 0.3);
+  color: #165b38;
+}
+
+.usb-help-details,
+.usb-more-details,
+.usb-log-details {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fff;
+  padding: 8px 12px;
+  font-size: 12px;
+}
+
+.usb-help-details summary,
+.usb-more-details summary,
+.usb-log-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--ink-muted);
+  user-select: none;
+}
+
+.usb-help-details p {
+  margin: 8px 0 2px;
+  color: var(--ink-muted);
+  line-height: 1.5;
+}
+
+.usb-more-body {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.usb-log-details .serial-console {
+  margin-top: 10px;
+}
+
+.pass-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pass-input-wrap input {
+  flex: 1;
+  min-width: 0;
+}
+
+.pass-toggle-btn {
+  flex-shrink: 0;
+  padding: 6px 10px;
+  font-size: 12px;
 }
 
 .step-head h3 {
