@@ -46,23 +46,25 @@ impl DisplayProfile {
 }
 
 const SPECTRA6_CODES: &[u8] = &[0x0, 0x1, 0x2, 0x3, 0x5, 0x6];
-// Spectra 6 palette = what the panel *actually shows*, not idealized RGB.
-// Source: community colorimetry of the Waveshare PhotoPainter Spectra 6 panel
-// (aitjcize/esp32-photoframe MEASURED_PALETTE: black 2,2,2 · white 179,182,171 ·
-// yellow 201,184,0 · red 117,10,0 · blue 0,47,107 · green 33,69,40), white-balanced so
-// the paper white maps to a warm display white (von Kries per-channel scaling) — the
-// eye adapts to the panel's white the same way. Real panel blues/greens are far darker
-// than the old idealized values, which is why foliage used to dither to near-black.
-// Used for both dithering decisions and the in-app preview, so the preview is honest.
+// Spectra 6 palette, validated by an on-glass A/B/C/D test on a real PhotoPainter
+// panel (2026-12): these values beat a community "measured" palette, whose red and
+// blue are far darker than this panel's actual inks and over-used red in skin tones.
 const SPECTRA6_QUANT: &[[u8; 3]] = &[
-    [3, 3, 3],
-    [240, 238, 230],
-    [255, 241, 0],
-    [157, 13, 0],
-    [0, 61, 144],
-    [44, 90, 54],
+    [20, 20, 20],
+    [242, 240, 234],
+    [238, 212, 32],
+    [195, 42, 34],
+    [34, 82, 178],
+    [44, 134, 62],
 ];
-const SPECTRA6_PREVIEW: &[[u8; 3]] = SPECTRA6_QUANT;
+const SPECTRA6_PREVIEW: &[[u8; 3]] = &[
+    [28, 28, 30],
+    [239, 236, 228],
+    [232, 206, 52],
+    [184, 52, 42],
+    [44, 88, 166],
+    [52, 126, 70],
+];
 
 const ACEP_CODES: &[u8] = &[0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6];
 const ACEP_QUANT: &[[u8; 3]] = &[

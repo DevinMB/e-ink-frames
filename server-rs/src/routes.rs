@@ -288,6 +288,14 @@ fn stored_render_opts(state: &AppState, frame: &FrameRow, photo: &PhotoRow) -> P
             fit_mode: "auto".to_string(),
             ..Default::default()
         });
+    // Settings that are exactly the old v2 defaults were never hand-tuned: give them
+    // the current defaults instead of freezing the old look.
+    if (opts.contrast - imaging::V2_DEFAULT_CONTRAST).abs() < 1e-6
+        && (opts.saturation - imaging::V2_DEFAULT_SATURATION).abs() < 1e-6
+    {
+        opts.contrast = imaging::DEFAULT_CONTRAST;
+        opts.saturation = imaging::DEFAULT_SATURATION;
+    }
     opts.orientation = photo.orientation.clone();
     opts.display_profile = frame.display_profile.clone();
     opts
