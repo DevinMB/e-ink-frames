@@ -363,7 +363,6 @@ let homeRefreshSeq = 0;
 function openHomeView(skipRefresh = false) {
   state.activeView = "home";
   closeMobileSidebar();
-  if (!$("#adminModal").classList.contains("hidden")) closeModal("adminModal");
   $("#homeView").classList.remove("hidden");
   $("#frameView").classList.add("hidden");
   $("#mobileFrameTitle").textContent = "FrameHub";
@@ -391,7 +390,6 @@ async function openFrameView(frameId) {
   state.activeFrameId = frameId;
   state.activeView = "frame";
   closeMobileSidebar();
-  if (!$("#adminModal").classList.contains("hidden")) closeModal("adminModal");
   $("#homeView").classList.add("hidden");
   $("#frameView").classList.remove("hidden");
   $("#backToHomeBtn")?.classList.toggle("hidden", !shouldOfferHome());
@@ -4322,7 +4320,6 @@ function renderObservabilityDashboard(data) {
   $("#obsUptimePill").textContent = `Up ${fmtUptime(live.uptime_seconds)}`;
   $("#obsMemPill").textContent = `Memory ${live.process_rss_bytes ? fmtBytes(live.process_rss_bytes) : "—"}`;
   $("#obsCommitPill").textContent = `Version ${(ver.commit || "dev").slice(0, 7)}`;
-  $("#obsSamplesPill").textContent = `${db.telemetry_samples_total || 0} readings`;
   $("#obsSinceNote").textContent = `Counts below are since the server last restarted, ${fmtUptime(live.uptime_seconds)} ago.`;
 
   const totalReq = live.requests_total || 0;
@@ -4397,62 +4394,6 @@ function renderObservabilityDashboard(data) {
 
   renderTrafficChart(live.timeline_60m || []);
   renderActivityChart(db.daily_activity_7d || []);
-
-  // Fleet health & battery sparklines
-  const fhBody = $("#obsFrameHealthBody");
-  fhBody.textContent = "";
-  for (const f of db.frame_health || []) {
-    const tr = document.createElement("tr");
-
-    const tdName = document.createElement("td");
-    tdName.className = "cell-primary";
-    const st = document.createElement("strong");
-    st.textContent = f.name;
-    const sub = document.createElement("div");
-    sub.className = "field-hint";
-    sub.style.margin = "2px 0 0";
-    sub.textContent = `${f.slug} · ${f.display_profile}${f.allow_open_wifi ? " · Van Mode" : ""}`;
-    tdName.append(st, sub);
-
-    const tdStatus = document.createElement("td");
-    tdStatus.dataset.label = "Status";
-    const stWrap = document.createElement("div");
-    stWrap.className = "cell-val-stack";
-    const badge = document.createElement("span");
-    badge.className = `obs-status-badge ${f.status}`;
-    badge.textContent = f.status;
-    const seen = document.createElement("div");
-    seen.className = "field-hint";
-    seen.style.margin = "3px 0 0";
-    seen.textContent = fmtRelative(f.last_seen_at);
-    stWrap.append(badge, seen);
-    tdStatus.appendChild(stWrap);
-
-    const tdBatt = document.createElement("td");
-    tdBatt.dataset.label = "Battery";
-    const bWrap = document.createElement("div");
-    bWrap.className = "obs-batt-cell";
-    const bTxt = document.createElement("span");
-    bTxt.textContent = f.battery_pct != null ? `${f.battery_pct}%${f.battery_mv ? ` (${(f.battery_mv / 1000).toFixed(2)}V)` : ""}` : "—";
-    bWrap.append(bTxt, createBatterySparkline(f.history));
-    tdBatt.appendChild(bWrap);
-
-    const tdRssi = document.createElement("td");
-    tdRssi.dataset.label = "Wi-Fi RSSI";
-    if (f.rssi != null) {
-      const qual = f.rssi >= -60 ? "Strong" : f.rssi >= -72 ? "Good" : f.rssi >= -82 ? "Fair" : "Weak";
-      tdRssi.textContent = `${f.rssi} dBm (${qual})`;
-    } else {
-      tdRssi.textContent = "—";
-    }
-
-    const tdFw = document.createElement("td");
-    tdFw.dataset.label = "Firmware & Cache";
-    tdFw.textContent = `${f.firmware_version ? `v${f.firmware_version}` : "Unreported"} · ${f.photo_count} photos (${fmtBytes(f.total_gz_bytes)})`;
-
-    tr.append(tdName, tdStatus, tdBatt, tdRssi, tdFw);
-    fhBody.appendChild(tr);
-  }
 
   // Routes performance table
   const rBody = $("#obsRoutesBody");
@@ -4795,6 +4736,7 @@ async function refreshAdminConsole() {
     state.adminData = data;
     renderAdminKpis(data.stats);
     renderAdminFleet(data.frames);
+    loadFleetHealth();
     renderAdminUsers(data.users, data.frames, data.circles || []);
     renderAdminInvites(data.invites || [], data.circles || [], data.frames || []);
     renderAdminCircles(data.circles || []);
@@ -4804,138 +4746,220 @@ async function refreshAdminConsole() {
   }
 }
 
+// ---------- Admin: Frames ----------
+const fleetUi = { filter: "all", health: {} };
+
+function fleetAgo(iso) {
+  return fmtRelative(iso).replace(/^Synced /, "");
+}
+
+function fleetIsOnline(f) {
+  if (!f.last_seen_at) return false;
+  const maxSecs = Math.max((f.refresh_hours || 24) * 3600 * 2, 36 * 3600);
+  return (Date.now() - new Date(f.last_seen_at).getTime()) / 1000 <= maxSecs;
+}
+
+const FLEET_FILTERS = [
+  ["all", "All", () => true],
+  ["online", "Online", (f) => fleetIsOnline(f)],
+  ["attention", "Needs attention", (f) => Boolean(f.last_seen_at) && (!fleetIsOnline(f) || (f.battery_pct != null && f.battery_pct <= 20))],
+  ["unpaired", "Not set up", (f) => !f.last_seen_at],
+  ["adoptable", "Claimable", (f) => Boolean(f.adoptable)],
+  ["nsfw", "18+", (f) => Boolean(f.is_nsfw)],
+];
+
 function renderAdminKpis(s) {
-  $("#adminKpis").innerHTML = `
-    <div class="kpi-card"><div class="kpi-val">${s.total_frames}</div><div class="kpi-lbl">Total Frames</div></div>
-    <div class="kpi-card"><div class="kpi-val">${s.online_frames}</div><div class="kpi-lbl">Online</div></div>
-    <div class="kpi-card"><div class="kpi-val">${s.low_battery_frames}</div><div class="kpi-lbl">Low Battery</div></div>
-    <div class="kpi-card"><div class="kpi-val">${s.adoptable_frames}</div><div class="kpi-lbl">Adoptable</div></div>
-    <div class="kpi-card"><div class="kpi-val">${s.total_users}</div><div class="kpi-lbl">Users</div></div>
-    <div class="kpi-card"><div class="kpi-val">v${s.latest_firmware}</div><div class="kpi-lbl">Latest Firmware</div></div>
-  `;
+  const wrap = $("#adminKpis");
+  wrap.textContent = "";
+  const frames = state.adminData?.frames || [];
+  for (const [key, label, test] of FLEET_FILTERS) {
+    const n = frames.filter(test).length;
+    if (key !== "all" && key !== "online" && key !== fleetUi.filter && n === 0) continue;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `fleet-filter${fleetUi.filter === key ? " active" : ""}${key === "attention" && n ? " warn" : ""}`;
+    b.setAttribute("aria-pressed", fleetUi.filter === key ? "true" : "false");
+    const num = document.createElement("span");
+    num.className = "fleet-filter-n";
+    num.textContent = String(n);
+    b.append(document.createTextNode(label + " "), num);
+    b.addEventListener("click", () => {
+      fleetUi.filter = fleetUi.filter === key ? "all" : key;
+      renderAdminKpis(s);
+      renderAdminFleet(state.adminData?.frames || []);
+    });
+    wrap.appendChild(b);
+  }
+  const foot = $("#adminFleetFoot");
+  if (foot && s) foot.textContent = `${s.total_users} people · latest firmware v${s.latest_firmware}. Frames update themselves at their next check-in.`;
+}
+
+function wifiWord(rssi) {
+  if (rssi == null) return null;
+  return rssi >= -60 ? "Strong" : rssi >= -72 ? "Good" : rssi >= -82 ? "Fair" : "Weak";
+}
+
+async function fleetSetAdoptable(f, on) {
+  const res = await api(`/api/admin/frames/${f.id}/adoptable`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(on ? { adoptable: true, regenerate: true } : { adoptable: false }),
+  });
+  toast(on ? `${f.name} can be claimed with code ${res.frame.adoption_code}` : `${f.name} can no longer be claimed`);
+  await refreshAdminConsole();
+  await loadFrames(true);
+}
+
+async function fleetToggleNsfw(f) {
+  await api(`/api/frames/${f.id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ is_nsfw: !f.is_nsfw }),
+  });
+  toast(!f.is_nsfw ? `${f.name} is marked 18+` : `${f.name} is no longer marked 18+`);
+  await refreshAdminConsole();
+  await loadFrames(true);
+}
+
+function fleetRow(f, latestFw) {
+  const h = fleetUi.health[f.id] || {};
+  const online = fleetIsOnline(f);
+  const lowBatt = f.battery_pct != null && f.battery_pct <= 20;
+  const row = document.createElement("div");
+  row.className = "fleet-row";
+
+  const dot = document.createElement("span");
+  dot.className = `fleet-dot ${!f.last_seen_at ? "idle" : online ? "ok" : "late"}`;
+  dot.title = !f.last_seen_at ? "Not set up yet" : online ? "Checking in on schedule" : "Hasn't checked in when expected";
+
+  const main = document.createElement("div");
+  main.className = "fleet-main";
+  const nm = document.createElement("div");
+  nm.className = "fleet-name";
+  nm.textContent = f.name;
+  if (f.is_nsfw) {
+    const t = document.createElement("span");
+    t.className = "fleet-tag";
+    t.textContent = "18+";
+    nm.appendChild(t);
+  }
+  if (f.adoptable && f.adoption_code) {
+    const code = document.createElement("button");
+    code.type = "button";
+    code.className = "claim-code-pill";
+    code.textContent = f.adoption_code;
+    code.title = "Copy claim code";
+    code.addEventListener("click", () => {
+      navigator.clipboard?.writeText(f.adoption_code);
+      toast(`Copied claim code ${f.adoption_code}`);
+    });
+    nm.appendChild(code);
+  }
+  const sub = document.createElement("div");
+  sub.className = "fleet-sub";
+  sub.textContent = [f.subtitle, f.board_name || f.display_name].filter(Boolean).join(" · ");
+  main.append(nm, sub);
+
+  const cell = (cls, label, text, extra) => {
+    const c = document.createElement("div");
+    c.className = `fleet-cell ${cls}`;
+    const l = document.createElement("span");
+    l.className = "fleet-cell-l";
+    l.textContent = label;
+    const v = document.createElement("span");
+    v.className = "fleet-cell-v";
+    v.textContent = text;
+    c.append(l, v);
+    if (extra) c.appendChild(extra);
+    return c;
+  };
+
+  const seen = cell("c-seen", "Checked in", f.last_seen_at ? fleetAgo(f.last_seen_at) : "Never");
+  if (f.last_seen_at && !online) seen.classList.add("warn");
+  const batt = cell("c-batt", "Battery", f.battery_pct != null ? `${f.battery_pct}%` : "—", h.history?.length ? createBatterySparkline(h.history) : null);
+  if (lowBatt) batt.classList.add("warn");
+  const ww = wifiWord(h.rssi);
+  const wifi = cell("c-wifi", "Wi-Fi", ww || "—");
+  if (ww === "Weak") wifi.classList.add("warn");
+  if (h.rssi != null) wifi.title = `${h.rssi} dBm`;
+  const fwTxt = f.firmware_version ? `v${f.firmware_version}` : "—";
+  const fw = cell("c-fw", "Firmware", fwTxt);
+  if (f.firmware_version && latestFw && f.firmware_version !== latestFw) {
+    fw.querySelector(".fleet-cell-v").textContent = `${fwTxt} → v${latestFw}`;
+    fw.title = "Updates itself at the next check-in";
+  }
+  const mem = cell("c-mem", "People", String(f.member_count || 0));
+
+  const menu = rowMenu(
+    [
+      f.adoptable
+        ? { label: "Copy claim code", run: async () => { await navigator.clipboard?.writeText(f.adoption_code); toast(`Copied claim code ${f.adoption_code}`); } }
+        : { label: "Make claimable", run: () => fleetSetAdoptable(f, true) },
+      ...(f.adoptable ? [{ label: "Stop claim code", run: () => fleetSetAdoptable(f, false) }] : []),
+      { label: f.is_nsfw ? "Unmark 18+" : "Mark as 18+", run: () => fleetToggleNsfw(f) },
+    ],
+    `More options for ${f.name}`,
+  );
+  // Phones: one quiet summary line instead of columns.
+  const meta = document.createElement("div");
+  meta.className = "fleet-meta";
+  const bits = [f.last_seen_at ? `Checked in ${fleetAgo(f.last_seen_at)}` : "Not set up yet"];
+  if (f.battery_pct != null) bits.push(`${f.battery_pct}%`);
+  if (ww) bits.push(`Wi-Fi ${ww.toLowerCase()}`);
+  if (f.firmware_version) bits.push(fw.querySelector(".fleet-cell-v").textContent);
+  meta.textContent = bits.join(" · ");
+  if ((f.last_seen_at && !online) || lowBatt || ww === "Weak") meta.classList.add("warn");
+  row.append(dot, main, seen, batt, wifi, fw, mem, menu, meta);
+  return row;
 }
 
 function renderAdminFleet(frames) {
-  const tbody = $("#adminFleetBody");
-  tbody.innerHTML = "";
+  const list = $("#adminFleetBody");
+  list.textContent = "";
   const q = ($("#adminFleetSearch")?.value || "").trim().toLowerCase();
-  const statusFilter = $("#adminFleetStatusFilter")?.value || "all";
-  const nowMs = Date.now();
-  const isOnline = (f) => {
-    if (!f.last_seen_at) return false;
-    const maxSecs = Math.max((f.refresh_hours || 24) * 3600 * 2, 36 * 3600);
-    return (nowMs - new Date(f.last_seen_at).getTime()) / 1000 <= maxSecs;
-  };
-
-  const filtered = (frames || []).filter((f) => {
-    if (statusFilter === "online" && !isOnline(f)) return false;
-    if (statusFilter === "low_battery" && !(f.battery_pct != null && f.battery_pct <= 20)) return false;
-    if (statusFilter === "adoptable" && !f.adoptable) return false;
-    if (statusFilter === "unpaired" && Boolean(f.last_seen_at)) return false;
-    if (statusFilter === "nsfw" && !f.is_nsfw) return false;
+  const test = (FLEET_FILTERS.find(([k]) => k === fleetUi.filter) || FLEET_FILTERS[0])[2];
+  const all = frames || [];
+  const filtered = all.filter((f) => {
+    if (!test(f)) return false;
     if (q) {
       const hay = `${f.name} ${f.subtitle || ""} ${f.slug || ""} ${f.display_name || ""} ${f.adoption_code || ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   });
-
+  // Problems first, then by name.
+  const rank = (f) => (!f.last_seen_at ? 2 : !fleetIsOnline(f) || (f.battery_pct != null && f.battery_pct <= 20) ? 0 : 1);
+  filtered.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
   const countEl = $("#adminFleetCount");
-  if (countEl) {
-    countEl.textContent =
-      filtered.length === (frames || []).length
-        ? `${filtered.length} frame${filtered.length === 1 ? "" : "s"}`
-        : `${filtered.length} of ${(frames || []).length} frames`;
-  }
-
+  if (countEl) countEl.textContent = filtered.length === all.length ? `${all.length} frame${all.length === 1 ? "" : "s"}` : `${filtered.length} of ${all.length}`;
   if (!filtered.length) {
-    const tr = document.createElement("tr");
-    const td = document.createElement("td");
-    td.colSpan = 5;
-    td.className = "field-hint";
-    td.style.padding = "16px";
-    td.textContent = "No frames match this filter.";
-    tr.appendChild(td);
-    tbody.appendChild(tr);
+    const p = document.createElement("p");
+    p.className = "fleet-empty";
+    p.textContent = q ? `No frames match "${$("#adminFleetSearch").value.trim()}".` : "No frames here.";
+    list.appendChild(p);
     return;
   }
-
-  for (const f of filtered) {
-    const tr = document.createElement("tr");
-    const batt = f.battery_pct != null ? `${f.battery_pct}%` : "—";
-    const fw = f.firmware_version ? `v${f.firmware_version}` : "Unreported";
-    tr.innerHTML = `
-      <td class="cell-primary"><strong></strong>${f.is_nsfw ? ` <span class="nsfw-badge" style="margin-left:5px;">18+ NSFW</span>` : ""}<div class="field-hint" style="margin:2px 0 0"><span class="f-meta"></span> · <button type="button" class="link-btn f-nsfw-btn" style="padding:0;font-size:11.5px;"></button></div></td>
-      <td class="f-batt" data-label="Battery"></td>
-      <td data-label="Sync & Firmware"><div class="cell-val-stack"><span class="f-seen"></span><div class="field-hint f-fw" style="margin:2px 0 0"></div></div></td>
-      <td class="f-mems" data-label="Members"></td>
-      <td class="adopt-cell" data-label="Adoption"></td>
-    `;
-    tr.querySelector("strong").textContent = f.name;
-    const subParts = [];
-    if (f.subtitle) subParts.push(f.subtitle);
-    subParts.push(f.display_name || '7.3" Spectra 6');
-    if (f.board_name) subParts.push(f.board_name);
-    tr.querySelector(".f-meta").textContent = subParts.join(" · ");
-    tr.querySelector(".f-nsfw-btn").textContent = f.is_nsfw ? "Remove NSFW tag" : "Tag NSFW";
-    tr.querySelector(".f-batt").textContent = batt;
-    tr.querySelector(".f-seen").textContent = fmtRelative(f.last_seen_at);
-    tr.querySelector(".f-fw").textContent = `${fw} · ${f.firmware_channel || "stable"}`;
-    tr.querySelector(".f-mems").textContent = String(f.member_count || 0);
-    tr.querySelector(".f-nsfw-btn").addEventListener("click", async () => {
-      await api(`/api/frames/${f.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ is_nsfw: !f.is_nsfw }),
-      });
-      toast(`${f.name} ${!f.is_nsfw ? "tagged NSFW (18+)" : "NSFW tag removed"}`);
-      await refreshAdminConsole();
-      await loadFrames(true);
-    });
-    const cell = tr.querySelector(".adopt-cell");
-    if (f.adoptable && f.adoption_code) {
-      const pill = document.createElement("span");
-      pill.className = "claim-code-pill";
-      pill.textContent = f.adoption_code;
-      pill.title = "Click to copy claim code";
-      pill.addEventListener("click", () => {
-        navigator.clipboard.writeText(f.adoption_code);
-        toast(`Copied claim code ${f.adoption_code}`);
-      });
-      const cancelBtn = document.createElement("button");
-      cancelBtn.type = "button";
-      cancelBtn.className = "link-btn";
-      cancelBtn.style.marginLeft = "8px";
-      cancelBtn.textContent = "Disable";
-      cancelBtn.addEventListener("click", async () => {
-        await api(`/api/admin/frames/${f.id}/adoptable`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ adoptable: false }),
-        });
-        await refreshAdminConsole();
-        await loadFrames(true);
-      });
-      cell.append(pill, cancelBtn);
-    } else {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "btn-secondary btn-sm";
-      btn.textContent = "Make Adoptable";
-      btn.addEventListener("click", async () => {
-        const res = await api(`/api/admin/frames/${f.id}/adoptable`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ adoptable: true, regenerate: true }),
-        });
-        toast(`Adoption code: ${res.frame.adoption_code}`);
-        await refreshAdminConsole();
-        await loadFrames(true);
-      });
-      cell.appendChild(btn);
-    }
-    tbody.appendChild(tr);
+  const head = document.createElement("div");
+  head.className = "fleet-row fleet-head";
+  head.setAttribute("aria-hidden", "true");
+  for (const t of ["", "Frame", "Checked in", "Battery", "Wi-Fi", "Firmware", "People", ""]) {
+    const c = document.createElement("span");
+    c.textContent = t;
+    head.appendChild(c);
   }
+  list.appendChild(head);
+  const latest = state.adminData?.stats?.latest_firmware;
+  for (const f of filtered) list.appendChild(fleetRow(f, latest));
+}
+
+async function loadFleetHealth() {
+  try {
+    const data = await api("/api/admin/metrics");
+    latestMetricsData = data;
+    fleetUi.health = Object.fromEntries((data.db?.frame_health || []).map((h) => [h.id, h]));
+    // Don't yank an open ⋯ menu out from under someone.
+    if (state.adminData && !$("#adminFleetBody .row-menu-list:not(.hidden)")) renderAdminFleet(state.adminData.frames || []);
+  } catch (_) {}
 }
 
 function renderAdminUsers(users, frames, circles = []) {
@@ -5563,15 +5587,20 @@ function bindEvents() {
   $("#adminFleetSearch")?.addEventListener("input", () => {
     if (state.adminData) renderAdminFleet(state.adminData.frames || []);
   });
-  $("#adminFleetStatusFilter")?.addEventListener("change", () => {
-    if (state.adminData) renderAdminFleet(state.adminData.frames || []);
-  });
   $("#adminUserSearch")?.addEventListener("input", () => {
     if (state.adminData) renderAdminUsers(state.adminData.users || [], state.adminData.frames || [], state.adminData.circles || []);
   });
   $("#adminUserCircleFilter")?.addEventListener("change", () => {
     if (state.adminData) renderAdminUsers(state.adminData.users || [], state.adminData.frames || [], state.adminData.circles || []);
   });
+  // Tapping Home or a frame in the sidebar leaves the admin page.
+  $("#sidebar")?.addEventListener(
+    "click",
+    (e) => {
+      if (e.target.closest("#navHomeBtn, .frame-nav-item") && !$("#adminModal").classList.contains("hidden")) closeModal("adminModal");
+    },
+    true,
+  );
   $$("[data-admin-group]").forEach((btn) => {
     btn.addEventListener("click", () => setAdminTab(adminLastTab[btn.dataset.adminGroup]));
   });

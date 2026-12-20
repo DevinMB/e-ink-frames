@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=44" />
+  <link rel="stylesheet" href="/static/styles.css?v=45" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -1166,30 +1166,6 @@
             </div>
           </div>
 
-          <div class="obs-card">
-            <div class="obs-card-head">
-              <div>
-                <h3>Frame health</h3>
-                <p class="obs-card-sub">Battery trend, Wi-Fi signal, and firmware for every frame</p>
-              </div>
-              <span class="obs-meta-pill" id="obsSamplesPill">0 samples</span>
-            </div>
-            <div class="admin-table-wrap mobile-cards-wrap">
-              <table class="admin-table obs-table mobile-cards">
-                <thead>
-                  <tr>
-                    <th>Frame</th>
-                    <th>Status</th>
-                    <th>Battery</th>
-                    <th>Wi-Fi signal</th>
-                    <th>Firmware &amp; photos saved</th>
-                  </tr>
-                </thead>
-                <tbody id="obsFrameHealthBody"></tbody>
-              </table>
-            </div>
-          </div>
-
           <div class="obs-charts-grid">
             <div class="obs-card">
               <div class="obs-card-head">
@@ -1227,33 +1203,13 @@
         </section>
 
         <section id="adminTabFleet" class="admin-panel">
-          <div class="admin-kpis" id="adminKpis"></div>
-          <div class="admin-filter-bar">
+          <div class="fleet-filters" id="adminKpis" role="group" aria-label="Filter frames"></div>
+          <div class="fleet-toolbar">
             <input type="search" id="adminFleetSearch" class="admin-filter-input" placeholder="Search frames" aria-label="Search frames by name, location, or claim code" />
-            <select id="adminFleetStatusFilter" class="admin-filter-select" aria-label="Filter frames by status">
-              <option value="all">All statuses</option>
-              <option value="online">Online</option>
-              <option value="low_battery">Low battery</option>
-              <option value="adoptable">Adoptable</option>
-              <option value="unpaired">Unpaired</option>
-              <option value="nsfw">Marked 18+</option>
-            </select>
             <span class="admin-filter-count" id="adminFleetCount"></span>
           </div>
-          <div class="admin-table-wrap mobile-cards-wrap">
-            <table class="admin-table mobile-cards">
-              <thead>
-                <tr>
-                  <th>Frame</th>
-                  <th>Battery</th>
-                  <th>Last check-in</th>
-                  <th>Members</th>
-                  <th>Claim code</th>
-                </tr>
-              </thead>
-              <tbody id="adminFleetBody"></tbody>
-            </table>
-          </div>
+          <div class="fleet-list" id="adminFleetBody"></div>
+          <p class="fleet-foot" id="adminFleetFoot"></p>
         </section>
 
         <section id="adminTabUsers" class="admin-panel hidden">
@@ -1410,6 +1366,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=44"></script>
+  <script src="/static/app.js?v=45"></script>
 </body>
 </html>
