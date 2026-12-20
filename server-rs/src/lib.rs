@@ -1967,6 +1967,23 @@ pub async fn run_self_tests() -> Result<(), String> {
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN, "Direct /media access to NSFW photo must return 403");
+        // Odd spellings of the same path must not slip past the sensitive check.
+        for variant in [
+            format!("/media/{}/{}_eink.png/", frame.slug, pid),
+            format!("/media/{}//{}_eink.png", frame.slug, pid),
+            format!("/media/{}/./{}_eink.png", frame.slug, pid),
+        ] {
+            let (st, _, _) = send(
+                &app,
+                Request::builder()
+                    .uri(&variant)
+                    .header(header::COOKIE, &buddy2_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_ne!(st, StatusCode::OK, "{variant} must not serve a sensitive photo");
+        }
 
         // Buddy1 explicitly enables can_view_sensitive=true for Buddy2 -> now Buddy2 CAN view it!
         let (st, _, _) = send(

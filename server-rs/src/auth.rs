@@ -92,13 +92,21 @@ pub fn verify_payload(cfg: &AppConfig, token: &str) -> Option<Value> {
 }
 
 pub fn create_session_cookie(cfg: &AppConfig, uid: &str) -> String {
-    sign_payload(
-        cfg,
-        &json!({
-            "uid": uid,
-            "exp": now_unix() + SESSION_TTL_SECS
-        }),
-    )
+    let mut claims = json!({
+        "uid": uid,
+        "exp": now_unix() + SESSION_TTL_SECS
+    });
+    if uid == "local-admin" {
+        claims["pwv"] = json!(admin_password_tag(cfg));
+    }
+    sign_payload(cfg, &claims)
+}
+
+/// Fingerprint of the current admin password. Password sessions carry it, so changing
+/// ADMIN_PASSWORD signs out every existing password session.
+fn admin_password_tag(cfg: &AppConfig) -> String {
+    let full = crypto::hmac_sha256_hex(&cfg.auth_secret(), format!("admin-password:{}", cfg.admin_password()).as_bytes());
+    full[..16].to_string()
 }
 
 pub fn format_cookie(name: &str, value: &str, max_age: i64, secure: bool) -> String {
@@ -259,7 +267,9 @@ pub fn resolve_user(
     let uid = data.get("uid").and_then(|v| v.as_str()).unwrap_or("");
 
     if uid.is_empty() || uid == "local-admin" {
-        return if !cfg.admin_password().is_empty() {
+        let pwv = data.get("pwv").and_then(|v| v.as_str()).unwrap_or("");
+        let current = admin_password_tag(cfg);
+        return if !cfg.admin_password().is_empty() && crypto::constant_time_eq(pwv.as_bytes(), current.as_bytes()) {
             Some(SessionUser::local_admin())
         } else {
             None
@@ -366,4 +376,33 @@ pub fn require_social_or_frame_access(
         return Ok("friend".to_string());
     }
     Err((StatusCode::FORBIDDEN, "Access denied for this frame".to_string()))
+}
+
+#[cfg(test)]
+mod admin_session_tests {
+    use super::*;
+
+    #[test]
+    fn changing_the_admin_password_signs_out_password_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::for_test(tmp.path().to_path_buf(), tmp.path().into(), tmp.path().into());
+        cfg.admin_password_override = Some("first-password-123".into());
+        let database = db::Database::open(&cfg).unwrap();
+        let cookie = |c: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::COOKIE, format!("{SESSION_COOKIE}={c}").parse().unwrap());
+            h
+        };
+        let tok = create_session_cookie(&cfg, "local-admin");
+        assert!(resolve_user(&cookie(&tok), &cfg, &database).is_some_and(|u| u.is_admin()));
+
+        // An old-style token without the password fingerprint no longer works.
+        let legacy = sign_payload(&cfg, &json!({ "uid": "local-admin", "exp": now_unix() + 60 }));
+        assert!(resolve_user(&cookie(&legacy), &cfg, &database).is_none());
+
+        cfg.admin_password_override = Some("second-password-456".into());
+        assert!(resolve_user(&cookie(&tok), &cfg, &database).is_none(), "old password's session is dead");
+        let fresh = create_session_cookie(&cfg, "local-admin");
+        assert!(resolve_user(&cookie(&fresh), &cfg, &database).is_some());
+    }
 }

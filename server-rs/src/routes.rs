@@ -67,6 +67,11 @@ fn safe_join(base: &StdPath, rel: &str) -> Result<PathBuf, ApiError> {
     Ok(canon_target)
 }
 
+/// Every segment non-empty and not "." or "..": the one spelling a stored media path has.
+fn is_canonical_media_path(rel: &str) -> bool {
+    !rel.is_empty() && rel.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
 fn safe_unlink(media_dir: &StdPath, rel: &str) {
     if let Ok(path) = safe_join(media_dir, rel) {
         let _ = fs::remove_file(path);
@@ -778,6 +783,12 @@ pub async fn serve_media(
     Path(rel_path): Path<String>,
 ) -> Result<Response, ApiError> {
     let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    // Only the exact stored form ("slug/file.ext") is served. Variants like "slug//file",
+    // "slug/./file" or a trailing "/" would open the same file but slip past the
+    // sensitive-photo lookup below, which matches the stored path exactly.
+    if !is_canonical_media_path(&rel_path) {
+        return Err(err(StatusCode::NOT_FOUND, "Media not found"));
+    }
     let slug = rel_path.split('/').next().unwrap_or("");
     let frame = state
         .db
