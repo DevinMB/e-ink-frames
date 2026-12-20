@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=46" />
+  <link rel="stylesheet" href="/static/styles.css?v=47" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -1212,71 +1212,100 @@
           <p class="fleet-foot" id="adminFleetFoot"></p>
         </section>
 
-        <section id="adminTabUsers" class="admin-panel hidden">
-          <form id="adminInviteForm" class="admin-inline-form">
-            <input type="email" id="inviteEmail" required placeholder="Email address" aria-label="Email address" />
-            <input type="text" id="inviteName" placeholder="Name (optional)" aria-label="Name" />
-            <select id="inviteRole" aria-label="Role">
-              <option value="user">Member</option>
-              <option value="admin">Admin</option>
-            </select>
-            <select id="inviteCircle" aria-label="Circle">
-              <option value="">No Circle yet</option>
-            </select>
-            <button class="btn-primary-pill btn-sm" type="submit">Add person</button>
-          </form>
-          <div class="admin-filter-bar">
-            <input type="search" id="adminUserSearch" class="admin-filter-input" placeholder="Search people" aria-label="Search people by name, email, or frame" />
-            <select id="adminUserCircleFilter" class="admin-filter-select" aria-label="Filter people by circle">
-              <option value="all">All circles</option>
-              <option value="none">No Circle</option>
-            </select>
-            <span class="admin-filter-count" id="adminUsersCount"></span>
+        <div class="invite-panel hidden" id="invitePanel" role="region" aria-labelledby="inviteTitle">
+          <div class="invite-panel-head">
+            <h3 id="inviteTitle">Invite someone</h3>
+            <button class="icon-close" id="inviteCloseBtn" type="button" aria-label="Close">✕</button>
           </div>
-          <div id="adminUsersList" class="admin-users-list"></div>
+          <form id="inviteForm" class="invite-form">
+            <div class="form-group">
+              <label for="invName">Their name</label>
+              <input type="text" id="invName" maxlength="60" required placeholder="e.g. Mom" autocomplete="off" />
+            </div>
+            <div class="form-group">
+              <span class="form-label" id="invCircleLbl">Circle</span>
+              <div class="chip-choice" id="invCircleChips" role="radiogroup" aria-labelledby="invCircleLbl"></div>
+              <p class="field-hint">They can only find and friend people in the same circle.</p>
+            </div>
+            <div class="form-group">
+              <label for="invFrame">Give them a frame <span class="opt">(optional)</span></label>
+              <select id="invFrame"></select>
+            </div>
+            <div class="form-group">
+              <span class="form-label" id="invHowLbl">How should they get in?</span>
+              <div class="segmented inv-how" role="radiogroup" aria-labelledby="invHowLbl">
+                <button class="seg-btn active" type="button" role="radio" aria-checked="true" data-how="link">Send them a link</button>
+                <button class="seg-btn" type="button" role="radio" aria-checked="false" data-how="email">Add their Google email</button>
+              </div>
+            </div>
+            <div class="form-group hidden" id="invEmailGroup">
+              <label for="invEmail">Their Google email</label>
+              <input type="email" id="invEmail" placeholder="name@gmail.com" autocomplete="off" />
+              <p class="field-hint">They just sign in with Google at this site. No link needed.</p>
+            </div>
+            <details class="inv-more" id="invLinkOptions">
+              <summary>Link options</summary>
+              <div class="inv-more-grid">
+                <label>Who can use it
+                  <select id="invUses">
+                    <option value="1">Just them</option>
+                    <option value="2">Up to 2 people</option>
+                    <option value="5">Up to 5 people</option>
+                    <option value="10">Up to 10 people</option>
+                  </select>
+                </label>
+                <label>Expires
+                  <select id="invExpires">
+                    <option value="7">In 7 days</option>
+                    <option value="30">In 30 days</option>
+                    <option value="0">Never</option>
+                  </select>
+                </label>
+              </div>
+              <label class="checkbox-inline"><input type="checkbox" id="invSocial" checked /> <span>Let them use friends, notes, and photo sharing</span></label>
+            </details>
+            <div class="invite-actions">
+              <button class="btn-ghost btn-sm" id="inviteCancelBtn" type="button">Cancel</button>
+              <button class="btn-primary-pill btn-sm" id="invSubmitBtn" type="submit">Create invite link</button>
+            </div>
+          </form>
+          <div class="invite-result hidden" id="inviteResult" aria-live="polite">
+            <p class="invite-result-msg" id="inviteResultMsg"></p>
+            <div class="invite-result-row hidden" id="inviteResultLinkRow">
+              <input type="text" id="inviteResultUrl" readonly aria-label="Invite link" />
+              <button class="btn-primary-pill btn-sm" id="inviteResultCopyBtn" type="button">Copy</button>
+            </div>
+            <button class="link-btn" id="inviteAnotherBtn" type="button">Invite someone else</button>
+          </div>
+        </div>
+
+        <section id="adminTabUsers" class="admin-panel hidden">
+          <div class="people-toolbar">
+            <input type="search" id="adminUserSearch" class="admin-filter-input" placeholder="Search people" aria-label="Search people by name, email, or frame" />
+            <button class="btn-primary-pill btn-sm" data-open-invite type="button">+ Invite someone</button>
+          </div>
+          <div class="fleet-filters" id="adminUserCircleChips" role="group" aria-label="Filter people by circle"></div>
+          <div id="adminUsersList" class="pa-list"></div>
+          <p class="fleet-foot" id="adminUsersCount"></p>
         </section>
 
         <section id="adminTabInvites" class="admin-panel hidden">
-          <p class="field-hint" style="margin-top:0;">
-            FrameHub is invite-only. Make a link, send it to someone, and when they sign in with Google they're put in the circle you chose, with the frame you picked (if any).
-          </p>
-          <form id="adminInviteLinkForm" class="admin-inline-form">
-            <input type="text" id="invLinkLabel" required maxlength="60" placeholder="Who is it for? (e.g. Mom &amp; Dad)" aria-label="Who the link is for" />
-            <select id="invLinkCircle" aria-label="Circle">
-              <option value="">No Circle</option>
-            </select>
-            <select id="invLinkFrame" aria-label="Frame">
-              <option value="">No frame (they can claim one)</option>
-            </select>
-            <select id="invLinkUses" aria-label="How many people can use it">
-              <option value="1">For 1 person</option>
-              <option value="2">For 2 people</option>
-              <option value="5">For up to 5</option>
-              <option value="10">For up to 10</option>
-            </select>
-            <select id="invLinkExpires" aria-label="Expires">
-              <option value="7">Expires in 7 days</option>
-              <option value="30">Expires in 30 days</option>
-              <option value="0">Never expires</option>
-            </select>
-            <label class="social-toggle-chip" style="padding:7px 11px;">
-              <input type="checkbox" id="invLinkSocial" checked />
-              <span>Friends features</span>
-            </label>
-            <button class="btn-primary-pill btn-sm" type="submit">Make link</button>
-          </form>
-          <div id="adminInvitesList" class="admin-users-list"></div>
+          <div class="people-toolbar">
+            <p class="field-hint" style="margin:0;flex:1;">FrameHub is invite-only. Each link puts the person in the circle you chose, with the frame you picked (if any).</p>
+            <button class="btn-primary-pill btn-sm" data-open-invite type="button">+ Invite someone</button>
+          </div>
+          <div id="adminInvitesList" class="pa-list"></div>
         </section>
 
         <section id="adminTabCircles" class="admin-panel hidden">
           <p class="field-hint" style="margin-top:0;">
             Circles keep groups apart. People can only find each other, become friends, or leave notes if they're in the same circle, so <strong>Family</strong> and <strong>Friends</strong> never mix unless someone is in both.
           </p>
-          <form id="adminCircleForm" class="admin-inline-form">
-            <input type="text" id="circleNameInput" required maxlength="40" placeholder="New circle name (e.g. Road Trip Crew)" />
+          <form id="adminCircleForm" class="people-toolbar">
+            <input type="text" id="circleNameInput" class="admin-filter-input" required maxlength="40" placeholder="New circle name (e.g. Road Trip Crew)" aria-label="New circle name" />
             <button class="btn-primary-pill btn-sm" type="submit">Create circle</button>
           </form>
-          <div id="adminCirclesList" class="admin-users-list"></div>
+          <div id="adminCirclesList" class="pa-list"></div>
         </section>
 
         <section id="adminTabWifi" class="admin-panel hidden">
@@ -1367,6 +1396,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=46"></script>
+  <script src="/static/app.js?v=47"></script>
 </body>
 </html>

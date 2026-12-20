@@ -4110,6 +4110,7 @@ function setAdminTab(tab) {
     b.setAttribute("aria-selected", on ? "true" : "false");
   });
   $$("[data-admin-subnav]").forEach((n) => n.classList.toggle("hidden", n.dataset.adminSubnav !== group));
+  if (group !== "people") closeInvitePanel();
   $$("[data-admin-tab]").forEach((b) => b.classList.toggle("active", b.dataset.adminTab === tab));
   $("#adminModal").scrollTop = 0;
   $("#adminTabFleet").classList.toggle("hidden", tab !== "fleet");
@@ -4755,7 +4756,7 @@ async function refreshAdminConsole() {
     renderAdminFleet(data.frames);
     loadFleetHealth();
     renderAdminUsers(data.users, data.frames, data.circles || []);
-    renderAdminInvites(data.invites || [], data.circles || [], data.frames || []);
+    renderAdminInvites(data.invites || []);
     renderAdminCircles(data.circles || []);
     renderAdminPresets(data.wifi_presets);
   } catch (err) {
@@ -4979,325 +4980,520 @@ async function loadFleetHealth() {
   } catch (_) {}
 }
 
+// ---------- Admin: People ----------
+const peopleUi = { circle: "all", open: null, inviteHow: "link", inviteCircle: "" };
+
+function adminApi(url, method, body) {
+  return api(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+}
+
+function lastSeenText(u) {
+  if (!u.is_active) return "Account turned off";
+  if (!u.last_login_at && !u.google_sub) return "Hasn't signed in yet";
+  return u.last_login_at ? `Last signed in ${fmtRelative(u.last_login_at).replace(/^Synced /, "")}` : "Signed in";
+}
+
+function chip(label, on, onClick, extraCls = "") {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = `toggle-chip${on ? " on" : ""} ${extraCls}`.trim();
+  b.setAttribute("aria-pressed", on ? "true" : "false");
+  b.textContent = label;
+  b.addEventListener("click", onClick);
+  return b;
+}
+
 function renderAdminUsers(users, frames, circles = []) {
   const wrap = $("#adminUsersList");
-  wrap.innerHTML = "";
+  wrap.textContent = "";
 
-  // Populate Circle filter dropdown (preserving selection)
-  const cfSel = $("#adminUserCircleFilter");
-  if (cfSel) {
-    const prev = cfSel.value || "all";
-    cfSel.innerHTML = `<option value="all">All Circles</option><option value="none">No Circle</option>`;
-    for (const c of circles) {
-      const o = document.createElement("option");
-      o.value = c.id;
-      o.textContent = c.name;
-      cfSel.appendChild(o);
-    }
-    if (Array.from(cfSel.options).some((o) => o.value === prev)) cfSel.value = prev;
-  }
-
-  if (!users.length) {
-    if ($("#adminUsersCount")) $("#adminUsersCount").textContent = "0 users";
-    wrap.innerHTML = `<p class="field-hint">No Google SSO users yet. Pre-invite a Gmail above or have family sign in with Google and adopt a frame.</p>`;
-    return;
+  // Circle filter chips
+  const chipsEl = $("#adminUserCircleChips");
+  chipsEl.textContent = "";
+  const counts = { all: users.length, none: users.filter((u) => !(u.circles || []).length).length };
+  for (const c of circles) counts[c.id] = users.filter((u) => (u.circles || []).some((x) => x.id === c.id)).length;
+  const opts = [["all", "Everyone"], ...circles.map((c) => [c.id, c.name]), ["none", "No circle"]];
+  for (const [key, label] of opts) {
+    if (key === "none" && !counts.none) continue;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `fleet-filter${peopleUi.circle === key ? " active" : ""}`;
+    b.setAttribute("aria-pressed", peopleUi.circle === key ? "true" : "false");
+    const n = document.createElement("span");
+    n.className = "fleet-filter-n";
+    n.textContent = String(counts[key] || 0);
+    b.append(document.createTextNode(label + " "), n);
+    b.addEventListener("click", () => {
+      peopleUi.circle = key;
+      renderAdminUsers(users, frames, circles);
+    });
+    chipsEl.appendChild(b);
   }
 
   const q = ($("#adminUserSearch")?.value || "").trim().toLowerCase();
-  const circleFilter = cfSel?.value || "all";
-
   const filtered = users.filter((u) => {
-    const uCircles = u.circles || [];
-    if (circleFilter === "none" && uCircles.length > 0) return false;
-    if (circleFilter !== "all" && circleFilter !== "none" && !uCircles.some((c) => c.id === circleFilter)) {
-      return false;
-    }
+    const uc = u.circles || [];
+    if (peopleUi.circle === "none" && uc.length) return false;
+    if (!["all", "none"].includes(peopleUi.circle) && !uc.some((c) => c.id === peopleUi.circle)) return false;
     if (q) {
-      const frameNames = (u.frames || []).map((m) => m.frame_name).join(" ");
-      const hay = `${u.name || ""} ${u.email || ""} ${frameNames}`.toLowerCase();
+      const hay = `${u.name || ""} ${u.email || ""} ${(u.frames || []).map((m) => m.frame_name).join(" ")}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   });
-
-  const countEl = $("#adminUsersCount");
-  if (countEl) {
-    countEl.textContent =
-      filtered.length === users.length
-        ? `${filtered.length} user${filtered.length === 1 ? "" : "s"}`
-        : `${filtered.length} of ${users.length} users`;
-  }
-
+  $("#adminUsersCount").textContent = filtered.length === users.length ? `${users.length} ${users.length === 1 ? "person" : "people"}` : `${filtered.length} of ${users.length} people`;
   if (!filtered.length) {
-    wrap.innerHTML = `<p class="field-hint">No users match this filter.</p>`;
+    const p = document.createElement("p");
+    p.className = "fleet-empty";
+    p.textContent = users.length ? "No one matches." : "No one here yet. Invite someone to get started.";
+    wrap.appendChild(p);
     return;
   }
+  for (const u of filtered) wrap.appendChild(personAdminRow(u, frames, circles));
+}
 
-  for (const u of filtered) {
-    const card = document.createElement("div");
-    card.className = "admin-user-card";
-    const assigned = new Map((u.frames || []).map((m) => [m.frame_id, m.role]));
-    const userCircleIds = new Set((u.circles || []).map((c) => c.id));
-    card.innerHTML = `
-      <div class="admin-user-top">
-        <div>
-          <strong class="u-name"></strong> <span class="field-hint u-email" style="margin:0"></span>
-        </div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <label class="social-toggle-chip" title="Allow Friends & Board Notes social features">
-            <input type="checkbox" class="u-social-toggle" ${u.social_enabled !== false ? "checked" : ""} />
-            <span>Social</span>
-          </label>
-          <select class="u-role-sel">
-            <option value="user" ${u.role === "user" ? "selected" : ""}>Member</option>
-            <option value="admin" ${u.role === "admin" ? "selected" : ""}>Admin</option>
-          </select>
-          <button type="button" class="btn-secondary btn-sm u-toggle-active">${u.is_active ? "Disable" : "Re-enable"}</button>
-        </div>
-      </div>
-      <div class="circle-pills"></div>
-      <div class="admin-frame-matrix"></div>
-    `;
-    card.querySelector(".u-name").textContent = u.name || u.email;
-    card.querySelector(".u-email").textContent = `${u.email}${u.is_active ? "" : " (disabled)"}`;
-    card.querySelector(".u-social-toggle").addEventListener("change", async (e) => {
-      await api(`/api/admin/users/${u.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ social_enabled: e.target.checked }),
-      });
-      toast(`Social ${e.target.checked ? "enabled" : "disabled"} for ${u.email}`);
-      await refreshAdminConsole();
-    });
-    card.querySelector(".u-role-sel").addEventListener("change", async (e) => {
-      await api(`/api/admin/users/${u.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ role: e.target.value }),
-      });
-      toast(`Updated role for ${u.email}`);
-      await refreshAdminConsole();
-    });
-    card.querySelector(".u-toggle-active").addEventListener("click", async () => {
-      await api(`/api/admin/users/${u.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ is_active: !u.is_active }),
-      });
-      await refreshAdminConsole();
-    });
+function personAdminRow(u, frames, circles) {
+  const item = document.createElement("div");
+  item.className = `pa-item${peopleUi.open === u.id ? " open" : ""}${u.is_active ? "" : " off"}`;
+  const head = document.createElement("button");
+  head.type = "button";
+  head.className = "pa-row";
+  head.setAttribute("aria-expanded", peopleUi.open === u.id ? "true" : "false");
+  const av = makeAvatarEl(u.name, u.email, u.avatar_url);
+  av.classList.add("pa-avatar");
+  const main = document.createElement("span");
+  main.className = "pa-main";
+  const nm = document.createElement("span");
+  nm.className = "pa-name";
+  nm.textContent = u.name || u.email;
+  if (u.role === "admin") {
+    const t = document.createElement("span");
+    t.className = "pa-tag";
+    t.textContent = "Admin";
+    nm.appendChild(t);
+  }
+  if (!u.is_active) {
+    const t = document.createElement("span");
+    t.className = "pa-tag off";
+    t.textContent = "Off";
+    nm.appendChild(t);
+  }
+  const sub = document.createElement("span");
+  sub.className = "pa-sub";
+  const nFrames = (u.frames || []).length;
+  sub.textContent = [(u.circles || []).map((c) => c.name).join(", ") || "No circle", nFrames ? `${nFrames} frame${nFrames === 1 ? "" : "s"}` : null, lastSeenText(u)].filter(Boolean).join(" · ");
+  main.append(nm, sub);
+  const chev = document.createElement("span");
+  chev.className = "pa-chev";
+  chev.setAttribute("aria-hidden", "true");
+  chev.textContent = "›";
+  head.append(av, main, chev);
+  head.addEventListener("click", () => {
+    peopleUi.open = peopleUi.open === u.id ? null : u.id;
+    const d = state.adminData || {};
+    renderAdminUsers(d.users || [], d.frames || [], d.circles || []);
+  });
+  item.appendChild(head);
+  if (peopleUi.open === u.id) item.appendChild(personAdminDetail(u, frames, circles));
+  return item;
+}
 
-    const circleBox = card.querySelector(".circle-pills");
-    if (circles.length) {
-      const lbl = document.createElement("span");
-      lbl.className = "field-hint";
-      lbl.style.margin = "0 4px 0 0";
-      lbl.textContent = "Circles:";
-      circleBox.appendChild(lbl);
-      for (const c of circles) {
-        const pill = document.createElement("label");
-        pill.className = "circle-pill-check";
-        const cb = document.createElement("input");
-        cb.type = "checkbox";
-        cb.checked = userCircleIds.has(c.id);
-        cb.addEventListener("change", async () => {
-          if (cb.checked) userCircleIds.add(c.id);
-          else userCircleIds.delete(c.id);
-          await api(`/api/admin/users/${u.id}/circles`, {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ circle_ids: Array.from(userCircleIds) }),
-          });
-          toast(`Updated circles for ${u.email}`);
-        });
-        const sp = document.createElement("span");
-        sp.textContent = c.name;
-        pill.append(cb, sp);
-        circleBox.appendChild(pill);
-      }
+function personAdminDetail(u, frames, circles) {
+  const box = document.createElement("div");
+  box.className = "pa-detail";
+  const first = (u.name || u.email).split(" ")[0];
+  const sec = (title, hint) => {
+    const s = document.createElement("div");
+    s.className = "pa-sec";
+    const h = document.createElement("div");
+    h.className = "pa-sec-h";
+    h.textContent = title;
+    s.appendChild(h);
+    if (hint) {
+      const p = document.createElement("p");
+      p.className = "pa-sec-hint";
+      p.textContent = hint;
+      s.appendChild(p);
     }
+    box.appendChild(s);
+    return s;
+  };
 
-    const matrix = card.querySelector(".admin-frame-matrix");
-    const saveMemberships = async () => {
-      const memberships = Array.from(assigned.entries()).map(([frame_id, role]) => ({ frame_id, role }));
-      await api(`/api/admin/users/${u.id}/frames`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ memberships }),
-      });
-      toast(`Saved frame access for ${u.email}`);
+  const email = document.createElement("p");
+  email.className = "pa-email";
+  email.textContent = u.email;
+  box.appendChild(email);
+
+  // Circles
+  const cs = sec("Circles", "Who they can find and friend.");
+  const cWrap = document.createElement("div");
+  cWrap.className = "chip-row";
+  const ids = new Set((u.circles || []).map((c) => c.id));
+  for (const c of circles) {
+    cWrap.appendChild(chip(c.name, ids.has(c.id), async () => {
+      ids.has(c.id) ? ids.delete(c.id) : ids.add(c.id);
+      try {
+        await adminApi(`/api/admin/users/${u.id}/circles`, "PUT", { circle_ids: [...ids] });
+        toast(`Updated ${first}'s circles`);
+        await refreshAdminConsole();
+      } catch (err) {
+        toast(err.message);
+      }
+    }));
+  }
+  if (!circles.length) cWrap.textContent = "No circles yet.";
+  cs.appendChild(cWrap);
+
+  // Frames
+  const fs = sec("Frames", "Owner: full control. Editor: add photos. Viewer: look only.");
+  const assigned = new Map((u.frames || []).map((m) => [m.frame_id, m.role]));
+  const save = async (msg) => {
+    try {
+      await adminApi(`/api/admin/users/${u.id}/frames`, "PUT", { memberships: [...assigned].map(([frame_id, role]) => ({ frame_id, role })) });
+      toast(msg);
       await refreshAdminConsole();
-    };
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+  for (const f of frames.filter((x) => assigned.has(x.id))) {
+    const r = document.createElement("div");
+    r.className = "pa-frame";
+    const n = document.createElement("span");
+    n.className = "pa-frame-name";
+    n.textContent = f.name;
+    const seg = document.createElement("div");
+    seg.className = "segmented pa-role";
+    seg.setAttribute("role", "radiogroup");
+    seg.setAttribute("aria-label", `${first}'s role on ${f.name}`);
+    for (const [v, t] of [["owner", "Owner"], ["editor", "Editor"], ["viewer", "Viewer"]]) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = `seg-btn${assigned.get(f.id) === v ? " active" : ""}`;
+      b.setAttribute("role", "radio");
+      b.setAttribute("aria-checked", assigned.get(f.id) === v ? "true" : "false");
+      b.textContent = t;
+      b.addEventListener("click", () => {
+        if (assigned.get(f.id) === v) return;
+        assigned.set(f.id, v);
+        save(`${first} is now ${t.toLowerCase()} of ${f.name}`);
+      });
+      seg.appendChild(b);
+    }
+    const x = document.createElement("button");
+    x.type = "button";
+    x.className = "fx-x";
+    x.setAttribute("aria-label", `Take away ${first}'s access to ${f.name}`);
+    x.textContent = "✕";
+    x.addEventListener("click", () => {
+      assigned.delete(f.id);
+      save(`${first} no longer has ${f.name}`);
+    });
+    r.append(n, seg, x);
+    fs.appendChild(r);
+  }
+  const free = frames.filter((x) => !assigned.has(x.id));
+  if (free.length) {
+    const sel = document.createElement("select");
+    sel.className = "pa-grant";
+    sel.setAttribute("aria-label", `Give ${first} a frame`);
+    sel.add(new Option("+ Give them a frame…", ""));
+    for (const f of free) sel.add(new Option(f.name, f.id));
+    sel.addEventListener("change", () => {
+      if (!sel.value) return;
+      const f = free.find((x) => x.id === sel.value);
+      assigned.set(sel.value, "editor");
+      save(`${first} can now add photos to ${f?.name || "the frame"}`);
+    });
+    fs.appendChild(sel);
+  } else if (!assigned.size) {
+    fs.appendChild(Object.assign(document.createElement("p"), { className: "pa-sec-hint", textContent: "No frames yet." }));
+  }
 
-    const assignedFrames = frames.filter((f) => assigned.has(f.id));
-    const unassignedFrames = frames.filter((f) => !assigned.has(f.id));
+  // Friends features
+  const ss = sec("Friends features");
+  const lab = document.createElement("label");
+  lab.className = "checkbox-inline";
+  const cb = document.createElement("input");
+  cb.type = "checkbox";
+  cb.checked = u.social_enabled !== false;
+  cb.addEventListener("change", async () => {
+    try {
+      await adminApi(`/api/admin/users/${u.id}`, "PATCH", { social_enabled: cb.checked });
+      toast(cb.checked ? `${first} can use friends features` : `Friends features are off for ${first}`);
+      await refreshAdminConsole();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  lab.append(cb, Object.assign(document.createElement("span"), { textContent: "Can add friends, leave notes, and send photos to friends' frames" }));
+  ss.appendChild(lab);
 
-    if (!assignedFrames.length) {
-      const emptyTag = document.createElement("span");
-      emptyTag.className = "field-hint";
-      emptyTag.style.margin = "0 4px 0 0";
-      emptyTag.textContent = "No frames assigned";
-      matrix.appendChild(emptyTag);
+  // Danger zone
+  const ds = sec("Account");
+  const acts = document.createElement("div");
+  acts.className = "pa-danger";
+  const isSelf = state.user && state.user.id === u.id;
+  const adminBtn = document.createElement("button");
+  adminBtn.type = "button";
+  adminBtn.className = "btn-secondary btn-sm";
+  adminBtn.textContent = u.role === "admin" ? "Remove admin" : "Make admin";
+  adminBtn.disabled = isSelf;
+  if (isSelf) adminBtn.title = "You can't change your own admin role";
+  adminBtn.addEventListener("click", async () => {
+    const toAdmin = u.role !== "admin";
+    if (toAdmin && !confirm(`Make ${u.name || u.email} an admin? Admins can see and change everything here.`)) return;
+    try {
+      await adminApi(`/api/admin/users/${u.id}`, "PATCH", { role: toAdmin ? "admin" : "user" });
+      toast(toAdmin ? `${first} is now an admin` : `${first} is no longer an admin`);
+      await refreshAdminConsole();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  const offBtn = document.createElement("button");
+  offBtn.type = "button";
+  offBtn.className = u.is_active ? "btn-danger-ghost btn-sm" : "btn-secondary btn-sm";
+  offBtn.textContent = u.is_active ? "Turn off account" : "Turn account back on";
+  offBtn.disabled = isSelf;
+  offBtn.addEventListener("click", async () => {
+    if (u.is_active && !confirm(`Turn off ${u.name || u.email}'s account? They won't be able to sign in until you turn it back on. Nothing is deleted.`)) return;
+    try {
+      await adminApi(`/api/admin/users/${u.id}`, "PATCH", { is_active: !u.is_active });
+      toast(u.is_active ? `${first}'s account is off` : `${first}'s account is back on`);
+      await refreshAdminConsole();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  acts.append(adminBtn, offBtn);
+  ds.appendChild(acts);
+  return box;
+}
+
+// ----- Invite someone (one flow for links and Google emails) -----
+function openInvitePanel() {
+  const panel = $("#invitePanel");
+  const d = state.adminData || {};
+  $("#inviteForm").reset();
+  $("#inviteForm").classList.remove("hidden");
+  $("#inviteResult").classList.add("hidden");
+  peopleUi.inviteHow = "link";
+  peopleUi.inviteCircle = (d.circles || [])[0]?.id || "";
+  const fSel = $("#invFrame");
+  fSel.textContent = "";
+  fSel.add(new Option("No frame (they can claim one later)", ""));
+  for (const f of d.frames || []) fSel.add(new Option(f.name, f.id));
+  renderInviteChoices();
+  panel.classList.remove("hidden");
+  panel.scrollIntoView({ block: "nearest" });
+  if (window.matchMedia("(hover: hover)").matches) $("#invName").focus();
+}
+
+function closeInvitePanel() {
+  $("#invitePanel")?.classList.add("hidden");
+}
+
+function renderInviteChoices() {
+  const d = state.adminData || {};
+  const wrap = $("#invCircleChips");
+  wrap.textContent = "";
+  for (const [id, name] of [...(d.circles || []).map((c) => [c.id, c.name]), ["", "No circle"]]) {
+    const b = chip(name, peopleUi.inviteCircle === id, () => {
+      peopleUi.inviteCircle = id;
+      renderInviteChoices();
+    });
+    b.setAttribute("role", "radio");
+    b.setAttribute("aria-checked", peopleUi.inviteCircle === id ? "true" : "false");
+    wrap.appendChild(b);
+  }
+  const email = peopleUi.inviteHow === "email";
+  $$(".inv-how .seg-btn").forEach((b) => {
+    const on = b.dataset.how === peopleUi.inviteHow;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-checked", on ? "true" : "false");
+  });
+  $("#invEmailGroup").classList.toggle("hidden", !email);
+  $("#invEmail").required = email;
+  $("#invLinkOptions").classList.toggle("hidden", email);
+  $("#invSubmitBtn").textContent = email ? "Add them" : "Create invite link";
+}
+
+async function submitInvite(e) {
+  e.preventDefault();
+  const name = $("#invName").value.trim();
+  const circleIds = peopleUi.inviteCircle ? [peopleUi.inviteCircle] : [];
+  const frameId = $("#invFrame").value || null;
+  const msg = $("#inviteResultMsg");
+  try {
+    if (peopleUi.inviteHow === "email") {
+      await adminApi("/api/admin/users", "POST", {
+        email: $("#invEmail").value.trim(),
+        name,
+        role: "user",
+        circle_ids: circleIds,
+        frame_ids: frameId ? [frameId] : [],
+      });
+      msg.textContent = `${name} is all set. Tell them to open ${location.host} and sign in with Google using ${$("#invEmail").value.trim()}.`;
+      $("#inviteResultLinkRow").classList.add("hidden");
     } else {
-      for (const f of assignedFrames) {
-        const curRole = assigned.get(f.id) || "editor";
-        const pill = document.createElement("div");
-        pill.className = "matrix-pill matrix-pill-assigned";
-        const span = document.createElement("span");
-        span.textContent = f.name;
-        const sel = document.createElement("select");
-        sel.setAttribute("aria-label", `Role on ${f.name}`);
-        sel.innerHTML = `
-          <option value="owner" ${curRole === "owner" ? "selected" : ""}>Owner</option>
-          <option value="editor" ${curRole === "editor" ? "selected" : ""}>Editor</option>
-          <option value="viewer" ${curRole === "viewer" ? "selected" : ""}>Viewer</option>
-        `;
-        sel.addEventListener("change", async () => {
-          assigned.set(f.id, sel.value);
-          await saveMemberships();
-        });
-        const rm = document.createElement("button");
-        rm.type = "button";
-        rm.className = "matrix-pill-remove";
-        rm.title = `Remove access to ${f.name}`;
-        rm.setAttribute("aria-label", `Remove ${f.name}`);
-        rm.textContent = "×";
-        rm.addEventListener("click", async () => {
-          assigned.delete(f.id);
-          await saveMemberships();
-        });
-        pill.append(span, sel, rm);
-        matrix.appendChild(pill);
-      }
-    }
-
-    if (unassignedFrames.length) {
-      const grantSel = document.createElement("select");
-      grantSel.className = "grant-frame-select";
-      grantSel.setAttribute("aria-label", `Grant frame access to ${u.email}`);
-      const placeholder = document.createElement("option");
-      placeholder.value = "";
-      placeholder.textContent = "+ Grant frame...";
-      grantSel.appendChild(placeholder);
-      for (const f of unassignedFrames) {
-        const opt = document.createElement("option");
-        opt.value = f.id;
-        opt.textContent = f.name;
-        grantSel.appendChild(opt);
-      }
-      grantSel.addEventListener("change", async () => {
-        if (!grantSel.value) return;
-        assigned.set(grantSel.value, "editor");
-        await saveMemberships();
+      const res = await adminApi("/api/admin/invites", "POST", {
+        label: name,
+        circle_id: peopleUi.inviteCircle || null,
+        frame_id: frameId,
+        social_enabled: $("#invSocial").checked,
+        max_uses: parseInt($("#invUses").value, 10) || 1,
+        expires_days: parseInt($("#invExpires").value, 10) || null,
       });
-      matrix.appendChild(grantSel);
+      msg.textContent = `Send this link to ${name}. They sign in with Google and they're in.`;
+      $("#inviteResultUrl").value = res.url;
+      $("#inviteResultLinkRow").classList.remove("hidden");
+      try {
+        await navigator.clipboard.writeText(res.url);
+        toast("Link copied");
+      } catch (_) {}
     }
-
-    wrap.appendChild(card);
+    $("#inviteForm").classList.add("hidden");
+    $("#inviteResult").classList.remove("hidden");
+    await refreshAdminConsole();
+  } catch (err) {
+    toast(err.message);
   }
 }
 
-function renderAdminInvites(invites, circles, frames) {
-  for (const selId of ["#invLinkCircle", "#inviteCircle"]) {
-    const cSel = $(selId);
-    if (!cSel) continue;
-    const prev = cSel.value;
-    cSel.innerHTML = `<option value="">No Circle (isolated)</option>`;
-    for (const c of circles) {
-      const o = document.createElement("option");
-      o.value = c.id;
-      o.textContent = `Circle: ${c.name}`;
-      cSel.appendChild(o);
+function bindInviteControls() {
+  $$("[data-open-invite]").forEach((b) => b.addEventListener("click", openInvitePanel));
+  $("#inviteCloseBtn")?.addEventListener("click", closeInvitePanel);
+  $("#inviteCancelBtn")?.addEventListener("click", closeInvitePanel);
+  $("#inviteAnotherBtn")?.addEventListener("click", openInvitePanel);
+  $("#inviteForm")?.addEventListener("submit", submitInvite);
+  $$(".inv-how .seg-btn").forEach((b) =>
+    b.addEventListener("click", () => {
+      peopleUi.inviteHow = b.dataset.how;
+      renderInviteChoices();
+    }),
+  );
+  $("#inviteResultCopyBtn")?.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText($("#inviteResultUrl").value);
+      toast("Link copied");
+    } catch (_) {
+      $("#inviteResultUrl").select();
     }
-    if (prev) cSel.value = prev;
-  }
-  const fSel = $("#invLinkFrame");
-  if (fSel) {
-    const prev = fSel.value;
-    fSel.innerHTML = `<option value="">No preset frame (user adopts)</option>`;
-    for (const f of frames) {
-      const o = document.createElement("option");
-      o.value = f.id;
-      o.textContent = `Frame: ${f.name}`;
-      fSel.appendChild(o);
-    }
-    if (prev) fSel.value = prev;
-  }
+  });
+}
 
+function renderAdminInvites(invites) {
   const wrap = $("#adminInvitesList");
   if (!wrap) return;
-  wrap.innerHTML = "";
+  wrap.textContent = "";
   if (!invites.length) {
-    wrap.innerHTML = `<p class="field-hint">No invite links yet. Generate one above to invite family or friends.</p>`;
+    wrap.appendChild(Object.assign(document.createElement("p"), { className: "fleet-empty", textContent: "No invite links yet." }));
     return;
   }
   for (const inv of invites) {
     const usedUp = inv.use_count >= inv.max_uses;
-    const expStr = inv.expires_at
-      ? `Expires ${new Date(inv.expires_at).toLocaleDateString()}`
-      : "No expiry";
-    const meta = [
-      inv.circle_name ? `Circle: ${inv.circle_name}` : "No Circle",
-      inv.frame_name ? `Frame: ${inv.frame_name}` : "Adopt own frame",
-      inv.social_enabled ? "Social ON" : "Social OFF",
-      `${inv.use_count}/${inv.max_uses} used`,
-      expStr,
-    ].join(" · ");
-
-    const card = document.createElement("div");
-    card.className = "admin-user-card";
-    card.innerHTML = `
-      <div class="admin-user-top">
-        <div>
-          <strong class="inv-lbl"></strong>
-          ${usedUp ? ` <span class="nsfw-badge" style="margin-left:6px;">Used</span>` : ""}
-          <div class="field-hint inv-meta" style="margin:3px 0 0"></div>
-        </div>
-        <div style="display:flex;gap:8px;align-items:center;">
-          <button type="button" class="btn-secondary btn-sm inv-copy" ${usedUp ? "disabled" : ""}>Copy link</button>
-          <button type="button" class="btn-danger-ghost btn-sm inv-del">Revoke</button>
-        </div>
-      </div>
-    `;
-    card.querySelector(".inv-lbl").textContent = inv.label || "Invite Link";
-    card.querySelector(".inv-meta").textContent = meta;
-    card.querySelector(".inv-copy").addEventListener("click", () => {
-      navigator.clipboard.writeText(inv.url);
-      toast(`Copied invite link for "${inv.label || "FrameHub"}"`);
-    });
-    card.querySelector(".inv-del").addEventListener("click", async () => {
-      await api(`/api/admin/invites/${inv.id}`, { method: "DELETE" });
-      toast("Invite link revoked");
-      await refreshAdminConsole();
-    });
-    wrap.appendChild(card);
+    const expired = inv.expires_at && new Date(inv.expires_at) < new Date();
+    const row = document.createElement("div");
+    row.className = `pa-item pa-static${usedUp || expired ? " off" : ""}`;
+    const r = document.createElement("div");
+    r.className = "pa-row";
+    const main = document.createElement("span");
+    main.className = "pa-main";
+    const nm = document.createElement("span");
+    nm.className = "pa-name";
+    nm.textContent = inv.label || "Invite link";
+    if (usedUp || expired) {
+      nm.appendChild(Object.assign(document.createElement("span"), { className: "pa-tag off", textContent: usedUp ? "Used" : "Expired" }));
+    }
+    const sub = document.createElement("span");
+    sub.className = "pa-sub";
+    sub.textContent = [
+      inv.circle_name || "No circle",
+      inv.frame_name ? `gets ${inv.frame_name}` : null,
+      inv.max_uses > 1 ? `${inv.use_count} of ${inv.max_uses} used` : usedUp ? null : "not used yet",
+      inv.expires_at ? (expired ? null : `expires ${new Date(inv.expires_at).toLocaleDateString()}`) : "never expires",
+    ].filter(Boolean).join(" · ");
+    main.append(nm, sub);
+    r.appendChild(main);
+    if (!usedUp && !expired) {
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.className = "btn-secondary btn-sm";
+      copy.textContent = "Copy link";
+      copy.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(inv.url);
+          toast(`Copied the link for ${inv.label || "this invite"}`);
+        } catch (err) {
+          toast(err.message);
+        }
+      });
+      r.appendChild(copy);
+    }
+    r.appendChild(rowMenu([{
+      label: "Cancel this link",
+      danger: true,
+      run: async () => {
+        if (!confirm(`Cancel the invite link for ${inv.label || "this person"}? Anyone who hasn't used it yet won't be able to.`)) return;
+        await api(`/api/admin/invites/${inv.id}`, { method: "DELETE" });
+        toast("Invite link cancelled");
+        await refreshAdminConsole();
+      },
+    }], `More options for ${inv.label || "invite"}`));
+    row.appendChild(r);
+    wrap.appendChild(row);
   }
 }
 
 function renderAdminCircles(circles) {
   const wrap = $("#adminCirclesList");
   if (!wrap) return;
-  wrap.innerHTML = "";
+  wrap.textContent = "";
   if (!circles.length) {
-    wrap.innerHTML = `<p class="field-hint">No circles created yet.</p>`;
+    wrap.appendChild(Object.assign(document.createElement("p"), { className: "fleet-empty", textContent: "No circles yet." }));
     return;
   }
+  const users = state.adminData?.users || [];
   for (const c of circles) {
-    const card = document.createElement("div");
-    card.className = "admin-user-card";
-    card.innerHTML = `
-      <div class="admin-user-top">
-        <div><strong class="c-name"></strong> <span class="field-hint" style="margin:0">${c.member_count || 0} member${c.member_count === 1 ? "" : "s"}</span></div>
-        <button type="button" class="btn-danger-ghost btn-sm c-del">Delete</button>
-      </div>
-    `;
-    card.querySelector(".c-name").textContent = c.name;
-    card.querySelector(".c-del").addEventListener("click", async () => {
-      await api(`/api/admin/circles/${c.id}`, { method: "DELETE" });
-      toast(`Deleted circle "${c.name}"`);
-      await refreshAdminConsole();
+    const members = users.filter((u) => (u.circles || []).some((x) => x.id === c.id));
+    const row = document.createElement("div");
+    row.className = "pa-item pa-static";
+    const r = document.createElement("div");
+    r.className = "pa-row";
+    const main = document.createElement("span");
+    main.className = "pa-main";
+    main.append(
+      Object.assign(document.createElement("span"), { className: "pa-name", textContent: c.name }),
+      Object.assign(document.createElement("span"), { className: "pa-sub", textContent: `${c.member_count || members.length} ${(c.member_count || members.length) === 1 ? "person" : "people"}` }),
+    );
+    const faces = document.createElement("span");
+    faces.className = "avatar-stack pa-faces";
+    for (const m of members.slice(0, 5)) faces.appendChild(makeAvatarEl(m.name, m.email, m.avatar_url));
+    if (members.length > 5) faces.appendChild(Object.assign(document.createElement("span"), { className: "pa-more", textContent: `+${members.length - 5}` }));
+    const see = document.createElement("button");
+    see.type = "button";
+    see.className = "link-btn";
+    see.textContent = "See people";
+    see.addEventListener("click", () => {
+      peopleUi.circle = c.id;
+      setAdminTab("users");
+      const d = state.adminData || {};
+      renderAdminUsers(d.users || [], d.frames || [], d.circles || []);
     });
-    wrap.appendChild(card);
+    r.append(main, faces, see, rowMenu([{
+      label: "Delete circle",
+      danger: true,
+      run: async () => {
+        const n = c.member_count || members.length;
+        if (!confirm(`Delete the ${c.name} circle?${n ? ` ${n} ${n === 1 ? "person" : "people"} will no longer be connected through it.` : ""} Their accounts and frames stay.`)) return;
+        await api(`/api/admin/circles/${c.id}`, { method: "DELETE" });
+        toast(`Deleted the ${c.name} circle`);
+        await refreshAdminConsole();
+      },
+    }], `More options for ${c.name}`));
+    row.appendChild(r);
+    wrap.appendChild(row);
   }
 }
 
@@ -5607,9 +5803,6 @@ function bindEvents() {
   $("#adminUserSearch")?.addEventListener("input", () => {
     if (state.adminData) renderAdminUsers(state.adminData.users || [], state.adminData.frames || [], state.adminData.circles || []);
   });
-  $("#adminUserCircleFilter")?.addEventListener("change", () => {
-    if (state.adminData) renderAdminUsers(state.adminData.users || [], state.adminData.frames || [], state.adminData.circles || []);
-  });
   // Tapping Home or a frame in the sidebar leaves the admin page.
   $("#sidebar")?.addEventListener(
     "click",
@@ -5624,33 +5817,7 @@ function bindEvents() {
   $$("[data-admin-tab]").forEach((btn) => {
     btn.addEventListener("click", () => setAdminTab(btn.dataset.adminTab));
   });
-  $("#adminInviteLinkForm")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    try {
-      const res = await api("/api/admin/invites", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          label: $("#invLinkLabel").value.trim(),
-          circle_id: $("#invLinkCircle").value || null,
-          frame_id: $("#invLinkFrame").value || null,
-          social_enabled: $("#invLinkSocial").checked,
-          max_uses: parseInt($("#invLinkUses").value, 10) || 1,
-          expires_days: parseInt($("#invLinkExpires").value, 10) || null,
-        }),
-      });
-      $("#invLinkLabel").value = "";
-      try {
-        await navigator.clipboard.writeText(res.url);
-        toast("Invite link generated & copied to clipboard!");
-      } catch (_) {
-        toast("Invite link generated!");
-      }
-      await refreshAdminConsole();
-    } catch (err) {
-      toast(err.message);
-    }
-  });
+  bindInviteControls();
   $("#adminCircleForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
@@ -5725,27 +5892,6 @@ function bindEvents() {
       closeModal("adoptModal");
       toast(`Adopted "${res.frame.name}"!`);
       await loadFrames(true);
-    } catch (err) {
-      toast(err.message);
-    }
-  });
-  $("#adminInviteForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    try {
-      const circleVal = $("#inviteCircle")?.value || "";
-      await api("/api/admin/users", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          email: $("#inviteEmail").value.trim(),
-          name: $("#inviteName").value.trim(),
-          role: $("#inviteRole").value,
-          circle_ids: circleVal ? [circleVal] : [],
-        }),
-      });
-      $("#adminInviteForm").reset();
-      toast("User pre-invited — a friend request will greet them on sign-in");
-      await refreshAdminConsole();
     } catch (err) {
       toast(err.message);
     }
