@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 pub mod auth;
+pub mod battery;
 pub mod config;
 pub mod crypto;
 pub mod db;
@@ -2246,8 +2247,103 @@ pub async fn run_self_tests() -> Result<(), String> {
         assert_eq!(card["note_count"], 2, "{card}");
     }
 
+    // 26. Battery health: power details stored, health in the fleet API, alerts by phone.
+    {
+        crate::push::test_sink_enable();
+        let _ = crate::push::test_sink_take();
+        let owner = state.db.create_invited_user("batt-owner@example.com", "Batt Owner", "user")?;
+        let bf = state.db.create_frame("Battery Bench", "", "landscape", 12, true, false, "spectra6_73", false)?;
+        state.db.grant_frame_owner(&bf.id, &owner.id, "test")?;
+        let keys = |n: u8| (format!("https://fcm.googleapis.com/fcm/send/batt-{n}"), "k".to_string(), "a".to_string());
+        let (e1, k1, a1) = keys(1);
+        state.db.upsert_push_subscription(&owner.id, &e1, &k1, &a1)?;
+        let (e2, k2, a2) = keys(2);
+        state.db.upsert_push_subscription(&sso_admin.id, &e2, &k2, &a2)?;
+
+        let tele = |body: Value| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/device/{}/telemetry", bf.slug))
+                .header(header::AUTHORIZATION, format!("Bearer {}", bf.token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let drain = |want: usize| async move {
+            let mut got = Vec::new();
+            for _ in 0..60 {
+                got.extend(crate::push::test_sink_take());
+                if got.len() >= want {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            got
+        };
+
+        // A 2.4.6-style check-in: power details land on the history row.
+        let (st, _, _) = send(&app, tele(json!({
+            "battery_pct": 90, "battery_mv": 4050, "usb_power": false, "wake_reason": "key",
+            "awake_ms": 41000, "refresh_ms": 27000, "wifi_ms": 2400, "firmware_version": "2.4.6"
+        }))).await;
+        assert_eq!(st, StatusCode::OK);
+        // Bogus wake reasons are dropped, not stored.
+        let (st, _, _) = send(&app, tele(json!({ "battery_pct": 90, "battery_mv": 4049, "wake_reason": "<script>" }))).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Seed two days of fast drain (6 checks/day, 3% each) and one fresh reading: admins get one alert.
+        {
+            let conn = rusqlite::Connection::open(&cfg.db_path).map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM telemetry_history WHERE frame_id = ?1", rusqlite::params![bf.id]).map_err(|e| e.to_string())?;
+            for i in 0..12i64 {
+                let at = (chrono::Utc::now() - chrono::Duration::hours(48 - i * 4)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                conn.execute(
+                    "INSERT INTO telemetry_history (frame_id, battery_pct, battery_mv, recorded_at, usb_power) VALUES (?1, ?2, ?3, ?4, 0)",
+                    rusqlite::params![bf.id, 95 - i * 3, 4150 - i * 25, at],
+                ).map_err(|e| e.to_string())?;
+            }
+        }
+        let (st, _, _) = send(&app, tele(json!({ "battery_pct": 58, "battery_mv": 3840, "usb_power": false }))).await;
+        assert_eq!(st, StatusCode::OK);
+        let got = drain(1).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, sso_admin.id, "unusual-drain alerts go to admins only");
+        assert!(got[0].1.contains("battery needs a look"), "{}", got[0].1);
+        // Same problem again soon after: no repeat alert.
+        let (st, _, _) = send(&app, tele(json!({ "battery_pct": 57, "battery_mv": 3835, "usb_power": false }))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(drain(1).await.is_empty(), "no alert storm");
+
+        // Fleet API carries the analysis and the power averages.
+        let (st, _, mb) = send(
+            &app,
+            Request::builder().uri("/api/admin/metrics").header(header::COOKIE, &sso_admin_cookie).body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let mj: Value = serde_json::from_slice(&mb).unwrap();
+        let row = mj["db"]["frame_health"].as_array()
+            .expect("frame health list")
+            .iter()
+            .find(|f| f["id"] == bf.id.as_str())
+            .cloned()
+            .unwrap();
+        assert_eq!(row["battery"]["status"], "fast_drain", "{}", row["battery"]);
+        assert!(row["battery"]["pct_per_day"].as_f64().unwrap() > 15.0);
+
+        // Low battery: owner and admin both hear about it, once.
+        let (st, _, _) = send(&app, tele(json!({ "battery_pct": 15, "battery_mv": 3600, "usb_power": false }))).await;
+        assert_eq!(st, StatusCode::OK);
+        let got: Vec<(String, String)> = drain(2).await.into_iter().filter(|(_, p)| p.contains("low on battery")).collect();
+        let who: std::collections::HashSet<_> = got.iter().map(|(u, _)| u.clone()).collect();
+        assert!(who.contains(&owner.id) && who.contains(&sso_admin.id), "{got:?}");
+        let (st, _, _) = send(&app, tele(json!({ "battery_pct": 14, "battery_mv": 3590 }))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(drain(1).await.iter().all(|(_, p)| !p.contains("low on battery")), "low alert only once");
+    }
+
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 25 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 26 SUITES PASSED");
     Ok(())
 }
 

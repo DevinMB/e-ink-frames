@@ -300,6 +300,16 @@ async function openDeepLink(href, cleanUrl) {
     return;
   }
   if (u.origin !== window.location.origin) return;
+  if (u.searchParams.get("admin") === "frames" && isAdminUser()) {
+    if (cleanUrl) window.history.replaceState({}, "", "/");
+    await openAdminConsole("fleet");
+    await loadFleetHealth();
+    const frames = state.adminData?.frames || [];
+    const attention = FLEET_FILTERS.find(([k]) => k === "attention")[2];
+    fleetUi.filter = frames.some(attention) ? "attention" : "all";
+    renderAdminFleet(frames);
+    return;
+  }
   const frameId = u.searchParams.get("frame");
   if (!frameId) return;
   if (cleanUrl) window.history.replaceState({}, "", "/");
@@ -4991,10 +5001,43 @@ function fleetIsOnline(f) {
   return (Date.now() - new Date(f.last_seen_at).getTime()) / 1000 <= maxSecs;
 }
 
+// Battery health from the server: anything here deserves a look.
+const BATTERY_ODD = new Set(["fast_drain", "sudden_drop", "low"]);
+function batteryOdd(f) {
+  return BATTERY_ODD.has(fleetUi.health?.[f.id]?.battery?.status);
+}
+
+// Short line under the battery % ("1%/day · ~3 months left", "Plugged in", "Learning…").
+function batteryLine(b) {
+  if (!b || b.status === "unknown") return "";
+  if (b.status === "learning") return "Learning…";
+  return b.summary || "";
+}
+
+// Hover/long-press detail: the numbers behind the line, in plain words.
+function batteryDetail(b, p) {
+  const out = [];
+  if (b?.pct_per_day != null) out.push(`Drains ${b.pct_per_day}% a day on battery`);
+  if (b?.days_left != null) out.push(`About ${Math.round(b.days_left)} days left`);
+  if (b?.wakes_per_day != null) out.push(`Wakes ${b.wakes_per_day}× a day`);
+  if (b?.last_charged_at) out.push(`Last charged ${fleetAgo(b.last_charged_at)}`);
+  if (b?.sudden_drop_at) out.push(`Sudden drop ${fleetAgo(b.sudden_drop_at)}`);
+  if (p?.samples) {
+    const parts = [];
+    if (p.avg_awake_s != null) parts.push(`awake ${p.avg_awake_s}s`);
+    if (p.avg_wifi_s != null) parts.push(`Wi-Fi ${p.avg_wifi_s}s`);
+    if (p.avg_refresh_s != null) parts.push(`screen ${p.avg_refresh_s}s`);
+    if (parts.length) out.push(`Each wake: ${parts.join(", ")}`);
+    const reasons = Object.entries(p.wake_reasons || {}).map(([k, v]) => `${v} ${k === "key" ? "button" : k}`);
+    if (reasons.length) out.push(`This week: ${reasons.join(", ")}`);
+  }
+  return out.join("\n");
+}
+
 const FLEET_FILTERS = [
   ["all", "All", () => true],
   ["online", "Online", (f) => fleetIsOnline(f)],
-  ["attention", "Needs attention", (f) => Boolean(f.last_seen_at) && (!fleetIsOnline(f) || (f.battery_pct != null && f.battery_pct <= 20))],
+  ["attention", "Needs attention", (f) => Boolean(f.last_seen_at) && (!fleetIsOnline(f) || (f.battery_pct != null && f.battery_pct <= 20) || batteryOdd(f))],
   ["unpaired", "Not set up", (f) => !f.last_seen_at],
   ["adoptable", "Claimable", (f) => Boolean(f.adoptable)],
   ["nsfw", "18+", (f) => Boolean(f.is_nsfw)],
@@ -5109,7 +5152,16 @@ function fleetRow(f, latestFw) {
   const seen = cell("c-seen", "Checked in", f.last_seen_at ? fleetAgo(f.last_seen_at) : "Never");
   if (f.last_seen_at && !online) seen.classList.add("warn");
   const batt = cell("c-batt", "Battery", f.battery_pct != null ? `${f.battery_pct}%` : "—", h.history?.length ? createBatterySparkline(h.history) : null);
-  if (lowBatt) batt.classList.add("warn");
+  if (lowBatt || BATTERY_ODD.has(h.battery?.status)) batt.classList.add("warn");
+  const bLine = batteryLine(h.battery);
+  if (bLine) {
+    const sm = document.createElement("span");
+    sm.className = "fleet-cell-sub";
+    sm.textContent = bLine;
+    batt.querySelector(".fleet-cell-v").after(sm);
+  }
+  const bTip = batteryDetail(h.battery, h.power);
+  if (bTip) batt.title = bTip;
   const ww = wifiWord(h.rssi);
   const wifi = cell("c-wifi", "Wi-Fi", ww || "—");
   if (ww === "Weak") wifi.classList.add("warn");
@@ -5136,11 +5188,12 @@ function fleetRow(f, latestFw) {
   const meta = document.createElement("div");
   meta.className = "fleet-meta";
   const bits = [f.last_seen_at ? `Checked in ${fleetAgo(f.last_seen_at)}` : "Not set up yet"];
-  if (f.battery_pct != null) bits.push(`${f.battery_pct}%`);
+  if (f.battery_pct != null) bits.push(BATTERY_ODD.has(h.battery?.status) ? `${f.battery_pct}% · ${batteryLine(h.battery)}` : `${f.battery_pct}%`);
   if (ww) bits.push(`Wi-Fi ${ww.toLowerCase()}`);
   if (f.firmware_version) bits.push(fw.querySelector(".fleet-cell-v").textContent);
   meta.textContent = bits.join(" · ");
-  if ((f.last_seen_at && !online) || lowBatt || ww === "Weak") meta.classList.add("warn");
+  if ((f.last_seen_at && !online) || lowBatt || ww === "Weak" || BATTERY_ODD.has(h.battery?.status)) meta.classList.add("warn");
+  if (bTip) meta.title = bTip;
   row.append(dot, main, seen, batt, wifi, fw, mem, menu, meta);
   return row;
 }
@@ -5160,7 +5213,7 @@ function renderAdminFleet(frames) {
     return true;
   });
   // Problems first, then by name.
-  const rank = (f) => (!f.last_seen_at ? 2 : !fleetIsOnline(f) || (f.battery_pct != null && f.battery_pct <= 20) ? 0 : 1);
+  const rank = (f) => (!f.last_seen_at ? 2 : !fleetIsOnline(f) || (f.battery_pct != null && f.battery_pct <= 20) || batteryOdd(f) ? 0 : 1);
   filtered.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
   const countEl = $("#adminFleetCount");
   if (countEl) countEl.textContent = filtered.length === all.length ? `${all.length} frame${all.length === 1 ? "" : "s"}` : `${filtered.length} of ${all.length}`;
