@@ -5833,3 +5833,17 @@ button.pa-row {
   font-size: 13px;
   color: var(--ink-muted);
 }
+
+/* Recent events: who sent a refused request */
+.obs-ev-origin {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--ink-muted);
+  word-break: break-word;
+}
+
+.obs-ev-tag.probe {
+  background: #f3f4f6;
+  color: #4b5563;
+}

@@ -2444,8 +2444,48 @@ pub async fn run_self_tests() -> Result<(), String> {
         assert_eq!(st, StatusCode::FORBIDDEN);
     }
 
+    // 28. Refused requests show who sent them (path, country, bot/browser, IP) in Recent events.
+    {
+        let (st, _, _) = send(
+            &app,
+            Request::builder()
+                .uri("/wp-admin/setup.php?x=1")
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .header("cf-connecting-ip", "203.0.113.77")
+                .header("cf-ipcountry", "NL")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _, _) = send(
+            &app,
+            Request::builder()
+                .uri("/api/admin/metrics")
+                .header(header::USER_AGENT, "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 Chrome/131.0 Safari/537.36")
+                .header("cf-connecting-ip", "198.51.100.4")
+                .header("cf-ipcountry", "US")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let evs = state.metrics.snapshot().recent_events;
+        let probe = evs.iter().find(|e| e.origin.as_ref().is_some_and(|o| o.path == "/wp-admin/setup.php")).expect("probe event");
+        let o = probe.origin.as_ref().unwrap();
+        assert_eq!((o.agent.as_str(), o.country.as_str(), o.ip.as_str(), o.via.as_str()), ("bot (curl)", "NL", "203.0.113.77", "internet"));
+        assert_eq!(probe.status, 404);
+        let auth = evs.iter().find(|e| e.origin.as_ref().is_some_and(|o| o.path == "/api/admin/metrics" && o.ip == "198.51.100.4")).expect("auth event");
+        assert_eq!(auth.origin.as_ref().unwrap().agent, "Mac · Chrome");
+        assert!(auth.detail.contains("not signed in"), "{}", auth.detail);
+        // Device check-ins never land here, even when refused.
+        let (st, _, _) = send(&app, Request::builder().uri("/api/device/nope/manifest").body(Body::empty()).unwrap()).await;
+        assert_ne!(st, StatusCode::OK);
+        assert!(!state.metrics.snapshot().recent_events.iter().any(|e| e.origin.as_ref().is_some_and(|o| o.path.starts_with("/api/device/"))));
+    }
+
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 27 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 28 SUITES PASSED");
     Ok(())
 }
 

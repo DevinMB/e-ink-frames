@@ -1009,7 +1009,7 @@ pub async fn api_client_error(
 }
 
 /// "iPhone · Safari", "Android · Chrome", "Mac · Chrome"... enough to reproduce, nothing more.
-fn short_agent(ua: &str) -> String {
+pub fn short_agent(ua: &str) -> String {
     let device = if ua.contains("iPhone") {
         "iPhone"
     } else if ua.contains("iPad") {

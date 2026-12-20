@@ -331,7 +331,12 @@ async function openDeepLink(href, cleanUrl) {
     return;
   }
   if (u.origin !== window.location.origin) return;
-  if (u.searchParams.get("admin") === "frames" && isAdminUser()) {
+  const adminTab = u.searchParams.get("admin");
+  if (adminTab && adminTab !== "frames" && ADMIN_TABS.includes(adminTab) && isAdminUser()) {
+    await openAdminConsole(adminTab);
+    return;
+  }
+  if (adminTab === "frames" && isAdminUser()) {
     if (cleanUrl) window.history.replaceState({}, "", "/");
     await openAdminConsole("fleet");
     await loadFleetHealth();
@@ -3846,7 +3851,9 @@ function closeModal(id) {
   $(`#${id}`).classList.add("hidden");
   if (id === "adminModal") {
     stopMetricsAutoRefresh();
+    stopAdminLive();
     document.body.classList.remove("admin-open");
+    if (new URLSearchParams(window.location.search).has("admin")) window.history.replaceState({}, "", "/");
   }
 }
 
@@ -4344,6 +4351,8 @@ function syncMetricsAutoRefresh() {
   const enabled = Boolean($("#obsAutoRefresh")?.checked);
   if (modalOpen && tabActive && enabled) {
     metricsPollTimer = setInterval(() => {
+      // Don't poll from a tab nobody is looking at.
+      if (document.hidden) return;
       refreshObservabilityMetrics(true);
     }, 10000);
   }
@@ -4382,12 +4391,70 @@ function setAdminTab(tab) {
   }
   diaryTrackScreenChange();
   syncMetricsAutoRefresh();
+  if (!$("#adminModal").classList.contains("hidden")) window.history.replaceState({}, "", `/?admin=${tab}`);
 }
+
+const ADMIN_TABS = ["fleet", "wifi", "users", "invites", "circles", "metrics", "diary"];
+
+// While Admin is open and on screen: refresh every 30s and on returning to the app, so
+// accepted invites, new people and frame check-ins show up without reloading.
+let adminLiveTimer = null;
+let adminLiveBusy = false;
+function adminEditing() {
+  const a = document.activeElement;
+  const typing = a && $("#adminModal").contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && a.type !== "checkbox";
+  const menuOpen = Boolean($("#adminModal .row-menu-list:not(.hidden)"));
+  const inviting = !$("#invitePanel")?.classList.contains("hidden");
+  return typing || menuOpen || inviting;
+}
+
+async function refreshAdminQuietly() {
+  if (adminLiveBusy || document.hidden || $("#adminModal").classList.contains("hidden") || adminEditing()) return;
+  adminLiveBusy = true;
+  try {
+    const before = new Set((state.adminData?.users || []).map((u) => u.id));
+    const data = await api("/api/admin/overview");
+    if ($("#adminModal").classList.contains("hidden") || adminEditing()) return;
+    state.adminData = data;
+    renderAdminKpis(data.stats);
+    renderAdminFleet(data.frames);
+    loadFleetHealth();
+    renderAdminUsers(data.users, data.frames, data.circles || []);
+    renderAdminInvites(data.invites || []);
+    renderAdminCircles(data.circles || []);
+    renderAdminPresets(data.wifi_presets);
+    if (before.size) {
+      for (const u of data.users || []) {
+        if (!before.has(u.id)) toast(`${u.name || u.email} just joined FrameHub`);
+      }
+    }
+  } catch (err) {
+    // Signed out or no longer an admin: stop checking.
+    if (/sign in|admin privileges|401|403/i.test(err.message || "")) stopAdminLive();
+  } finally {
+    adminLiveBusy = false;
+  }
+}
+
+function startAdminLive() {
+  stopAdminLive();
+  adminLiveTimer = setInterval(refreshAdminQuietly, 30000);
+}
+
+function stopAdminLive() {
+  if (adminLiveTimer) clearInterval(adminLiveTimer);
+  adminLiveTimer = null;
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && adminLiveTimer) refreshAdminQuietly();
+});
 
 async function openAdminConsole(initialTab = "fleet") {
   if (!isAdminUser()) return;
   closeMobileSidebar();
   $("#adminModal").classList.remove("hidden");
+  startAdminLive();
   document.body.classList.add("admin-open");
   setAdminTab(initialTab);
   await refreshAdminConsole();
@@ -4410,6 +4477,8 @@ async function refreshObservabilityMetrics(silent = false) {
     latestMetricsData = data;
     renderObservabilityDashboard(data);
   } catch (err) {
+    // Signed out or no longer an admin: stop asking every 10 seconds.
+    if (/sign in|admin privileges|401|403/i.test(err.message || "")) stopMetricsAutoRefresh();
     if (!silent) toast(err.message);
   }
 }
@@ -4584,6 +4653,14 @@ function createBatterySparkline(samples) {
   return svg;
 }
 
+function countryName(code) {
+  try {
+    return new Intl.DisplayNames([navigator.language || "en"], { type: "region" }).of(code) || code;
+  } catch (_) {
+    return code;
+  }
+}
+
 function renderClientErrors(ce) {
   const box = $("#obsClientErrors");
   if (!box) return;
@@ -4753,8 +4830,16 @@ function renderObservabilityDashboard(data) {
 
       const det = document.createElement("span");
       det.className = "obs-ev-detail";
-      det.title = `${ev.route} — ${ev.detail}`;
-      det.textContent = `${ev.detail} (${ev.route})`;
+      const o = ev.origin;
+      det.title = o ? [o.path, o.ip, o.agent].filter(Boolean).join(" — ") : `${ev.route} — ${ev.detail}`;
+      det.textContent = o ? `${ev.detail} ${o.path}` : `${ev.detail} (${ev.route})`;
+      if (o) {
+        const who = document.createElement("span");
+        who.className = "obs-ev-origin";
+        const where = o.via === "home" ? "Home network" : o.country ? `${countryName(o.country)}` : "Internet";
+        who.textContent = [where, o.agent, o.ip].filter(Boolean).join(" · ");
+        det.appendChild(who);
+      }
 
       const code = document.createElement("span");
       code.className = "obs-ev-status";

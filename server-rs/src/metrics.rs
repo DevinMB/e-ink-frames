@@ -48,6 +48,22 @@ pub struct ObsEvent {
     pub route: String,
     pub status: u16,
     pub detail: String,
+    /// Who sent a refused request (admin-only view, memory only, cleared on restart).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<EventOrigin>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct EventOrigin {
+    /// Exact path asked for (no query string).
+    pub path: String,
+    /// "home" (direct on the LAN) or "internet" (through Cloudflare).
+    pub via: String,
+    /// Two-letter country from Cloudflare, when known.
+    pub country: String,
+    pub ip: String,
+    /// "iPhone · Safari", "bot (curl)", "no browser"...
+    pub agent: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -293,21 +309,32 @@ impl MetricsCollector {
                 status,
                 &format!("{method} server error ({elapsed_ms} ms)"),
             );
-        } else if status == 401 && path.starts_with("/api/") && path != "/api/auth/status" {
-            self.push_event("auth", "warn", &group, status, &format!("{method} unauthorized"));
         }
     }
 
-    pub fn record_rate_limit(&self, path: &str) {
+    pub fn record_rate_limit(&self, path: &str, origin: EventOrigin) {
         self.rate_limited_total.fetch_add(1, Ordering::Relaxed);
         let group = Self::normalize_route(path);
-        self.push_event("security", "warn", &group, 429, "Rate limit triggered");
+        self.push_event_from("security", "warn", &group, 429, "Rate limit triggered", Some(origin));
     }
 
-    pub fn record_csrf_block(&self, path: &str, reason: &str) {
+    pub fn record_csrf_block(&self, path: &str, reason: &str, origin: EventOrigin) {
         self.csrf_blocked_total.fetch_add(1, Ordering::Relaxed);
         let group = Self::normalize_route(path);
-        self.push_event("security", "warn", &group, 403, reason);
+        self.push_event_from("security", "warn", &group, 403, reason, Some(origin));
+    }
+
+    /// A refused request (not signed in, not allowed, or a path that doesn't exist).
+    pub fn record_refused(&self, method: &str, path: &str, status: u16, origin: EventOrigin) {
+        let group = Self::normalize_route(path);
+        let what = match status {
+            401 => "not signed in",
+            403 => "not allowed",
+            404 => "no such page",
+            _ => "refused",
+        };
+        let category = if status == 404 { "probe" } else { "auth" };
+        self.push_event_from(category, "warn", &group, status, &format!("{method} {what}"), Some(origin));
     }
 
     pub fn record_dither(&self, elapsed_ms: u64, in_bytes: usize, out_gz_bytes: usize, ok: bool) {
@@ -372,6 +399,18 @@ impl MetricsCollector {
     }
 
     pub fn push_event(&self, category: &str, severity: &str, route: &str, status: u16, detail: &str) {
+        self.push_event_from(category, severity, route, status, detail, None);
+    }
+
+    pub fn push_event_from(
+        &self,
+        category: &str,
+        severity: &str,
+        route: &str,
+        status: u16,
+        detail: &str,
+        origin: Option<EventOrigin>,
+    ) {
         let mut evs = self.events.lock().unwrap_or_else(|e| e.into_inner());
         if evs.len() >= RECENT_EVENTS_MAX {
             evs.pop_back();
@@ -383,6 +422,7 @@ impl MetricsCollector {
             route: route.to_string(),
             status,
             detail: detail.chars().take(120).collect(),
+            origin,
         });
     }
 
