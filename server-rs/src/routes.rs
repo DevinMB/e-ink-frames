@@ -1092,6 +1092,49 @@ pub async fn api_list_frame_members(
     })))
 }
 
+/// Owner view: friends who can send photos to this frame, each with "ask" | "auto" | "block".
+pub async fn api_list_friend_senders(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(frame_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if state.db.get_frame(&frame_id).map_err(db_err)?.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
+    }
+    auth::require_frame_access(&user, &frame_id, "owner", &state.db).map_err(from_auth_err)?;
+    let senders = state.db.list_frame_friend_senders(&frame_id).map_err(db_err)?;
+    Ok(Json(json!({ "senders": senders })))
+}
+
+#[derive(Deserialize)]
+pub struct FriendSenderRuleIn {
+    pub rule: String,
+}
+
+pub async fn api_set_friend_sender_rule(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((frame_id, target_id)): Path<(String, String)>,
+    Json(body): Json<FriendSenderRuleIn>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if state.db.get_frame(&frame_id).map_err(db_err)?.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
+    }
+    auth::require_frame_access(&user, &frame_id, "owner", &state.db).map_err(from_auth_err)?;
+    let rule = match body.rule.as_str() {
+        "ask" | "auto" | "block" => body.rule.as_str(),
+        _ => return Err(err(StatusCode::BAD_REQUEST, "Rule must be ask, auto, or block")),
+    };
+    let senders = state.db.list_frame_friend_senders(&frame_id).map_err(db_err)?;
+    if !senders.iter().any(|s| s.user_id == target_id) {
+        return Err(err(StatusCode::NOT_FOUND, "That person isn't a friend who can send to this frame"));
+    }
+    state.db.set_frame_friend_rule(&frame_id, &target_id, rule).map_err(db_err)?;
+    Ok(Json(json!({ "user_id": target_id, "rule": rule })))
+}
+
 #[derive(Deserialize)]
 pub struct FrameMemberUpsertIn {
     pub user_id: String,

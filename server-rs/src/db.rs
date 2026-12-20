@@ -272,6 +272,14 @@ pub struct FrameMemberDetail {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct FrameFriendSender {
+    pub user_id: String,
+    pub name: String,
+    pub avatar_url: String,
+    pub rule: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct CirclePeerBrief {
     pub user_id: String,
     pub name: String,
@@ -718,6 +726,14 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_telemetry_time
                 ON telemetry_history(recorded_at DESC);
 
+            CREATE TABLE IF NOT EXISTS frame_friend_rules (
+                frame_id TEXT NOT NULL REFERENCES frames(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                rule TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (frame_id, user_id)
+            );
+
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -768,7 +784,7 @@ impl Database {
             ("allow_friend_notes", "ALTER TABLE frames ADD COLUMN allow_friend_notes INTEGER NOT NULL DEFAULT 1"),
             ("is_nsfw", "ALTER TABLE frames ADD COLUMN is_nsfw INTEGER NOT NULL DEFAULT 0"),
             ("guest_mode", "ALTER TABLE frames ADD COLUMN guest_mode INTEGER NOT NULL DEFAULT 0"),
-            ("friend_photo_mode", "ALTER TABLE frames ADD COLUMN friend_photo_mode TEXT NOT NULL DEFAULT 'off'"),
+            ("friend_photo_mode", "ALTER TABLE frames ADD COLUMN friend_photo_mode TEXT NOT NULL DEFAULT 'approve'"),
             ("storage_kind", "ALTER TABLE frames ADD COLUMN storage_kind TEXT"),
             ("storage_total_kb", "ALTER TABLE frames ADD COLUMN storage_total_kb INTEGER"),
             ("storage_used_kb", "ALTER TABLE frames ADD COLUMN storage_used_kb INTEGER"),
@@ -780,6 +796,26 @@ impl Database {
             if !frame_cols.contains(col) {
                 conn.execute(ddl, []).map_err(|e| e.to_string())?;
             }
+        }
+
+        // One-time: friend photos default to "ask me first" (was "off"). Owners still approve
+        // every photo, so flipping frames that were left at the old default is safe.
+        let flipped: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'migr_friend_photo_default_approve'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if flipped.is_none() {
+            conn.execute("UPDATE frames SET friend_photo_mode = 'approve' WHERE friend_photo_mode = 'off'", [])
+                .map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO app_settings (key, value) VALUES ('migr_friend_photo_default_approve', '1')",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
         }
 
         // Photo privacy & temporary friend photo drop columns
@@ -956,8 +992,8 @@ impl Database {
             ];
             for (slug, name, sub) in starters {
                 conn.execute(
-                    "INSERT INTO frames (id, slug, name, subtitle, token, orientation, refresh_hours, shuffle, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'landscape', 24, 1, ?6)",
+                    "INSERT INTO frames (id, slug, name, subtitle, token, orientation, refresh_hours, shuffle, friend_photo_mode, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'landscape', 24, 1, 'approve', ?6)",
                     params![
                         Uuid::new_v4().to_string(),
                         slug,
@@ -1136,8 +1172,8 @@ impl Database {
                 None
             };
             conn.execute(
-                "INSERT INTO frames (id, slug, name, subtitle, token, orientation, refresh_hours, shuffle, adoptable, adoption_code, display_profile, is_nsfw, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                "INSERT INTO frames (id, slug, name, subtitle, token, orientation, refresh_hours, shuffle, adoptable, adoption_code, display_profile, is_nsfw, friend_photo_mode, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'approve', ?13)",
                 params![
                     frame_id,
                     slug,
@@ -3147,17 +3183,24 @@ impl Database {
                                 (SELECT COUNT(*) FROM frame_notes fn WHERE fn.frame_id = fr.id) AS note_count,
                                 (SELECT fn.body FROM frame_notes fn WHERE fn.frame_id = fr.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_body,
                                 (SELECT fn.author_name FROM frame_notes fn WHERE fn.frame_id = fr.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_author,
-                                COALESCE(fr.friend_photo_mode, 'off') AS friend_photo_mode
+                                CASE
+                                  WHEN COALESCE(fr.friend_photo_mode, 'off') = 'off' THEN 'off'
+                                  WHEN rl.rule = 'block' THEN 'off'
+                                  WHEN rl.rule = 'auto' THEN 'auto'
+                                  ELSE fr.friend_photo_mode
+                                END AS friend_photo_mode
                          FROM frame_memberships fm
                          INNER JOIN frames fr ON fr.id = fm.frame_id
+                         LEFT JOIN frame_friend_rules rl ON rl.frame_id = fr.id AND rl.user_id = ?2
                          WHERE fm.user_id = ?1 AND fm.role IN ('owner', 'editor')
-                           AND (fr.allow_friend_notes = 1 OR COALESCE(fr.friend_photo_mode, 'off') != 'off')
+                           AND (fr.allow_friend_notes = 1
+                                OR (COALESCE(fr.friend_photo_mode, 'off') != 'off' AND COALESCE(rl.rule, '') != 'block'))
                            AND fr.is_nsfw = 0
                          ORDER BY fr.name ASC",
                     )
                     .map_err(|e| e.to_string())?;
                 let frames: Vec<FriendFrameBrief> = fstmt
-                    .query_map(params![other_id], |r| {
+                    .query_map(params![other_id, user_id], |r| {
                         Ok(FriendFrameBrief {
                             id: r.get(0)?,
                             name: r.get(1)?,
@@ -3233,6 +3276,103 @@ impl Database {
         Ok(false)
     }
 
+    fn friend_rule_conn(conn: &Connection, frame_id: &str, user_id: &str) -> Option<String> {
+        conn.query_row(
+            "SELECT rule FROM frame_friend_rules WHERE frame_id = ?1 AND user_id = ?2",
+            params![frame_id, user_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Friends who could send photos to this frame (accepted friends of an owner/editor who share
+    /// a circle with them), each with this frame's rule for them: "ask" | "auto" | "block".
+    pub fn list_frame_friend_senders(&self, frame_id: &str) -> Result<Vec<FrameFriendSender>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let owners: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT user_id FROM frame_memberships WHERE frame_id = ?1 AND role IN ('owner', 'editor')")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![frame_id], |r| r.get(0))
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+            rows
+        };
+        let members: HashSet<String> = {
+            let mut stmt = conn
+                .prepare("SELECT user_id FROM frame_memberships WHERE frame_id = ?1")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![frame_id], |r| r.get(0))
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+            rows
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for owner in &owners {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT u.id, COALESCE(u.name, ''), u.email, COALESCE(u.avatar_url, '')
+                     FROM friendships f
+                     INNER JOIN users u ON u.id = CASE WHEN f.requester_id = ?1 THEN f.addressee_id ELSE f.requester_id END
+                     WHERE f.status = 'accepted' AND (f.requester_id = ?1 OR f.addressee_id = ?1)
+                       AND u.is_active = 1 AND u.social_enabled = 1",
+                )
+                .map_err(|e| e.to_string())?;
+            let peers: Vec<(String, String, String, String)> = stmt
+                .query_map(params![owner], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+            for (id, name, email, avatar_url) in peers {
+                if members.contains(&id) || !seen.insert(id.clone()) {
+                    continue;
+                }
+                if !Self::users_share_circle_conn(&conn, &id, owner) {
+                    continue;
+                }
+                let rule = Self::friend_rule_conn(&conn, frame_id, &id).unwrap_or_else(|| "ask".to_string());
+                let name = if name.trim().is_empty() {
+                    email.split('@').next().unwrap_or("Friend").to_string()
+                } else {
+                    name
+                };
+                out.push(FrameFriendSender { user_id: id, name, avatar_url, rule });
+            }
+        }
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        Ok(out)
+    }
+
+    /// Sets this frame's rule for one friend. "ask" clears the override.
+    pub fn set_frame_friend_rule(&self, frame_id: &str, user_id: &str, rule: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        match rule {
+            "auto" | "block" => {
+                conn.execute(
+                    "INSERT INTO frame_friend_rules (frame_id, user_id, rule, updated_at) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(frame_id, user_id) DO UPDATE SET rule = excluded.rule, updated_at = excluded.updated_at",
+                    params![frame_id, user_id, rule, utc_now_iso()],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            _ => {
+                conn.execute(
+                    "DELETE FROM frame_friend_rules WHERE frame_id = ?1 AND user_id = ?2",
+                    params![frame_id, user_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Returns `Some("approve")` or `Some("auto")` if `user_id` is an accepted friend (in a shared Circle)
     /// of an owner/editor of `frame_id` and that frame accepts friend photo drops (and is not NSFW).
     pub fn can_friend_drop_photo(&self, frame_id: &str, user_id: &str) -> Result<Option<String>, String> {
@@ -3251,6 +3391,12 @@ impl Database {
         if is_nsfw != 0 || (mode != "approve" && mode != "auto") {
             return Ok(None);
         }
+        // Per-friend override: "block" shuts this person out, "auto" skips approval for them.
+        let mode = match Self::friend_rule_conn(&conn, frame_id, user_id).as_deref() {
+            Some("block") => return Ok(None),
+            Some("auto") => "auto".to_string(),
+            _ => mode,
+        };
         let mut stmt = conn
             .prepare("SELECT user_id FROM frame_memberships WHERE frame_id = ?1 AND role IN ('owner', 'editor')")
             .map_err(|e| e.to_string())?;
