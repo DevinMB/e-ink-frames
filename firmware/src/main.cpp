@@ -841,6 +841,15 @@ bool downloadPhotoBin(const String &photoId, const String &sha) {
   return false;
 }
 
+// ---------- Power baseline (reported with telemetry, firmware 2.4.6+) ----------
+// The previous battery wake's totals survive deep sleep in RTC memory; this wake's
+// Wi-Fi join time and screen time are measured as they happen.
+RTC_DATA_ATTR static uint32_t g_prevAwakeMs = 0;
+RTC_DATA_ATTR static uint32_t g_prevRefreshMs = 0;
+static uint32_t g_refreshMsThisWake = 0;
+static uint32_t g_wifiMsThisWake = 0;
+static const char *g_wakeReason = "boot";  // "timer" | "key" | "usb" | "boot"
+
 void postTelemetry(const BatteryReading &bat, size_t cachedCount, const String &currentPhotoId) {
   String url = cfg.serverUrl;
   while (url.endsWith("/")) url.remove(url.length() - 1);
@@ -863,6 +872,16 @@ void postTelemetry(const BatteryReading &bat, size_t cachedCount, const String &
   doc["cached_count"] = static_cast<int>(cachedCount);
   doc["firmware_version"] = FW_VERSION;
   doc["board_id"] = BOARD_ID;
+  doc["usb_power"] = bat.usbCharging;
+  doc["wake_reason"] = g_wakeReason;
+  if (g_wifiMsThisWake > 0) doc["wifi_ms"] = g_wifiMsThisWake;
+  if (g_prevAwakeMs > 0) {
+    // Report the last battery wake once, then forget it.
+    doc["awake_ms"] = g_prevAwakeMs;
+    doc["refresh_ms"] = g_prevRefreshMs;
+    g_prevAwakeMs = 0;
+    g_prevRefreshMs = 0;
+  }
   // Photo storage so the app can show "room for N more photos".
   uint64_t totalB = 0, usedB = 0;
 #ifndef BOARD_INKY_FEATHER_S2
@@ -963,7 +982,9 @@ void syncNoteOverlay(bool present, const String &sha, const String &url) {
 
 bool syncWithServer(const BatteryReading &bat) {
   if (!isConfigured()) return false;
+  uint32_t wifiStart = millis();
   if (!connectWifi(bat.usbCharging)) return false;
+  g_wifiMsThisWake = millis() - wifiStart;
 
   setLeds(true, false);
 
@@ -1169,6 +1190,7 @@ bool renderPhotoById(const String &photoId, bool showLowBat) {
 #ifndef BOARD_INKY_FEATHER_S2
   if (photoFs->exists(NOTE_OVERLAY_PATH)) ov = photoFs->open(NOTE_OVERLAY_PATH, FILE_READ);
 #endif
+  uint32_t drawStart = millis();
   setEpdPower(true);
   display.begin();
   bool ok = display.displayBinFile(f, cfg.rotate180, showLowBat, cfg.portrait, ov ? &ov : nullptr);
@@ -1176,6 +1198,7 @@ bool renderPhotoById(const String &photoId, bool showLowBat) {
   if (ov) ov.close();
   display.endAndLowPowerPins();
   setEpdPower(false);
+  g_refreshMsThisWake += millis() - drawStart;
 
   if (ok) {
     prefs.begin("framehub", false);
@@ -1347,6 +1370,14 @@ void runUsbConfigWindow(uint32_t durationMs) {
 
 void goToDeepSleepFor(uint64_t seconds) {
   uint64_t sleepUs = seconds * 1000000ULL;
+  // Battery wakes only: a plugged-in stretch can last hours and would skew the baseline.
+  if (!readBattery().usbCharging) {
+    g_prevAwakeMs = millis();
+    g_prevRefreshMs = g_refreshMsThisWake;
+  } else {
+    g_prevAwakeMs = 0;
+    g_prevRefreshMs = 0;
+  }
   Serial.printf("[sleep] Entering ultra-low-power deep sleep for %llu s.\n",
                 static_cast<unsigned long long>(seconds));
   Serial.flush();
@@ -1436,6 +1467,7 @@ void monitorUsbCharging() {
       delay(40);
       if (digitalRead(photopainter::PIN_BTN_KEY) == LOW) {
         bat = readBattery();
+        g_wakeReason = "key";
         syncWithServer(bat);
         showNextCachedPhoto(false);
         lastRefreshMs = millis();
@@ -1473,6 +1505,15 @@ void setup() {
 #else
   bool wokeFromPmuIrq = false;
 #endif
+  if (wakeCause == ESP_SLEEP_WAKEUP_TIMER) {
+    g_wakeReason = "timer";
+  } else if (wokeFromPmuIrq) {
+    g_wakeReason = "usb";
+  } else if (wakeCause == ESP_SLEEP_WAKEUP_EXT0 || wakeCause == ESP_SLEEP_WAKEUP_EXT1) {
+    g_wakeReason = "key";
+  } else {
+    g_wakeReason = "boot";
+  }
 
   pmuOk = initPmu();
 #ifndef BOARD_INKY_FEATHER_S2
