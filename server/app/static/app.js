@@ -284,7 +284,218 @@ async function consumeSharedPwaPhoto() {
 function registerPwaServiceWorker() {
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
+    // Tapping a notification while the app is already open lands here.
+    navigator.serviceWorker.addEventListener("message", (e) => {
+      if (e.data?.type === "framehub-open" && typeof e.data.url === "string") openDeepLink(e.data.url, false);
+    });
   }
+}
+
+// "/?frame=<id>&review=1" (from a notification) opens that frame at its photos-to-approve list.
+async function openDeepLink(href, cleanUrl) {
+  let u;
+  try {
+    u = new URL(href, window.location.origin);
+  } catch (_) {
+    return;
+  }
+  if (u.origin !== window.location.origin) return;
+  const frameId = u.searchParams.get("frame");
+  if (!frameId) return;
+  if (cleanUrl) window.history.replaceState({}, "", "/");
+  if (!state.frames.some((f) => f.id === frameId)) {
+    try {
+      const d = await api("/api/frames");
+      state.frames = d.frames || [];
+    } catch (_) {}
+  }
+  if (!state.frames.some((f) => f.id === frameId)) return;
+  await openFrameView(frameId);
+  if (u.searchParams.get("review") === "1") {
+    const sec = $("#pendingDropsSection");
+    if (sec && !sec.classList.contains("hidden")) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+    else toast("Nothing waiting — it's already been handled");
+  }
+}
+
+// ---------- Phone notifications (Web Push) ----------
+// status: "unsupported" | "needs-install" (iPhone/iPad Safari tab) | "blocked" | "off" | "on"
+const pushUi = { status: "unsupported", deferredInstall: null, busy: false };
+
+window.addEventListener("beforeinstallprompt", (e) => {
+  e.preventDefault();
+  pushUi.deferredInstall = e;
+  renderNotifyUi();
+});
+window.addEventListener("appinstalled", () => {
+  pushUi.deferredInstall = null;
+  renderNotifyUi();
+});
+
+function isAppleMobile() {
+  const ua = navigator.userAgent || "";
+  return /iPhone|iPad|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+
+function isStandaloneApp() {
+  return window.matchMedia?.("(display-mode: standalone)").matches || navigator.standalone === true;
+}
+
+function pushSupported() {
+  return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+}
+
+function b64urlToBytes(s) {
+  const pad = "=".repeat((4 - (s.length % 4)) % 4);
+  const raw = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+}
+
+async function currentPushSubscription() {
+  if (!pushSupported()) return null;
+  const reg = await navigator.serviceWorker.ready;
+  return reg.pushManager.getSubscription();
+}
+
+async function refreshPushStatus() {
+  if (!state.user) return;
+  if (isAppleMobile() && !isStandaloneApp()) pushUi.status = "needs-install";
+  else if (!pushSupported()) pushUi.status = "unsupported";
+  else if (Notification.permission === "denied") pushUi.status = "blocked";
+  else {
+    try {
+      const sub = Notification.permission === "granted" ? await currentPushSubscription() : null;
+      pushUi.status = sub ? "on" : "off";
+      // Keep the server's copy fresh (browsers rotate subscriptions now and then).
+      if (sub) await sendSubscription(sub).catch(() => {});
+    } catch (_) {
+      pushUi.status = "off";
+    }
+  }
+  renderNotifyUi();
+}
+
+async function sendSubscription(sub) {
+  await api("/api/push/subscribe", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(sub.toJSON()),
+  });
+}
+
+async function enablePush() {
+  if (pushUi.busy) return;
+  if (pushUi.status === "needs-install") {
+    $("#installHelpModal").classList.remove("hidden");
+    return;
+  }
+  if (pushUi.status === "blocked") {
+    toast("Notifications are blocked for this site. Allow them in your browser's site settings, then try again.");
+    return;
+  }
+  pushUi.busy = true;
+  try {
+    const perm = await Notification.requestPermission();
+    if (perm !== "granted") {
+      pushUi.status = perm === "denied" ? "blocked" : "off";
+      renderNotifyUi();
+      return;
+    }
+    const cfg = await api("/api/push/config");
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64urlToBytes(cfg.public_key) });
+    }
+    await sendSubscription(sub);
+    pushUi.status = "on";
+    renderNotifyUi();
+    toast("Notifications are on for this device");
+    api("/api/push/test", { method: "POST" }).catch(() => {});
+  } catch (err) {
+    toast(err.message || "Couldn't turn on notifications");
+  } finally {
+    pushUi.busy = false;
+  }
+}
+
+async function disablePush() {
+  try {
+    const sub = await currentPushSubscription();
+    if (sub) {
+      await api("/api/push/unsubscribe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ endpoint: sub.endpoint }),
+      }).catch(() => {});
+      await sub.unsubscribe();
+    }
+    pushUi.status = "off";
+    renderNotifyUi();
+    toast("Notifications are off for this device");
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+const NOTIFY_SNOOZE_KEY = "framehub_notify_snooze_until";
+
+function notifySnoozed() {
+  try {
+    return Number(localStorage.getItem(NOTIFY_SNOOZE_KEY) || 0) > Date.now();
+  } catch (_) {
+    return false;
+  }
+}
+
+// Only people who approve friend photos (frame owners/editors) need the nudge.
+function approvesFriendPhotos() {
+  return state.frames.some((f) => f.user_role === "owner" || f.user_role === "editor");
+}
+
+function renderNotifyUi() {
+  const s = pushUi.status;
+  const toggle = $("#notifyToggleBtn");
+  if (toggle) {
+    toggle.classList.toggle("hidden", !state.user || s === "unsupported");
+    toggle.textContent = "Notifications";
+    toggle.classList.toggle("is-on", s === "on");
+    toggle.setAttribute("aria-pressed", s === "on" ? "true" : "false");
+    toggle.title = s === "on" ? "Notifications are on for this device. Click to turn off." : "Turn on notifications for this device";
+  }
+  renderPendingNotifyHint();
+  const card = $("#homeNotifyCard");
+  if (!card) return;
+  const show =
+    (s === "off" || s === "needs-install") && approvesFriendPhotos() && !notifySnoozed() && isTourCompleted();
+  card.classList.toggle("hidden", !show);
+  if (!show) return;
+  if (s === "needs-install") {
+    $("#homeNotifyTitle").textContent = "Add FrameHub to your Home Screen";
+    $("#homeNotifyCopy").textContent = "Then you'll get a notification when a friend's photo is waiting for your OK.";
+    $("#homeNotifyOnBtn").textContent = "Show me how";
+  } else {
+    $("#homeNotifyTitle").textContent = "Know when a friend sends a photo";
+    $("#homeNotifyCopy").textContent = "Get a notification on this device when a photo is waiting for your OK.";
+    $("#homeNotifyOnBtn").textContent = "Turn on";
+  }
+  $("#homeInstallBtn").classList.toggle("hidden", !(s === "off" && pushUi.deferredInstall));
+}
+
+// Under "Waiting for your approval": the moment a reminder is most obviously useful.
+function renderPendingNotifyHint() {
+  const s = pushUi.status;
+  $("#pendingNotifyHint")?.classList.toggle("hidden", !(s === "off" || s === "needs-install"));
+}
+
+// Once a frame has nothing waiting, clear its notification from this device's tray too.
+async function clearPendingNotifications(frameId) {
+  if (!pushSupported()) return;
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const list = await reg.getNotifications({ tag: `pending-${frameId}` });
+    list.forEach((n) => n.close());
+  } catch (_) {}
 }
 
 // Small "Made by" line under the sign-in card, configured per deployment.
@@ -358,6 +569,8 @@ async function initAuthAndLoad() {
     renderGettingStartedBanners();
     if (isAdminUser()) initAdminUsageDiary();
     await consumeSharedPwaPhoto();
+    await openDeepLink(window.location.href, true);
+    refreshPushStatus();
   } catch (err) {
     toast(err.message);
   }
@@ -1059,6 +1272,7 @@ function renderStage() {
     pendGrid.textContent = "";
     const showPending = canEdit && pendingPhotos.length > 0;
     pendSec.classList.toggle("hidden", !showPending);
+    if (canEdit && !pendingPhotos.length) clearPendingNotifications(frame.id);
     if (showPending) {
       $("#pendingDropsCount").textContent = `${pendingPhotos.length} pending`;
       for (const p of pendingPhotos) {
@@ -5964,6 +6178,24 @@ function bindEvents() {
   });
 
   // Guided Tour & Getting Started controls
+  $("#homeNotifyOnBtn")?.addEventListener("click", () => enablePush());
+  $("#pendingNotifyBtn")?.addEventListener("click", () => enablePush());
+  $("#homeNotifyLaterBtn")?.addEventListener("click", () => {
+    try {
+      localStorage.setItem(NOTIFY_SNOOZE_KEY, String(Date.now() + 30 * 86400 * 1000));
+    } catch (_) {}
+    renderNotifyUi();
+    toast("You can turn notifications on anytime from the menu");
+  });
+  $("#homeInstallBtn")?.addEventListener("click", async () => {
+    const p = pushUi.deferredInstall;
+    if (!p) return;
+    pushUi.deferredInstall = null;
+    p.prompt();
+    await p.userChoice.catch(() => {});
+    renderNotifyUi();
+  });
+  $("#notifyToggleBtn")?.addEventListener("click", () => (pushUi.status === "on" ? disablePush() : enablePush()));
   $("#homeStartTourBtn")?.addEventListener("click", () => openGuidedTour(0));
   $("#frameStartTourBtn")?.addEventListener("click", () => openGuidedTour(0));
   $("#homeDismissTourBtn")?.addEventListener("click", () => markTourCompleted(true));
@@ -6343,6 +6575,7 @@ function renderGettingStartedBanners() {
   const show = !isTourCompleted();
   $("#homeGettingStarted")?.classList.toggle("hidden", !show);
   $("#frameGettingStarted")?.classList.toggle("hidden", !show);
+  renderNotifyUi();
 }
 
 async function markTourCompleted(showToast = false) {

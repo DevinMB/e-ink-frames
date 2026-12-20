@@ -3949,14 +3949,15 @@ body.diary-active .admin-body {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 2px;
   margin-top: 6px;
 }
 
 .sidebar-util-btn {
-  flex: 1 1 0;
+  flex: 1 1 auto;
   font-size: 12.5px;
-  padding: 7px 10px;
+  padding: 7px 6px;
+  white-space: nowrap;
   border-radius: 10px;
   text-align: center;
   justify-content: center;
@@ -5711,4 +5712,49 @@ button.pa-row {
   font-weight: 600;
   padding: 6px 14px;
   cursor: pointer;
+}
+
+/* ---------- Notifications nudge & install help ---------- */
+.notify-card {
+  background: #fff;
+  border-color: var(--border);
+}
+
+.install-steps {
+  margin: 16px 24px 18px;
+  padding-left: 20px;
+  display: grid;
+  gap: 10px;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.install-share-glyph {
+  display: inline-flex;
+  vertical-align: -2px;
+  color: #0a84ff;
+}
+
+.pending-notify-hint {
+  margin: 10px 0 0;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.pending-notify-hint .link-btn {
+  font-size: inherit;
+  padding: 0;
+  margin-left: 2px;
+}
+
+#notifyToggleBtn.is-on::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: #22a06b;
+  vertical-align: 1px;
 }

@@ -7,6 +7,7 @@ pub mod db;
 pub mod displays;
 pub mod imaging;
 pub mod metrics;
+pub mod push;
 pub mod routes;
 pub mod security;
 
@@ -83,6 +84,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/auth/login", post(routes::auth_login))
         .route("/api/auth/logout", post(routes::auth_logout))
         .route("/api/me/tour", post(routes::api_update_my_tour))
+        .route("/api/push/config", get(routes::api_push_config))
+        .route("/api/push/subscribe", post(routes::api_push_subscribe))
+        .route("/api/push/unsubscribe", post(routes::api_push_unsubscribe))
+        .route("/api/push/test", post(routes::api_push_test))
         // Protected Media
         .route("/media/*rel_path", get(routes::serve_media))
         // Frames & Encrypted Wi-Fi
@@ -1503,6 +1508,58 @@ pub async fn run_self_tests() -> Result<(), String> {
         out
     };
 
+    // 20p. Phone notifications: the frame owner turns them on; a pending friend photo pings them.
+    crate::push::test_sink_enable();
+    let push_req = |method: Method, uri: &str, cookie: &str, body: String| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let (st, _, cb) = send(&app, push_req(Method::GET, "/api/push/config", &buddy1_cookie, String::new())).await;
+    assert_eq!(st, StatusCode::OK);
+    let pk = serde_json::from_slice::<Value>(&cb).unwrap()["public_key"].as_str().unwrap().to_string();
+    assert_eq!(pk.len(), 87, "65-byte P-256 key, base64url");
+    let (_, _, cb2) = send(&app, push_req(Method::GET, "/api/push/config", &buddy2_cookie, String::new())).await;
+    assert_eq!(serde_json::from_slice::<Value>(&cb2).unwrap()["public_key"], pk.as_str(), "one key for the site");
+    {
+        use base64::Engine;
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let ua = p256::SecretKey::random(&mut rand::rngs::OsRng);
+        let p256dh = b64.encode(ua.public_key().to_encoded_point(false).as_bytes());
+        let auth = b64.encode([7u8; 16]);
+        let sub = |ep: &str| json!({ "endpoint": ep, "keys": { "p256dh": p256dh, "auth": auth } }).to_string();
+        // Only real push services are accepted (no making the server call arbitrary URLs).
+        for bad in ["http://fcm.googleapis.com/x", "https://127.0.0.1/x", "https://attacker.example/fcm.googleapis.com"] {
+            let (st, _, _) = send(&app, push_req(Method::POST, "/api/push/subscribe", &buddy1_cookie, sub(bad))).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let (st, _, _) = send(
+            &app,
+            push_req(Method::POST, "/api/push/subscribe", &buddy1_cookie,
+                json!({ "endpoint": "https://fcm.googleapis.com/fcm/send/t1", "keys": { "p256dh": "AAAA", "auth": auth } }).to_string()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "bad keys rejected");
+        let (st, _, _) = send(&app, push_req(Method::POST, "/api/push/subscribe", &buddy1_cookie, sub("https://fcm.googleapis.com/fcm/send/t1"))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, _, cb) = send(&app, push_req(Method::GET, "/api/push/config", &buddy1_cookie, String::new())).await;
+        assert_eq!(serde_json::from_slice::<Value>(&cb).unwrap()["devices"], 1);
+        // Signed out: no subscribing.
+        let (st, _, _) = send(&app, push_req(Method::POST, "/api/push/subscribe", "", sub("https://fcm.googleapis.com/fcm/send/t2"))).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        // Someone else can't remove buddy1's device.
+        let (st, _, _) = send(&app, push_req(Method::POST, "/api/push/unsubscribe", &buddy2_cookie, sub("https://fcm.googleapis.com/fcm/send/t1"))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, _, cb) = send(&app, push_req(Method::GET, "/api/push/config", &buddy1_cookie, String::new())).await;
+        assert_eq!(serde_json::from_slice::<Value>(&cb).unwrap()["devices"], 1);
+    }
+    let _ = crate::push::test_sink_take();
+
     let bnd = "----FrameHubDropBoundary99";
     let drop_body = build_drop_mp(bnd, &jpg, "Surprise from Buddy2!", "24");
     let (st, _, db_resp) = send(
@@ -1520,6 +1577,21 @@ pub async fn run_self_tests() -> Result<(), String> {
     let drop_j: Value = serde_json::from_slice(&db_resp).unwrap();
     assert_eq!(drop_j["drop"]["approval_status"], "pending");
     let drop_id = drop_j["drop"]["id"].as_str().unwrap().to_string();
+
+    // The owner got exactly one notification that deep-links to the review screen; the sender none.
+    let mut pushed = Vec::new();
+    for _ in 0..50 {
+        pushed = crate::push::test_sink_take();
+        if !pushed.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    let pj: Value = serde_json::from_str(&pushed[0].1).unwrap();
+    assert!(pj["title"].as_str().unwrap().contains("sent you a photo"), "{pj}");
+    assert_eq!(pj["url"], format!("/?frame={}&review=1", frame.id));
+    assert_eq!(pj["tag"], format!("pending-{}", frame.id));
 
     // Pending drop MUST NOT appear in device manifest yet
     let (st, _, mb3) = send(

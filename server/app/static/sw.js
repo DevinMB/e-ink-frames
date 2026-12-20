@@ -1,5 +1,5 @@
-/* FrameHub PWA Service Worker — app-shell cache + Web Share Target handoff */
-const CACHE_NAME = "framehub-shell-v48";
+/* FrameHub PWA Service Worker — app-shell cache, Web Share Target handoff, push notifications */
+const CACHE_NAME = "framehub-shell-v49";
 const SHELL_URLS = [
   "/manifest.webmanifest",
   "/static/icons/icon.svg",
@@ -65,5 +65,41 @@ self.addEventListener("fetch", (event) => {
   // Network-first for HTML/CSS/JS so updates roll out instantly
   event.respondWith(
     fetch(event.request).catch(() => caches.match(event.request))
+  );
+});
+
+// ---------- Push notifications ----------
+self.addEventListener("push", (event) => {
+  let data = {};
+  try {
+    data = event.data ? event.data.json() : {};
+  } catch (_) {}
+  const title = data.title || "FrameHub";
+  event.waitUntil(
+    self.registration.showNotification(title, {
+      body: data.body || "",
+      icon: "/static/icons/icon-192.png",
+      badge: "/static/icons/badge-96.png",
+      tag: data.tag || "framehub",
+      renotify: Boolean(data.tag),
+      data: { url: typeof data.url === "string" && data.url.startsWith("/") ? data.url : "/" },
+    })
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const url = new URL(event.notification.data?.url || "/", self.location.origin).href;
+  event.waitUntil(
+    (async () => {
+      const wins = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+      const app = wins.find((w) => new URL(w.url).origin === self.location.origin);
+      if (app) {
+        await app.focus();
+        app.postMessage({ type: "framehub-open", url });
+        return;
+      }
+      await self.clients.openWindow(url);
+    })()
   );
 });

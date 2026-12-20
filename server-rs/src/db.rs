@@ -739,6 +739,17 @@ impl Database {
                 value TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS push_subscriptions (
+                endpoint TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                p256dh TEXT NOT NULL,
+                auth TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_push_subs_user
+                ON push_subscriptions(user_id);
+
             CREATE TABLE IF NOT EXISTS usage_diary (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 at REAL NOT NULL,
@@ -4216,6 +4227,99 @@ impl Database {
         }
     }
 
+    pub fn setting_get(&self, key: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::setting_get_conn(&conn, key)
+    }
+
+    pub fn setting_set(&self, key: &str, value: Option<&str>) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::setting_set_conn(&conn, key, value)
+    }
+
+    // ---------- Web Push subscriptions (one row per browser/device) ----------
+
+    /// Saves a device's subscription. An endpoint belongs to one browser, so if someone else
+    /// signs in on that browser, it moves to them.
+    pub fn upsert_push_subscription(&self, user_id: &str, endpoint: &str, p256dh: &str, auth: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Keep a sane cap per person (phones re-subscribe now and then; old endpoints die off).
+        conn.execute(
+            "DELETE FROM push_subscriptions WHERE user_id = ?1 AND endpoint NOT IN (
+                 SELECT endpoint FROM push_subscriptions WHERE user_id = ?1 ORDER BY created_at DESC LIMIT 9)",
+            params![user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO push_subscriptions (endpoint, user_id, p256dh, auth, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh,
+               auth = excluded.auth, created_at = excluded.created_at",
+            params![endpoint, user_id, p256dh, auth, utc_now_iso()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_push_subscriptions(&self, user_id: &str) -> Result<Vec<PushSubscriptionRow>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare("SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(PushSubscriptionRow { endpoint: r.get(0)?, p256dh: r.get(1)?, auth: r.get(2)? })
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn delete_push_subscription(&self, endpoint: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?1", params![endpoint])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Removes a subscription only if it belongs to this user.
+    pub fn delete_user_push_subscription(&self, user_id: &str, endpoint: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM push_subscriptions WHERE endpoint = ?1 AND user_id = ?2",
+            params![endpoint, user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// People who can approve friend photos on a frame (its owners and editors), active only.
+    pub fn frame_approver_ids(&self, frame_id: &str) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT m.user_id FROM frame_memberships m INNER JOIN users u ON u.id = m.user_id
+                 WHERE m.frame_id = ?1 AND m.role IN ('owner', 'editor') AND u.is_active = 1",
+            )
+            .map_err(|e| e.to_string())?;
+        let ids = stmt
+            .query_map(params![frame_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        Ok(ids)
+    }
+
+    pub fn count_pending_friend_photos(&self, frame_id: &str) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT COUNT(*) FROM photos WHERE frame_id = ?1 AND approval_status = 'pending'",
+            params![frame_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())
+    }
+
     pub fn diary_until_secs(&self) -> i64 {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Self::setting_get_conn(&conn, "usage.until")
@@ -4456,4 +4560,11 @@ fn dir_size_bytes(path: &std::path::Path) -> u64 {
         }
     }
     total
+}
+
+#[derive(Debug, Clone)]
+pub struct PushSubscriptionRow {
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
 }
