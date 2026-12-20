@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=50" />
+  <link rel="stylesheet" href="/static/styles.css?v=51" />
   <script type="module" src="/static/vendor/esp-web-tools-10.5.2/install-button.js"></script>
 </head>
 <body>
@@ -1234,6 +1234,15 @@
               <div class="obs-event-feed" id="obsEventFeed"></div>
             </div>
           </div>
+          <div class="obs-card obs-errors-card">
+            <div class="obs-card-head">
+              <div>
+                <h3>App errors on people's devices</h3>
+                <p class="obs-card-sub" id="obsClientErrSub">Last 7 days</p>
+              </div>
+            </div>
+            <div class="obs-errors" id="obsClientErrors"></div>
+          </div>
           <p class="obs-footnote">Using Prometheus or Grafana? <button class="link-btn" id="obsCopyPromBtn" type="button">Copy the metrics URL</button></p>
         </section>
 
@@ -1431,6 +1440,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=50"></script>
+  <script src="/static/app.js?v=51"></script>
 </body>
 </html>

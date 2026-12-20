@@ -43,6 +43,8 @@ pub struct FrameHealthRow {
     pub history: Vec<TelemetrySample>,
     pub battery: crate::battery::BatteryHealth,
     pub power: PowerStats,
+    /// Admin asked to be pinged if this frame goes quiet.
+    pub watch_offline: bool,
 }
 
 /// Averages of what each wake cost over the last week (firmware 2.4.6+ reports these).
@@ -54,6 +56,8 @@ pub struct PowerStats {
     pub avg_refresh_s: Option<f64>,
     /// e.g. {"timer": 12, "key": 3, "usb": 1}
     pub wake_reasons: std::collections::BTreeMap<String, i64>,
+    /// Unexpected restarts this week, e.g. {"crash": 1, "brownout": 2}. Empty is good.
+    pub bad_resets: std::collections::BTreeMap<String, i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -752,6 +756,20 @@ impl Database {
                 value TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS client_errors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                at TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                message TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT '',
+                line INTEGER,
+                col INTEGER,
+                page TEXT NOT NULL DEFAULT '',
+                agent TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_client_errors_at ON client_errors(at DESC);
+
             CREATE TABLE IF NOT EXISTS push_subscriptions (
                 endpoint TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -901,6 +919,7 @@ impl Database {
                 ("awake_ms", "ALTER TABLE telemetry_history ADD COLUMN awake_ms INTEGER"),
                 ("wifi_ms", "ALTER TABLE telemetry_history ADD COLUMN wifi_ms INTEGER"),
                 ("refresh_ms", "ALTER TABLE telemetry_history ADD COLUMN refresh_ms INTEGER"),
+                ("reset_reason", "ALTER TABLE telemetry_history ADD COLUMN reset_reason TEXT"),
             ] {
                 if !tcols.contains(col) {
                     conn.execute(ddl, []).map_err(|e| e.to_string())?;
@@ -4113,6 +4132,7 @@ impl Database {
                     Utc::now(),
                 ),
                 power: Self::power_stats_conn(&conn, &f.id),
+                watch_offline: Self::setting_get_conn(&conn, &format!("offline_watch:{}", f.id)).is_some(),
             });
         }
 
@@ -4338,6 +4358,7 @@ impl Database {
 
     /// People who can approve friend photos on a frame (its owners and editors), active only.
     /// Adds this wake's power details to the telemetry row just recorded for the frame.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_power_details(
         &self,
         frame_id: &str,
@@ -4346,16 +4367,17 @@ impl Database {
         awake_ms: Option<i64>,
         wifi_ms: Option<i64>,
         refresh_ms: Option<i64>,
+        reset_reason: Option<&str>,
     ) -> Result<(), String> {
-        if usb_power.is_none() && wake_reason.is_none() && awake_ms.is_none() && wifi_ms.is_none() && refresh_ms.is_none() {
+        if usb_power.is_none() && wake_reason.is_none() && awake_ms.is_none() && wifi_ms.is_none() && refresh_ms.is_none() && reset_reason.is_none() {
             return Ok(());
         }
         let ms = |v: Option<i64>| v.map(|x| x.clamp(0, 30 * 60 * 1000));
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
-            "UPDATE telemetry_history SET usb_power = ?2, wake_reason = ?3, awake_ms = ?4, wifi_ms = ?5, refresh_ms = ?6
+            "UPDATE telemetry_history SET usb_power = ?2, wake_reason = ?3, awake_ms = ?4, wifi_ms = ?5, refresh_ms = ?6, reset_reason = ?7
              WHERE id = (SELECT MAX(id) FROM telemetry_history WHERE frame_id = ?1)",
-            params![frame_id, usb_power.map(|b| b as i64), wake_reason, ms(awake_ms), ms(wifi_ms), ms(refresh_ms)],
+            params![frame_id, usb_power.map(|b| b as i64), wake_reason, ms(awake_ms), ms(wifi_ms), ms(refresh_ms), reset_reason],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -4411,7 +4433,119 @@ impl Database {
                 out.wake_reasons = rows.flatten().collect();
             }
         }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT reset_reason, COUNT(*) FROM telemetry_history
+             WHERE frame_id = ?1 AND recorded_at >= ?2 AND reset_reason IN ('crash', 'brownout', 'watchdog')
+             GROUP BY reset_reason",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![frame_id, since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                out.bad_resets = rows.flatten().collect();
+            }
+        }
         out
+    }
+
+    // ---------- Errors from people's browsers (admin-only view) ----------
+
+    /// Keeps the newest 500 / last 30 days. Returns false when this person already sent
+    /// plenty in the last hour (a looping error shouldn't flood the table).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_client_error(
+        &self,
+        user_id: &str,
+        message: &str,
+        source: &str,
+        line: Option<i64>,
+        col: Option<i64>,
+        page: &str,
+        agent: &str,
+    ) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let hour_ago = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let recent: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM client_errors WHERE user_id = ?1 AND at >= ?2",
+                params![user_id, hour_ago],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if recent >= 20 {
+            return Ok(false);
+        }
+        conn.execute(
+            "INSERT INTO client_errors (at, user_id, message, source, line, col, page, agent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![utc_now_iso(), user_id, message, source, line, col, page, agent],
+        )
+        .map_err(|e| e.to_string())?;
+        let cutoff = (Utc::now() - chrono::Duration::days(30)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "DELETE FROM client_errors WHERE at < ?1 OR id <= (SELECT id FROM client_errors ORDER BY id DESC LIMIT 1 OFFSET 500)",
+            params![cutoff],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    /// Recent app errors grouped by message, newest first, with who hit them.
+    pub fn client_error_summary(&self) -> Result<serde_json::Value, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let week_ago = (Utc::now() - chrono::Duration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let total_7d: i64 = conn
+            .query_row("SELECT COUNT(*) FROM client_errors WHERE at >= ?1", params![week_ago], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT e.message, e.source, e.line, e.page, e.agent, COUNT(*) AS n, MAX(e.at) AS last_at,
+                        COUNT(DISTINCT e.user_id) AS people,
+                        COALESCE(NULLIF(MAX(u.name), ''), MAX(u.email), MAX(e.user_id)) AS someone
+                 FROM client_errors e LEFT JOIN users u ON u.id = e.user_id WHERE e.at >= ?1
+                 GROUP BY e.message, e.source, e.line ORDER BY last_at DESC LIMIT 25",
+            )
+            .map_err(|e| e.to_string())?;
+        let groups: Vec<serde_json::Value> = stmt
+            .query_map(params![week_ago], |r| {
+                Ok(serde_json::json!({
+                    "message": r.get::<_, String>(0)?,
+                    "source": r.get::<_, String>(1)?,
+                    "line": r.get::<_, Option<i64>>(2)?,
+                    "page": r.get::<_, String>(3)?,
+                    "agent": r.get::<_, String>(4)?,
+                    "count": r.get::<_, i64>(5)?,
+                    "last_at": r.get::<_, String>(6)?,
+                    "people": r.get::<_, i64>(7)?,
+                    "someone": r.get::<_, Option<String>>(8)?,
+                }))
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        Ok(serde_json::json!({ "total_7d": total_7d, "groups": groups }))
+    }
+
+    /// Watched frames (admin opted in) that have gone quiet: (frame, hours since last seen).
+    pub fn silent_watched_frames(&self) -> Result<Vec<(FrameRow, i64)>, String> {
+        let ids: Vec<String> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut stmt = conn
+                .prepare("SELECT substr(key, 15) FROM app_settings WHERE key LIKE 'offline_watch:%'")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+            rows.flatten().collect()
+        };
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(f) = self.get_frame(&id)? else { continue };
+            let Some(seen) = f.last_seen_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()) else {
+                continue;
+            };
+            let since = Utc::now() - seen.with_timezone(&Utc);
+            // Same line the admin table uses for "not heard from": two missed check-ins + an hour.
+            let allowed = chrono::Duration::hours(f.refresh_hours.max(1) * 2 + 1);
+            if since > allowed {
+                out.push((f, since.num_hours()));
+            }
+        }
+        Ok(out)
     }
 
     pub fn admin_user_ids(&self) -> Result<Vec<String>, String> {
