@@ -775,6 +775,118 @@ pub async fn api_update_my_tour(
     Ok(Json(json!({ "tour_completed": body.completed })))
 }
 
+// ---------- Phone notifications (Web Push) ----------
+
+pub async fn api_push_config(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let key = crate::push::public_key(&state.db, &state.cfg)
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Notifications are unavailable"))?;
+    let devices = state.db.list_push_subscriptions(&user.id).map_err(db_err)?.len();
+    Ok(Json(json!({ "public_key": key, "devices": devices })))
+}
+
+#[derive(Deserialize)]
+pub struct PushKeysIn {
+    pub p256dh: String,
+    pub auth: String,
+}
+
+#[derive(Deserialize)]
+pub struct PushSubscribeIn {
+    pub endpoint: String,
+    pub keys: Option<PushKeysIn>,
+}
+
+pub async fn api_push_subscribe(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<PushSubscribeIn>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let keys = body
+        .keys
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Subscription keys are missing"))?;
+    if body.endpoint.len() > 1024 || !crate::push::endpoint_allowed(&body.endpoint) {
+        return Err(err(StatusCode::BAD_REQUEST, "This browser's push service isn't supported"));
+    }
+    if !crate::push::keys_valid(&keys.p256dh, &keys.auth) {
+        return Err(err(StatusCode::BAD_REQUEST, "Subscription keys are invalid"));
+    }
+    state
+        .db
+        .upsert_push_subscription(&user.id, &body.endpoint, &keys.p256dh, &keys.auth)
+        .map_err(db_err)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn api_push_unsubscribe(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<PushSubscribeIn>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    state
+        .db
+        .delete_user_push_subscription(&user.id, &body.endpoint)
+        .map_err(db_err)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// "Send me a test" so people can see what a notification looks like right after turning it on.
+pub async fn api_push_test(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let notice = crate::push::Notice {
+        title: "Notifications are on".into(),
+        body: "You'll hear from FrameHub when a friend's photo is waiting for your OK.".into(),
+        url: "/".into(),
+        tag: "framehub-test".into(),
+    };
+    crate::push::notify_users(&state.db, &state.cfg, std::slice::from_ref(&user.id), &notice).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Tells a frame's owners and editors (not the sender) that a friend photo needs their OK.
+fn notify_pending_friend_photo(state: &Arc<AppState>, frame: &FrameRow, sender_id: &str, sender_name: &str) {
+    let recipients: Vec<String> = state
+        .db
+        .frame_approver_ids(&frame.id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| id != sender_id)
+        .collect();
+    if recipients.is_empty() {
+        return;
+    }
+    let pending = state.db.count_pending_friend_photos(&frame.id).unwrap_or(1).max(1);
+    let (title, body) = if pending > 1 {
+        (
+            format!("{pending} photos are waiting for your OK"),
+            format!("Newest from {sender_name}, for {}. Tap to review.", frame.name),
+        )
+    } else {
+        (
+            format!("{sender_name} sent you a photo"),
+            format!("It's waiting for your OK before it shows on {}. Tap to review.", frame.name),
+        )
+    };
+    let notice = crate::push::Notice {
+        title,
+        body,
+        url: format!("/?frame={}&review=1", urlencoding::encode(&frame.id)),
+        tag: format!("pending-{}", frame.id),
+    };
+    let st = state.clone();
+    tokio::spawn(async move {
+        crate::push::notify_users(&st.db, &st.cfg, &recipients, &notice).await;
+    });
+}
+
 // ---------- Protected Media ----------
 
 pub async fn serve_media(
@@ -3119,6 +3231,10 @@ pub async fn api_friend_drop_photo(
     };
     state.db.insert_photo(&record).map_err(db_err)?;
     save_render_opts(&state, &record.id, &saved_opts);
+
+    if approval_status == "pending" {
+        notify_pending_friend_photo(&state, &frame, &user.id, &record.sender_name);
+    }
 
     if mode == "auto" {
         let _ = state.db.update_frame(
