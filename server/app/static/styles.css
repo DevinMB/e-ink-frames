@@ -3931,21 +3931,6 @@ body.diary-active .admin-body {
   color: var(--ink-muted);
 }
 
-.member-add-row {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-}
-
-.member-add-row select {
-  flex: 1;
-  min-width: 0;
-}
-
-.member-add-row #addMemberRole {
-  flex: 0 0 96px;
-}
-
 @media (max-width: 600px) {
   .pending-drop-card {
     flex-direction: column;
@@ -3957,13 +3942,6 @@ body.diary-active .admin-body {
     height: 130px;
   }
 
-  .member-add-row {
-    flex-wrap: wrap;
-  }
-
-  .member-add-row #addMemberRole {
-    flex: 1 1 110px;
-  }
 }
 
 /* ---------- Getting Started Banner & Responsive Guided Tour ---------- */
@@ -4874,4 +4852,63 @@ body.touring .toast-stack {
   outline: none;
   border-color: var(--brass);
   box-shadow: 0 0 0 3px var(--brass-soft);
+}
+
+/* Share picker (who can view this frame) */
+.share-add {
+  margin-top: 4px;
+}
+
+.share-picker {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin-top: 0;
+  background: var(--bg-surface);
+}
+
+.share-picker .fx-picker-top .fx-sub {
+  font-weight: 600;
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.share-who {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.share-who-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.share-who-text .fx-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.share-role {
+  display: flex;
+  width: 100%;
+  margin-bottom: 8px;
+}
+
+.share-role .seg-btn {
+  flex: 1;
+}
+
+.share-role .seg-btn.active {
+  background: var(--ink);
+  color: #fff;
+}
+
+.share-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 10px;
 }

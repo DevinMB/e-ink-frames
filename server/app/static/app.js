@@ -3132,15 +3132,98 @@ function renumberWifiRows() {
   $("#addWifiRowBtn").disabled = rows.length >= 5;
 }
 
+// Share picker: tap "+ Share with someone", pick a person from a searchable list,
+// then choose what they can do. No cramped native dropdowns.
+const shareState = { peers: [], pickedId: null, role: "viewer" };
+
+function sharePicked() {
+  return shareState.peers.find((p) => p.user_id === shareState.pickedId) || null;
+}
+
+function setSharePicker(open) {
+  const picker = $("#sharePicker");
+  if (!picker) return;
+  picker.classList.toggle("hidden", !open);
+  $("#shareOpenBtn").classList.toggle("hidden", open);
+  $("#shareOpenBtn").setAttribute("aria-expanded", open ? "true" : "false");
+  shareState.pickedId = null;
+  shareState.role = "viewer";
+  if ($("#addMemberSensitive")) $("#addMemberSensitive").checked = false;
+  if (open) {
+    $("#shareSearch").value = "";
+    renderSharePicker();
+    if (window.matchMedia("(hover: hover)").matches && !$("#shareSearch").classList.contains("hidden")) $("#shareSearch").focus();
+  }
+}
+
+function renderSharePicker() {
+  const picked = sharePicked();
+  $("#shareStepPick").classList.toggle("hidden", Boolean(picked));
+  $("#shareStepConfirm").classList.toggle("hidden", !picked);
+  if (picked) {
+    const who = $("#shareWho");
+    who.textContent = "";
+    const av = makeAvatarEl(picked.name, picked.email, picked.avatar_url);
+    av.classList.add("fx-avatar");
+    const txt = document.createElement("div");
+    txt.className = "share-who-text";
+    const nm = document.createElement("div");
+    nm.className = "fx-name";
+    nm.textContent = picked.name || picked.email;
+    const em = document.createElement("div");
+    em.className = "fx-sub";
+    em.textContent = picked.email || "";
+    txt.append(nm, em);
+    who.append(av, txt);
+    $$(".share-role .seg-btn").forEach((b) => {
+      const on = b.dataset.role === shareState.role;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-checked", on ? "true" : "false");
+    });
+    updateMemberShareExplain();
+    return;
+  }
+  const q = ($("#shareSearch").value || "").trim().toLowerCase();
+  $("#shareSearch").classList.toggle("hidden", shareState.peers.length < 6);
+  const results = $("#shareResults");
+  results.textContent = "";
+  const shown = shareState.peers.filter((p) => !q || `${p.name} ${p.email}`.toLowerCase().includes(q));
+  for (const p of shown) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "fx-option";
+    b.setAttribute("role", "option");
+    const av = makeAvatarEl(p.name, p.email, p.avatar_url);
+    av.classList.add("fx-avatar");
+    const nm = document.createElement("span");
+    nm.className = "fx-name";
+    nm.textContent = p.name || p.email;
+    const chev = document.createElement("span");
+    chev.className = "fx-option-act";
+    chev.textContent = "Choose";
+    b.append(av, nm, chev);
+    b.addEventListener("click", () => {
+      shareState.pickedId = p.user_id;
+      renderSharePicker();
+    });
+    results.appendChild(b);
+  }
+  if (!shown.length) {
+    const e = document.createElement("p");
+    e.className = "fx-empty";
+    e.textContent = `No one named "${$("#shareSearch").value.trim()}".`;
+    results.appendChild(e);
+  }
+}
+
 function updateMemberShareExplain() {
   const box = $("#addMemberExplain");
-  const sel = $("#addMemberSelect");
-  const roleSel = $("#addMemberRole");
   const sensCb = $("#addMemberSensitive");
-  if (!box || !sel || !sel.options.length) return;
+  const picked = sharePicked();
+  if (!box || !picked) return;
   const lbl = sensLabel();
-  const name = (sel.options[sel.selectedIndex]?.textContent || "This person").split(" (")[0];
-  const canUpload = roleSel?.value === "editor";
+  const name = picked.name || picked.email || "This person";
+  const canUpload = shareState.role === "editor";
   const allowSens = Boolean(sensCb?.checked);
   const actionTxt = canUpload ? "browse and upload regular photos" : "browse regular photos";
   box.classList.toggle("warn", allowSens);
@@ -3319,11 +3402,11 @@ function bindFriendRuleControls() {
 async function loadFrameMembersUi(frameId) {
   const box = $("#frameMembersBox");
   const list = $("#frameMembersList");
-  const sel = $("#addMemberSelect");
   const addWrap = $("#memberAddWrap");
-  if (!box || !list || !sel) return;
+  if (!box || !list) return;
   list.textContent = "";
-  sel.textContent = "";
+  shareState.peers = [];
+  setSharePicker(false);
   const lbl = sensLabel();
   try {
     const data = await api(`/api/frames/${frameId}/members`);
@@ -3417,14 +3500,7 @@ async function loadFrameMembersUi(frameId) {
         addWrap.classList.add("hidden");
       } else {
         addWrap.classList.remove("hidden");
-        if ($("#addMemberSensitive")) $("#addMemberSensitive").checked = false;
-        for (const peer of peers) {
-          const opt = document.createElement("option");
-          opt.value = peer.user_id;
-          opt.textContent = `${peer.name || peer.email} (${peer.email})`;
-          sel.appendChild(opt);
-        }
-        updateMemberShareExplain();
+        shareState.peers = [...peers].sort((a, b) => (a.name || a.email).localeCompare(b.name || b.email));
       }
     }
   } catch (_) {}
@@ -5844,14 +5920,25 @@ function bindEvents() {
     renumberWifiRows();
   });
 
-  $("#addMemberSelect")?.addEventListener("change", updateMemberShareExplain);
-  $("#addMemberRole")?.addEventListener("change", updateMemberShareExplain);
   $("#addMemberSensitive")?.addEventListener("change", updateMemberShareExplain);
+  $("#shareOpenBtn")?.addEventListener("click", () => setSharePicker(true));
+  $("#shareCancelBtn")?.addEventListener("click", () => setSharePicker(false));
+  $("#shareBackBtn")?.addEventListener("click", () => {
+    shareState.pickedId = null;
+    renderSharePicker();
+  });
+  $("#shareSearch")?.addEventListener("input", renderSharePicker);
+  $$(".share-role .seg-btn").forEach((b) =>
+    b.addEventListener("click", () => {
+      shareState.role = b.dataset.role;
+      renderSharePicker();
+    }),
+  );
 
   $("#addMemberBtn")?.addEventListener("click", async () => {
     const f = activeFrame();
-    const uid = $("#addMemberSelect")?.value;
-    const role = $("#addMemberRole")?.value || "viewer";
+    const uid = shareState.pickedId;
+    const role = shareState.role || "viewer";
     const canViewSensitive = Boolean($("#addMemberSensitive")?.checked);
     if (!f || !uid) return;
     try {
@@ -5860,7 +5947,7 @@ function bindEvents() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ user_id: uid, role, can_view_sensitive: canViewSensitive }),
       });
-      toast("Shared frame access saved");
+      toast(`Shared with ${sharePicked()?.name || "them"}`);
       await loadFrameMembersUi(f.id);
     } catch (err) {
       toast(err.message);

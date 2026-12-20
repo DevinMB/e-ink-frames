@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=42" />
+  <link rel="stylesheet" href="/static/styles.css?v=43" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -672,20 +672,34 @@
           <div class="pairing-title">Who can view this frame's photos</div>
           <p class="field-hint" id="frameMembersHint">By default, nobody else can browse your photos. If you share this frame with someone below, your Sensitive photos still stay completely hidden from them unless you turn that on for them.</p>
           <div id="frameMembersList" class="frame-members-list"></div>
-          <div id="memberAddWrap">
-            <div class="member-add-row" id="memberAddRow">
-              <select id="addMemberSelect" aria-label="Select person to share frame with"></select>
-              <select id="addMemberRole" aria-label="Access level">
-                <option value="viewer">Can view</option>
-                <option value="editor">View &amp; upload</option>
-              </select>
-              <button class="btn-primary-pill btn-sm" id="addMemberBtn" type="button">Share</button>
+          <div id="memberAddWrap" class="share-add">
+            <button class="btn-secondary btn-sm" id="shareOpenBtn" type="button" aria-expanded="false" aria-controls="sharePicker">+ Share with someone</button>
+            <div id="sharePicker" class="fx-picker share-picker hidden">
+              <div id="shareStepPick">
+                <div class="fx-picker-top">
+                  <span class="fx-sub">Who should see this frame's photos?</span>
+                  <button class="btn-ghost btn-sm" id="shareCancelBtn" type="button">Cancel</button>
+                </div>
+                <input type="search" id="shareSearch" class="fx-search" placeholder="Search people" aria-label="Search people" autocomplete="off" />
+                <div id="shareResults" class="fx-results" role="listbox" aria-label="People you can share with"></div>
+              </div>
+              <div id="shareStepConfirm" class="hidden">
+                <div class="share-who" id="shareWho"></div>
+                <div class="segmented share-role" role="radiogroup" aria-label="What they can do">
+                  <button class="seg-btn active" type="button" role="radio" aria-checked="true" data-role="viewer">Can view</button>
+                  <button class="seg-btn" type="button" role="radio" aria-checked="false" data-role="editor">View &amp; upload</button>
+                </div>
+                <label class="checkbox-inline member-sens-opt">
+                  <input type="checkbox" id="addMemberSensitive" />
+                  <span id="addMemberSensitiveText">Also allow viewing Sensitive photos (off by default)</span>
+                </label>
+                <p class="member-explain-box" id="addMemberExplain"></p>
+                <div class="share-actions">
+                  <button class="btn-ghost btn-sm" id="shareBackBtn" type="button">Back</button>
+                  <button class="btn-primary-pill btn-sm" id="addMemberBtn" type="button">Share</button>
+                </div>
+              </div>
             </div>
-            <label class="checkbox-inline member-sens-opt">
-              <input type="checkbox" id="addMemberSensitive" />
-              <span id="addMemberSensitiveText">Also allow viewing Sensitive photos (off by default)</span>
-            </label>
-            <p class="member-explain-box" id="addMemberExplain"></p>
           </div>
         </div>
 
@@ -1383,6 +1397,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=42"></script>
+  <script src="/static/app.js?v=43"></script>
 </body>
 </html>
