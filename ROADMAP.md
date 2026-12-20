@@ -46,3 +46,18 @@ Product roadmap for scaling FrameHub from a 3-frame family build into a polished
 - [x] **Memory-Safe Rust Server (`server-rs/` — Axum + Tokio + Bundled SQLite WAL)**
   - Drop-in compatible with existing `/data/framehub.db`, AES-256-GCM Wi-Fi ciphertexts (`v1:` HKDF-SHA256), session cookies, and ESP32 firmware sync APIs.
   - Defense-in-depth hardening: strict CSP / HSTS / `X-Frame-Options: DENY` / `nosniff` / `Permissions-Policy` / COOP headers, CSRF `Origin` + `Sec-Fetch-Site` validation, per-IP sliding-window rate limiting & adoption-code/login brute-force lockout, image magic-byte validation, 40 MP decompression-bomb guard, full EXIF stripping, canonical path-traversal blocking, constant-time secret comparison, and minimal non-root Debian slim container with zero Python/OpenSSL runtime bloat.
+
+---
+
+## Phase 5 — Battery Intelligence & Power Modes *(In progress)*
+- [ ] **1. Fleet battery health & alerts** (server only)
+  - Per-frame drain rate while on battery (%/day), estimated days until empty, last charge, wake-ups per day.
+  - "Acting unusual" flags: draining much faster than the fleet, sudden drops while asleep, low battery.
+  - Phone notifications: low battery to the frame's owners; unusual-drain alerts to admins. One alert per issue, not a stream.
+- [ ] **2. Power baseline telemetry** (firmware)
+  - Each wake reports whether it's on USB power, why it woke (timer / KEY / plugged in), and how long it spent awake, on Wi-Fi, and redrawing the screen.
+  - Lets us split the cost of a wake between Wi-Fi and the e-ink refresh from real use, not guesses.
+- [ ] **3. Power modes without the jargon**
+  - Plugged in: automatically "live" — checks in every few minutes so notes, "show next" and friend photos land almost immediately.
+  - On battery: one slider, *Longest battery ↔ Most responsive*, that shows the consequence in plain words ("about 4 months per charge", "new photos within an hour"), estimated from real fleet data.
+  - Depends on 2 for honest estimates.

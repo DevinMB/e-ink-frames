@@ -41,6 +41,19 @@ pub struct FrameHealthRow {
     pub refresh_hours: i64,
     pub allow_open_wifi: bool,
     pub history: Vec<TelemetrySample>,
+    pub battery: crate::battery::BatteryHealth,
+    pub power: PowerStats,
+}
+
+/// Averages of what each wake cost over the last week (firmware 2.4.6+ reports these).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PowerStats {
+    pub samples: i64,
+    pub avg_awake_s: Option<f64>,
+    pub avg_wifi_s: Option<f64>,
+    pub avg_refresh_s: Option<f64>,
+    /// e.g. {"timer": 12, "key": 3, "usb": 1}
+    pub wake_reasons: std::collections::BTreeMap<String, i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -871,6 +884,30 @@ impl Database {
                 user_cols.insert(c);
             }
         }
+        {
+            let mut tcols = HashSet::new();
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(telemetry_history)")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?;
+            for c in rows.flatten() {
+                tcols.insert(c);
+            }
+            for (col, ddl) in [
+                ("usb_power", "ALTER TABLE telemetry_history ADD COLUMN usb_power INTEGER"),
+                ("wake_reason", "ALTER TABLE telemetry_history ADD COLUMN wake_reason TEXT"),
+                ("awake_ms", "ALTER TABLE telemetry_history ADD COLUMN awake_ms INTEGER"),
+                ("wifi_ms", "ALTER TABLE telemetry_history ADD COLUMN wifi_ms INTEGER"),
+                ("refresh_ms", "ALTER TABLE telemetry_history ADD COLUMN refresh_ms INTEGER"),
+            ] {
+                if !tcols.contains(col) {
+                    conn.execute(ddl, []).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
         if !user_cols.contains("social_enabled") {
             conn.execute(
                 "ALTER TABLE users ADD COLUMN social_enabled INTEGER NOT NULL DEFAULT 1",
@@ -4070,6 +4107,12 @@ impl Database {
                 refresh_hours: f.refresh_hours,
                 allow_open_wifi: f.allow_open_wifi,
                 history,
+                battery: crate::battery::analyze(
+                    &Self::battery_samples_conn(&conn, &f.id, 14),
+                    self.cfg.low_battery_threshold,
+                    Utc::now(),
+                ),
+                power: Self::power_stats_conn(&conn, &f.id),
             });
         }
 
@@ -4294,6 +4337,96 @@ impl Database {
     }
 
     /// People who can approve friend photos on a frame (its owners and editors), active only.
+    /// Adds this wake's power details to the telemetry row just recorded for the frame.
+    pub fn record_power_details(
+        &self,
+        frame_id: &str,
+        usb_power: Option<bool>,
+        wake_reason: Option<&str>,
+        awake_ms: Option<i64>,
+        wifi_ms: Option<i64>,
+        refresh_ms: Option<i64>,
+    ) -> Result<(), String> {
+        if usb_power.is_none() && wake_reason.is_none() && awake_ms.is_none() && wifi_ms.is_none() && refresh_ms.is_none() {
+            return Ok(());
+        }
+        let ms = |v: Option<i64>| v.map(|x| x.clamp(0, 30 * 60 * 1000));
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE telemetry_history SET usb_power = ?2, wake_reason = ?3, awake_ms = ?4, wifi_ms = ?5, refresh_ms = ?6
+             WHERE id = (SELECT MAX(id) FROM telemetry_history WHERE frame_id = ?1)",
+            params![frame_id, usb_power.map(|b| b as i64), wake_reason, ms(awake_ms), ms(wifi_ms), ms(refresh_ms)],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn battery_samples_conn(conn: &Connection, frame_id: &str, days: i64) -> Vec<crate::battery::BatSample> {
+        let since = (Utc::now() - chrono::Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT recorded_at, battery_pct, battery_mv, usb_power FROM telemetry_history
+             WHERE frame_id = ?1 AND battery_mv IS NOT NULL AND recorded_at >= ?2 ORDER BY id ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![frame_id, since], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?))
+        })
+        .map(|rows| {
+            rows.flatten()
+                .filter_map(|(at, pct, mv, usb)| {
+                    let at = chrono::DateTime::parse_from_rfc3339(&at).ok()?.with_timezone(&Utc);
+                    Some(crate::battery::BatSample { at, pct, mv, usb_power: usb.map(|v| v != 0) })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn battery_health(&self, frame_id: &str) -> crate::battery::BatteryHealth {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        crate::battery::analyze(&Self::battery_samples_conn(&conn, frame_id, 14), self.cfg.low_battery_threshold, Utc::now())
+    }
+
+    fn power_stats_conn(conn: &Connection, frame_id: &str) -> PowerStats {
+        let since = (Utc::now() - chrono::Duration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut out = PowerStats::default();
+        if let Ok((n, a, w, r)) = conn.query_row(
+            "SELECT COUNT(*), AVG(awake_ms), AVG(wifi_ms), AVG(refresh_ms) FROM telemetry_history
+             WHERE frame_id = ?1 AND recorded_at >= ?2 AND (awake_ms IS NOT NULL OR wake_reason IS NOT NULL)",
+            params![frame_id, since],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<f64>>(1)?, r.get::<_, Option<f64>>(2)?, r.get::<_, Option<f64>>(3)?)),
+        ) {
+            let s = |v: Option<f64>| v.map(|ms| (ms / 100.0).round() / 10.0);
+            out.samples = n;
+            out.avg_awake_s = s(a);
+            out.avg_wifi_s = s(w);
+            out.avg_refresh_s = s(r);
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT wake_reason, COUNT(*) FROM telemetry_history
+             WHERE frame_id = ?1 AND recorded_at >= ?2 AND wake_reason IS NOT NULL GROUP BY wake_reason",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![frame_id, since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                out.wake_reasons = rows.flatten().collect();
+            }
+        }
+        out
+    }
+
+    pub fn admin_user_ids(&self) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare("SELECT id FROM users WHERE role = 'admin' AND is_active = 1")
+            .map_err(|e| e.to_string())?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        Ok(ids)
+    }
+
     pub fn frame_approver_ids(&self, frame_id: &str) -> Result<Vec<String>, String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn

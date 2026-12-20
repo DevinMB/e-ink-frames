@@ -5153,7 +5153,7 @@ body.admin-open .diary-fab-wrap {
 
 .fleet-row {
   display: grid;
-  grid-template-columns: 10px minmax(0, 2.4fr) 1.1fr 1fr 0.7fr 1fr 0.6fr 32px;
+  grid-template-columns: 10px minmax(0, 2.2fr) 1fr 1.5fr 0.7fr 0.9fr 0.6fr 32px;
   align-items: center;
   gap: 12px;
   padding: 11px 12px 11px 16px;
@@ -5757,4 +5757,28 @@ button.pa-row {
   border-radius: 50%;
   background: #22a06b;
   vertical-align: 1px;
+}
+
+/* Battery health line under the % in Admin -> Frames */
+.fleet-cell.c-batt {
+  flex-wrap: wrap;
+  row-gap: 1px;
+}
+
+.fleet-cell-sub {
+  display: block;
+  order: 3;
+  flex-basis: 100%;
+  margin-top: 1px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.fleet-cell.warn .fleet-cell-sub {
+  color: #b45309;
 }

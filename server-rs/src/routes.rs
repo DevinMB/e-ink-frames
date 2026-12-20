@@ -806,6 +806,9 @@ pub async fn api_push_subscribe(
     Json(body): Json<PushSubscribeIn>,
 ) -> Result<Json<Value>, ApiError> {
     let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if user.id == "local-admin" {
+        return Err(err(StatusCode::BAD_REQUEST, "Sign in with Google to get notifications on this device"));
+    }
     let keys = body
         .keys
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Subscription keys are missing"))?;
@@ -849,6 +852,51 @@ pub async fn api_push_test(
     };
     crate::push::notify_users(&state.db, &state.cfg, std::slice::from_ref(&user.id), &notice).await;
     Ok(Json(json!({ "ok": true })))
+}
+
+/// Admins hear about frames whose battery behaves oddly (fast drain, sudden drop), at most
+/// once every 3 days per frame and kind, so they can go take a look.
+fn alert_on_unusual_battery(state: &Arc<AppState>, frame: &FrameRow) {
+    let health = state.db.battery_health(&frame.id);
+    let (kind, body) = match health.status.as_str() {
+        "fast_drain" => (
+            "fast_drain",
+            format!(
+                "Losing about {}% a day on battery. That's much faster than it should; worth a look.",
+                health.pct_per_day.unwrap_or_default()
+            ),
+        ),
+        "sudden_drop" => (
+            "sudden_drop",
+            "Its battery dropped suddenly while unplugged. Could be a bad battery or a stuck wake-up.".to_string(),
+        ),
+        _ => return,
+    };
+    let key = format!("battery_alert:{}:{kind}", frame.id);
+    let recent = state
+        .db
+        .setting_get(&key)
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
+        .is_some_and(|t| (Utc::now() - t.with_timezone(&Utc)).num_hours() < 72);
+    if recent {
+        return;
+    }
+    let _ = state.db.setting_set(&key, Some(&Utc::now().to_rfc3339()));
+    if state.diary_is_on() {
+        let _ = state.db.diary_record("alert", &format!("device:{}", frame.slug), kind, "triggered", None, &body);
+    }
+    let admins = state.db.admin_user_ids().unwrap_or_default();
+    if admins.is_empty() {
+        return;
+    }
+    let notice = crate::push::Notice {
+        title: format!("{}: battery needs a look", frame.name),
+        body,
+        url: "/?admin=frames".into(),
+        tag: format!("battery-odd-{}", frame.id),
+    };
+    let st = state.clone();
+    tokio::spawn(async move { crate::push::notify_users(&st.db, &st.cfg, &admins, &notice).await });
 }
 
 /// Tells a frame's owners and editors (not the sender) that a friend photo needs their OK.
@@ -3530,6 +3578,15 @@ pub struct TelemetryIn {
     pub wifi_ssid: Option<String>,
     /// Names of all networks saved on the board, priority order. Never passwords.
     pub wifi_saved: Option<Vec<String>>,
+    /// Power details for this wake (firmware >= 2.4.6).
+    pub usb_power: Option<bool>,
+    /// "timer" | "key" | "usb" | "boot"
+    pub wake_reason: Option<String>,
+    /// Previous full wake: time awake, and the part spent redrawing the screen.
+    pub awake_ms: Option<i64>,
+    pub refresh_ms: Option<i64>,
+    /// This wake: time to join Wi-Fi.
+    pub wifi_ms: Option<i64>,
 }
 
 /// SSIDs are at most 32 bytes; drop control characters so a hostile name can't
@@ -3604,9 +3661,27 @@ pub async fn device_telemetry(
         let connected = body.wifi_ssid.as_deref().and_then(clean_ssid);
         let _ = state.db.set_frame_board_wifi(&frame.id, connected.as_deref(), &names);
     }
+    let wake_reason = body
+        .wake_reason
+        .as_deref()
+        .filter(|r| matches!(*r, "timer" | "key" | "usb" | "boot"));
+    let _ = state.db.record_power_details(
+        &frame.id,
+        body.usb_power,
+        wake_reason,
+        body.awake_ms,
+        body.wifi_ms,
+        body.refresh_ms,
+    );
     state
         .metrics
         .record_device_telemetry(&frame.slug, battery_pct, body.rssi);
+
+    if let Some(ref fr) = updated {
+        if battery_pct.is_some() {
+            alert_on_unusual_battery(&state, fr);
+        }
+    }
 
     if let (Some(ref fr), Some(pct)) = (&updated, battery_pct) {
         let thresh = state.cfg.low_battery_threshold;
@@ -3633,6 +3708,24 @@ pub async fn device_telemetry(
                     &format!("{} dropped to {pct}%", fr.name),
                 );
             }
+            let _ = state
+                .db
+                .set_low_battery_alerted(&fr.id, Some(&crate::db::utc_now_iso()));
+            let mut to = state.db.frame_approver_ids(&fr.id).unwrap_or_default();
+            for a in state.db.admin_user_ids().unwrap_or_default() {
+                if !to.contains(&a) {
+                    to.push(a);
+                }
+            }
+            let notice = crate::push::Notice {
+                title: format!("{} is low on battery", fr.name),
+                body: format!("{pct}% left. Plug it in when you get a chance."),
+                url: format!("/?frame={}", urlencoding::encode(&fr.id)),
+                tag: format!("battery-{}", fr.id),
+            };
+            let st = state.clone();
+            tokio::spawn(async move { crate::push::notify_users(&st.db, &st.cfg, &to, &notice).await });
+
             let webhook = state.cfg.low_battery_webhook_url.clone();
             if !webhook.is_empty() {
                 let payload = json!({
@@ -3644,9 +3737,6 @@ pub async fn device_telemetry(
                     "battery_mv": fr.battery_mv,
                     "message": format!("{} battery is low ({pct}%). Time to charge!", fr.name),
                 });
-                let _ = state
-                    .db
-                    .set_low_battery_alerted(&fr.id, Some(&crate::db::utc_now_iso()));
                 tokio::spawn(async move {
                     if let Ok(cli) = reqwest::Client::builder()
                         .timeout(std::time::Duration::from_secs(6))
