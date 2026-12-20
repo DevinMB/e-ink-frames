@@ -287,6 +287,22 @@ function registerPwaServiceWorker() {
   }
 }
 
+// Small "Made by" line under the sign-in card, configured per deployment.
+function renderSigninCredit(credit) {
+  const a = $("#signinCredit");
+  if (!a) return;
+  const ok = credit && credit.name && /^https:\/\//.test(credit.url || "");
+  a.classList.toggle("hidden", !ok);
+  if (!ok) return;
+  a.href = credit.url;
+  a.textContent = `Made by ${credit.name}`;
+  const arrow = document.createElement("span");
+  arrow.className = "signin-credit-arrow";
+  arrow.setAttribute("aria-hidden", "true");
+  arrow.textContent = "↗";
+  a.appendChild(arrow);
+}
+
 async function initAuthAndLoad() {
   registerPwaServiceWorker();
   try {
@@ -295,6 +311,7 @@ async function initAuthAndLoad() {
     state.user = status.user || null;
 
     $("#googleSignInBtn").classList.toggle("hidden", !status.google_enabled);
+    renderSigninCredit(status.credit);
     $("#loginForm").classList.toggle("hidden", !status.password_enabled && status.google_enabled);
     $("#authDivider").classList.toggle("hidden", !(status.google_enabled && status.password_enabled));
     $("#logoutBtn").classList.toggle("hidden", !state.authRequired || !status.authenticated);
