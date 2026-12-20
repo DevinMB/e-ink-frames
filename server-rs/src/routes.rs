@@ -3347,6 +3347,8 @@ pub async fn device_manifest(
             "adoptable": frame.adoptable,
             "adoption_code": if frame.adoptable { frame.adoption_code } else { None },
             "pinned_photo_id": effective_pinned,
+            // Changes on every "show next", even for the same photo (firmware 2.4.6+).
+            "pin_token": effective_pinned.as_ref().map(|id| format!("{id}@{}", frame.pinned_at.clone().unwrap_or_default())),
         },
         "wifi": wifi_json,
         "firmware": fw_json,

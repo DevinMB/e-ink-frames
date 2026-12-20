@@ -70,6 +70,7 @@ struct FrameConfig {
   int refreshHours = 24;
   bool shuffle = true;
   String pinnedPhotoId;
+  String pinToken;  // changes on every "show next", even for the same photo
   std::vector<WifiCred> wifiNets;
 };
 
@@ -374,6 +375,7 @@ void loadConfig() {
   cfg.refreshHours = prefs.getInt("refresh_h", 24);
   cfg.shuffle = prefs.getBool("shuffle", true);
   cfg.pinnedPhotoId = prefs.getString("pinned_id", "");
+  cfg.pinToken = prefs.getString("pin_tok", "");
 
   cfg.wifiNets.clear();
   for (int i = 0; i < MAX_WIFI_NETS; i++) {
@@ -400,6 +402,7 @@ void saveConfig() {
   prefs.putInt("refresh_h", cfg.refreshHours);
   prefs.putBool("shuffle", cfg.shuffle);
   prefs.putString("pinned_id", cfg.pinnedPhotoId);
+  prefs.putString("pin_tok", cfg.pinToken);
 
   for (int i = 0; i < MAX_WIFI_NETS; i++) {
     String sKey = "ssid_" + String(i);
@@ -1010,6 +1013,9 @@ bool syncWithServer(const BatteryReading &bat) {
     cfg.pinnedPhotoId = frameObj["pinned_photo_id"].isNull()
                             ? ""
                             : String(frameObj["pinned_photo_id"].as<const char *>());
+    // Older servers don't send a token: fall back to the photo id.
+    cfg.pinToken = frameObj["pin_token"].isNull() ? cfg.pinnedPhotoId
+                                                  : String(frameObj["pin_token"].as<const char *>());
 
     // OTA sync of server-managed Wi-Fi credentials + Van-Mode toggle
     int remoteWifiVer = frameObj["wifi_version"] | 0;
@@ -1127,10 +1133,10 @@ String pickNextPhotoId() {
   String lastPinnedShown = prefs.getString("last_pin", "");
   prefs.end();
 
-  if (cfg.pinnedPhotoId.length() > 0 && cfg.pinnedPhotoId != lastPinnedShown) {
+  if (cfg.pinnedPhotoId.length() > 0 && cfg.pinToken != lastPinnedShown) {
     if (photoFs->exists(photoPath(cfg.pinnedPhotoId))) {
       prefs.begin("framehub", false);
-      prefs.putString("last_pin", cfg.pinnedPhotoId);
+      prefs.putString("last_pin", cfg.pinToken);
       prefs.end();
       return cfg.pinnedPhotoId;
     }
@@ -1199,7 +1205,7 @@ bool hasPendingPinnedPhoto() {
   prefs.begin("framehub", true);
   String lastPinnedShown = prefs.getString("last_pin", "");
   prefs.end();
-  return cfg.pinnedPhotoId != lastPinnedShown;
+  return cfg.pinToken != lastPinnedShown;
 }
 
 // ---------- Browser Web-Serial USB Provisioning ----------
@@ -1424,10 +1430,13 @@ void monitorUsbCharging() {
       }
     }
 
-    // Allow manual KEY button press to advance photo cleanly while charging
+    // KEY while charging: check in with the server first (new photos, "show next",
+    // the on-screen note), then show the next photo, same as a KEY wake on battery.
     if (digitalRead(photopainter::PIN_BTN_KEY) == LOW) {
       delay(40);
       if (digitalRead(photopainter::PIN_BTN_KEY) == LOW) {
+        bat = readBattery();
+        syncWithServer(bat);
         showNextCachedPhoto(false);
         lastRefreshMs = millis();
         while (digitalRead(photopainter::PIN_BTN_KEY) == LOW) delay(20);

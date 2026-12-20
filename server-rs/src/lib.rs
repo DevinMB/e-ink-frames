@@ -1759,6 +1759,24 @@ pub async fn run_self_tests() -> Result<(), String> {
     assert_eq!(shas_before, shas_after, "no photo was re-rendered");
     assert_eq!(state.db.get_frame(&frame.id)?.unwrap().pinned_photo_id, pinned_before, "nothing got pinned");
 
+    // "Show next" on the same photo twice must still reach the frame: the pin token changes.
+    let pin_pid = state.db.list_photos(&frame.id)?.into_iter().next().unwrap().id;
+    let pin_once = || {
+        state
+            .db
+            .update_frame(&frame.id, None, None, None, None, None, Some(Some(pin_pid.as_str())), None, None, None, None, None, None)
+            .unwrap();
+    };
+    pin_once();
+    let (_, _, mb) = send(&app, manifest()).await;
+    let tok1 = serde_json::from_slice::<Value>(&mb).unwrap()["frame"]["pin_token"].as_str().unwrap().to_string();
+    assert!(tok1.starts_with(&format!("{pin_pid}@")), "{tok1}");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    pin_once();
+    let (_, _, mb) = send(&app, manifest()).await;
+    let tok2 = serde_json::from_slice::<Value>(&mb).unwrap()["frame"]["pin_token"].as_str().unwrap().to_string();
+    assert_ne!(tok1, tok2, "re-pinning the same photo makes a new token");
+
     // A newer note replaces it (only one note on screen), deleting it clears the overlay.
     let (_, _, nb2) = send(&app, post_note("Home soon")).await;
     let second_id = serde_json::from_slice::<Value>(&nb2).unwrap()["note"]["id"].as_str().unwrap().to_string();
