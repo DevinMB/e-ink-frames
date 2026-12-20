@@ -79,5 +79,8 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("Failed to bind TCP port");
-    axum::serve(listener, app).await.expect("Server error");
+    // Keep the peer address so password sign-in can be limited to the home network.
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .await
+        .expect("Server error");
 }
