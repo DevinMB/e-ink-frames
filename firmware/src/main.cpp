@@ -849,6 +849,23 @@ RTC_DATA_ATTR static uint32_t g_prevRefreshMs = 0;
 static uint32_t g_refreshMsThisWake = 0;
 static uint32_t g_wifiMsThisWake = 0;
 static const char *g_wakeReason = "boot";  // "timer" | "key" | "usb" | "boot"
+static bool g_resetReasonSent = false;
+
+// Why the chip last started, in words the server understands. Crashes, brownouts and
+// watchdog resets show up in Admin -> Frames, so a flaky frame is visible remotely.
+const char *resetReasonWord() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_DEEPSLEEP: return "deepsleep";
+    case ESP_RST_POWERON: return "poweron";
+    case ESP_RST_PANIC: return "crash";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_SW: return "software";
+    default: return "other";
+  }
+}
 
 void postTelemetry(const BatteryReading &bat, size_t cachedCount, const String &currentPhotoId) {
   String url = cfg.serverUrl;
@@ -874,6 +891,11 @@ void postTelemetry(const BatteryReading &bat, size_t cachedCount, const String &
   doc["board_id"] = BOARD_ID;
   doc["usb_power"] = bat.usbCharging;
   doc["wake_reason"] = g_wakeReason;
+  if (!g_resetReasonSent) {
+    // Once per boot, so a crash isn't counted again on every check-in while plugged in.
+    doc["reset_reason"] = resetReasonWord();
+    g_resetReasonSent = true;
+  }
   if (g_wifiMsThisWake > 0) doc["wifi_ms"] = g_wifiMsThisWake;
   if (g_prevAwakeMs > 0) {
     // Report the last battery wake once, then forget it.
