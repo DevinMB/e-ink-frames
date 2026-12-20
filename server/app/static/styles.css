@@ -5782,3 +5782,54 @@ button.pa-row {
 .fleet-cell.warn .fleet-cell-sub {
   color: #b45309;
 }
+
+/* Admin -> Frames: quiet-alert marker */
+.fleet-watch {
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #eef2ff;
+  color: #4338ca;
+  font-size: 10.5px;
+  font-weight: 600;
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+
+/* Admin -> Health: app errors from people's devices */
+.obs-errors-card {
+  margin-top: 16px;
+}
+
+.obs-errors {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.obs-error-row {
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fff;
+}
+
+.obs-error-msg {
+  font: 12.5px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #b42318;
+  word-break: break-word;
+}
+
+.obs-error-meta {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.obs-errors-empty {
+  margin: 4px 0;
+  font-size: 13px;
+  color: var(--ink-muted);
+}

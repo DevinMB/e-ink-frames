@@ -159,6 +159,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/admin/users/:user_id", patch(routes::api_admin_update_user))
         .route("/api/admin/users/:user_id/frames", put(routes::api_admin_set_user_frames))
         .route("/api/admin/frames/:frame_id/adoptable", post(routes::api_admin_toggle_adoptable))
+        .route("/api/admin/frames/:frame_id/watch", put(routes::api_admin_watch_frame))
+        .route("/api/client-errors", post(routes::api_client_error))
         // Segregated Friends, Board Notes & Threaded Comments
         .route("/api/circle", get(routes::api_circle_directory))
         .route("/api/me/social", put(routes::api_update_my_social))
@@ -2342,8 +2344,108 @@ pub async fn run_self_tests() -> Result<(), String> {
         assert!(drain(1).await.iter().all(|(_, p)| !p.contains("low on battery")), "low alert only once");
     }
 
+    // 27. Admin-only silent-frame watch, app error capture, and reboot reasons.
+    {
+        crate::push::test_sink_enable();
+        let _ = crate::push::test_sink_take();
+        let owner = state.db.create_invited_user("watch-owner@example.com", "Watch Owner", "user")?;
+        let wf = state.db.create_frame("Watch Bench", "", "landscape", 12, true, false, "spectra6_73", false)?;
+        state.db.grant_frame_owner(&wf.id, &owner.id, "test")?;
+        state.db.upsert_push_subscription(&owner.id, "https://fcm.googleapis.com/fcm/send/w-1", "k", "a")?;
+        state.db.upsert_push_subscription(&sso_admin.id, "https://fcm.googleapis.com/fcm/send/w-2", "k", "a")?;
+        let owner_c = format!("{}={}", auth::SESSION_COOKIE, auth::create_session_cookie(&cfg, &owner.id));
+        let put_watch = |cookie: String, on: bool| {
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/admin/frames/{}/watch", wf.id))
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "watch": on }).to_string()))
+                .unwrap()
+        };
+        let tele = |body: Value| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/device/{}/telemetry", wf.slug))
+                .header(header::AUTHORIZATION, format!("Bearer {}", wf.token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let set_last_seen = |hours_ago: i64| -> Result<(), String> {
+            let conn = rusqlite::Connection::open(&cfg.db_path).map_err(|e| e.to_string())?;
+            let at = (chrono::Utc::now() - chrono::Duration::hours(hours_ago)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            conn.execute("UPDATE frames SET last_seen_at = ?1 WHERE id = ?2", rusqlite::params![at, wf.id]).map_err(|e| e.to_string())?;
+            Ok(())
+        };
+
+        // Owners can't turn on fleet alerts; only admins can.
+        assert_eq!(send(&app, put_watch(owner_c.clone(), true)).await.0, StatusCode::FORBIDDEN);
+        // Not watched: silence alone pings nobody.
+        set_last_seen(40)?;
+        routes::check_silent_frames(&state).await;
+        assert!(crate::push::test_sink_take().is_empty(), "unwatched frames stay quiet");
+        // Watched + quiet past two missed check-ins: one ping, to admins only, and no repeats.
+        assert_eq!(send(&app, put_watch(sso_admin_cookie.clone(), true)).await.0, StatusCode::OK);
+        routes::check_silent_frames(&state).await;
+        routes::check_silent_frames(&state).await;
+        let got = crate::push::test_sink_take();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, sso_admin.id);
+        assert!(got[0].1.contains("has gone quiet"), "{}", got[0].1);
+        // It checks in again: "is back", and the alert re-arms.
+        assert_eq!(send(&app, tele(json!({ "battery_pct": 80, "battery_mv": 3990, "reset_reason": "brownout" }))).await.0, StatusCode::OK);
+        let mut back = Vec::new();
+        for _ in 0..50 {
+            back.extend(crate::push::test_sink_take());
+            if !back.is_empty() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(back.iter().any(|(u, p)| u == &sso_admin.id && p.contains("is back")), "{back:?}");
+        // Within the window: nothing.
+        set_last_seen(3)?;
+        routes::check_silent_frames(&state).await;
+        assert!(crate::push::test_sink_take().is_empty());
+
+        // Odd reset reasons are kept out; a brownout shows up in the fleet view, and so does the watch flag.
+        assert_eq!(send(&app, tele(json!({ "battery_pct": 80, "battery_mv": 3989, "reset_reason": "<b>" }))).await.0, StatusCode::OK);
+        let (_, _, mb) = send(&app, Request::builder().uri("/api/admin/metrics").header(header::COOKIE, &sso_admin_cookie).body(Body::empty()).unwrap()).await;
+        let mj: Value = serde_json::from_slice(&mb).unwrap();
+        let row = mj["db"]["frame_health"].as_array().unwrap().iter().find(|f| f["id"] == wf.id.as_str()).cloned().unwrap();
+        assert_eq!(row["watch_offline"], true);
+        assert_eq!(row["power"]["bad_resets"]["brownout"], 1, "{}", row["power"]);
+
+        // App errors from people's phones: stored (trimmed, no URLs), grouped for the admin, capped per person.
+        let err_req = |cookie: &str, msg: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/client-errors")
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::USER_AGENT, "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Version/18.1 Mobile Safari/604.1")
+                .body(Body::from(json!({
+                    "message": msg, "source": "https://frames.example/static/app.js?v=50", "line": 1234, "col": 9, "page": "frame"
+                }).to_string()))
+                .unwrap()
+        };
+        assert_eq!(send(&app, err_req("", "x")).await.0, StatusCode::UNAUTHORIZED);
+        for _ in 0..25 {
+            assert_eq!(send(&app, err_req(&owner_c, "TypeError: cannot read 'id' of undefined")).await.0, StatusCode::NO_CONTENT);
+        }
+        let (_, _, mb) = send(&app, Request::builder().uri("/api/admin/metrics").header(header::COOKIE, &sso_admin_cookie).body(Body::empty()).unwrap()).await;
+        let ce = serde_json::from_slice::<Value>(&mb).unwrap()["client_errors"].clone();
+        assert_eq!(ce["total_7d"], 20, "per-person hourly cap: {ce}");
+        let g = &ce["groups"][0];
+        assert_eq!(g["source"], "app.js", "{g}");
+        assert_eq!(g["agent"], "iPhone · Safari");
+        assert_eq!(g["someone"], "Watch Owner");
+        // Non-admins can't read them.
+        let (st, _, _) = send(&app, Request::builder().uri("/api/admin/metrics").header(header::COOKIE, &owner_c).body(Body::empty()).unwrap()).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 26 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 27 SUITES PASSED");
     Ok(())
 }
 

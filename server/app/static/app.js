@@ -281,6 +281,37 @@ async function consumeSharedPwaPhoto() {
   } catch (_) {}
 }
 
+// ---------- App error reporting (admin sees these in Admin -> Health) ----------
+const clientErrSeen = new Set();
+function reportClientError(message, source, line, col) {
+  try {
+    if (!state.user || clientErrSeen.size >= 5) return;
+    const msg = String(message || "").slice(0, 300);
+    if (!msg || clientErrSeen.has(msg)) return;
+    // Only our own code: browser extensions and in-app browsers inject plenty of noise.
+    if (source && !String(source).startsWith(window.location.origin)) return;
+    clientErrSeen.add(msg);
+    fetch("/api/client-errors", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      keepalive: true,
+      body: JSON.stringify({ message: msg, source: source || "", line: line || null, col: col || null, page: state.activeView || "" }),
+    }).catch(() => {});
+  } catch (_) {}
+}
+window.addEventListener("error", (e) => {
+  if (e.error || e.message) reportClientError(e.message || String(e.error), e.filename, e.lineno, e.colno);
+});
+window.addEventListener("unhandledrejection", (e) => {
+  const r = e.reason;
+  const stackFile = (r && r.stack && (r.stack.match(/https?:\/\/[^\s)]+/) || [])[0]) || "";
+  // Failed API calls already show the person a message; only report real code errors.
+  if (r && r.name && /Error$/.test(r.name) && r.name !== "Error") {
+    reportClientError(`${r.name}: ${r.message}`, stackFile.replace(/:\d+:\d+$/, ""), null, null);
+  }
+});
+
 function registerPwaServiceWorker() {
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
@@ -4553,6 +4584,39 @@ function createBatterySparkline(samples) {
   return svg;
 }
 
+function renderClientErrors(ce) {
+  const box = $("#obsClientErrors");
+  if (!box) return;
+  box.textContent = "";
+  const groups = ce?.groups || [];
+  $("#obsClientErrSub").textContent = groups.length
+    ? `${ce.total_7d} in the last 7 days`
+    : "Last 7 days";
+  if (!groups.length) {
+    const p = document.createElement("p");
+    p.className = "obs-errors-empty";
+    p.textContent = "None. The app is running cleanly on everyone's devices.";
+    box.appendChild(p);
+    return;
+  }
+  for (const g of groups) {
+    const row = document.createElement("div");
+    row.className = "obs-error-row";
+    const msg = document.createElement("div");
+    msg.className = "obs-error-msg";
+    msg.textContent = g.message;
+    const meta = document.createElement("div");
+    meta.className = "obs-error-meta";
+    const where = g.source ? `${g.source}${g.line ? `:${g.line}` : ""}` : "";
+    const who = g.people > 1 ? `${g.people} people` : g.someone || "1 person";
+    meta.textContent = [`${g.count}×`, who, g.agent, where, g.page && `on ${g.page}`, `last ${fleetAgo(g.last_at)}`]
+      .filter(Boolean)
+      .join(" · ");
+    row.append(msg, meta);
+    box.appendChild(row);
+  }
+}
+
 function renderObservabilityDashboard(data) {
   const live = data.live || {};
   const db = data.db || {};
@@ -4636,6 +4700,8 @@ function renderObservabilityDashboard(data) {
 
   renderTrafficChart(live.timeline_60m || []);
   renderActivityChart(db.daily_activity_7d || []);
+
+  renderClientErrors(data.client_errors);
 
   // Routes performance table
   const rBody = $("#obsRoutesBody");
@@ -5031,6 +5097,8 @@ function batteryDetail(b, p) {
     const reasons = Object.entries(p.wake_reasons || {}).map(([k, v]) => `${v} ${k === "key" ? "button" : k}`);
     if (reasons.length) out.push(`This week: ${reasons.join(", ")}`);
   }
+  const bad = Object.entries(p?.bad_resets || {}).map(([k, v]) => `${v} ${k}`);
+  if (bad.length) out.push(`Unexpected restarts this week: ${bad.join(", ")}`);
   return out.join("\n");
 }
 
@@ -5085,6 +5153,16 @@ async function fleetSetAdoptable(f, on) {
   await loadFrames(true);
 }
 
+async function fleetToggleWatch(f, on) {
+  try {
+    await adminApi(`/api/admin/frames/${f.id}/watch`, "PUT", { watch: on });
+    toast(on ? `You'll get a notification if ${f.name} goes quiet` : `No more quiet alerts for ${f.name}`);
+    await loadFleetHealth();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
 async function fleetToggleNsfw(f) {
   await api(`/api/frames/${f.id}`, {
     method: "PATCH",
@@ -5133,6 +5211,13 @@ function fleetRow(f, latestFw) {
   const sub = document.createElement("div");
   sub.className = "fleet-sub";
   sub.textContent = [f.subtitle, f.board_name || f.display_name].filter(Boolean).join(" · ");
+  if ((fleetUi.health[f.id] || {}).watch_offline) {
+    const w = document.createElement("span");
+    w.className = "fleet-watch";
+    w.textContent = "Alerts on";
+    w.title = "You'll get a notification if this frame stops checking in";
+    nm.appendChild(w);
+  }
   main.append(nm, sub);
 
   const cell = (cls, label, text, extra) => {
@@ -5181,6 +5266,7 @@ function fleetRow(f, latestFw) {
         : { label: "Make claimable", run: () => fleetSetAdoptable(f, true) },
       ...(f.adoptable ? [{ label: "Stop claim code", run: () => fleetSetAdoptable(f, false) }] : []),
       { label: f.is_nsfw ? "Unmark 18+" : "Mark as 18+", run: () => fleetToggleNsfw(f) },
+      { label: h.watch_offline ? "Stop alerting me if it goes quiet" : "Alert me if it goes quiet", run: () => fleetToggleWatch(f, !h.watch_offline) },
     ],
     `More options for ${f.name}`,
   );

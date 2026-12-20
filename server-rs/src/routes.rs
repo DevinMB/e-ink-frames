@@ -899,6 +899,150 @@ fn alert_on_unusual_battery(state: &Arc<AppState>, frame: &FrameRow) {
     tokio::spawn(async move { crate::push::notify_users(&st.db, &st.cfg, &admins, &notice).await });
 }
 
+// ---------- Silent-frame watch (admin opt-in per frame) ----------
+
+#[derive(Deserialize)]
+pub struct WatchIn {
+    pub watch: bool,
+}
+
+pub async fn api_admin_watch_frame(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(frame_id): Path<String>,
+    Json(body): Json<WatchIn>,
+) -> Result<Json<Value>, ApiError> {
+    auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if state.db.get_frame(&frame_id).map_err(db_err)?.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
+    }
+    let key = format!("offline_watch:{frame_id}");
+    state.db.setting_set(&key, if body.watch { Some("1") } else { None }).map_err(db_err)?;
+    if !body.watch {
+        let _ = state.db.setting_set(&format!("offline_alerted:{frame_id}"), None);
+    }
+    Ok(Json(json!({ "watch_offline": body.watch })))
+}
+
+/// Runs every few minutes: pings admins once when a watched frame goes quiet.
+pub async fn check_silent_frames(state: &Arc<AppState>) {
+    let admins = state.db.admin_user_ids().unwrap_or_default();
+    for (frame, hours) in state.db.silent_watched_frames().unwrap_or_default() {
+        let key = format!("offline_alerted:{}", frame.id);
+        if state.db.setting_get(&key).is_some() {
+            continue;
+        }
+        let _ = state.db.setting_set(&key, frame.last_seen_at.as_deref().or(Some("?")));
+        if state.diary_is_on() {
+            let _ = state.db.diary_record("alert", &format!("device:{}", frame.slug), "silent", "triggered", None,
+                &format!("{} quiet for {hours}h", frame.name));
+        }
+        let notice = crate::push::Notice {
+            title: format!("{} has gone quiet", frame.name),
+            body: format!(
+                "No check-in for {hours} hours (it usually checks in every {}h). Battery, Wi-Fi or power may need a look.",
+                frame.refresh_hours.max(1)
+            ),
+            url: "/?admin=frames".into(),
+            tag: format!("silent-{}", frame.id),
+        };
+        crate::push::notify_users(&state.db, &state.cfg, &admins, &notice).await;
+    }
+}
+
+/// A watched frame that was reported quiet just checked in: say so, and re-arm the alert.
+fn note_frame_back(state: &Arc<AppState>, frame: &FrameRow) {
+    let key = format!("offline_alerted:{}", frame.id);
+    if state.db.setting_get(&key).is_none() {
+        return;
+    }
+    let _ = state.db.setting_set(&key, None);
+    let admins = state.db.admin_user_ids().unwrap_or_default();
+    let notice = crate::push::Notice {
+        title: format!("{} is back", frame.name),
+        body: "It just checked in again.".into(),
+        url: "/?admin=frames".into(),
+        tag: format!("silent-{}", frame.id),
+    };
+    let st = state.clone();
+    tokio::spawn(async move { crate::push::notify_users(&st.db, &st.cfg, &admins, &notice).await });
+}
+
+// ---------- Errors from people's browsers ----------
+
+#[derive(Deserialize)]
+pub struct ClientErrorIn {
+    pub message: String,
+    pub source: Option<String>,
+    pub line: Option<i64>,
+    pub col: Option<i64>,
+    pub page: Option<String>,
+}
+
+pub async fn api_client_error(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<ClientErrorIn>,
+) -> Result<StatusCode, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let clip = |s: &str, n: usize| -> String { s.chars().filter(|c| !c.is_control()).take(n).collect() };
+    let message = clip(body.message.trim(), 300);
+    if message.is_empty() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    // Keep only our own script's file name (no query strings, no third-party URLs).
+    let source = body
+        .source
+        .as_deref()
+        .and_then(|s| s.rsplit('/').next())
+        .map(|s| clip(s.split(['?', '#']).next().unwrap_or(""), 60))
+        .unwrap_or_default();
+    let page = clip(body.page.as_deref().unwrap_or(""), 60);
+    let agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(short_agent)
+        .unwrap_or_default();
+    let uid = if user.id == "local-admin" { "local-admin".to_string() } else { user.id.clone() };
+    let _ = state.db.record_client_error(&uid, &message, &source, body.line, body.col, &page, &agent);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// "iPhone · Safari", "Android · Chrome", "Mac · Chrome"... enough to reproduce, nothing more.
+fn short_agent(ua: &str) -> String {
+    let device = if ua.contains("iPhone") {
+        "iPhone"
+    } else if ua.contains("iPad") {
+        "iPad"
+    } else if ua.contains("Android") {
+        "Android"
+    } else if ua.contains("Mac OS") {
+        "Mac"
+    } else if ua.contains("Windows") {
+        "Windows"
+    } else if ua.contains("Linux") {
+        "Linux"
+    } else {
+        "Other"
+    };
+    let browser = if ua.contains("Edg/") {
+        "Edge"
+    } else if ua.contains("FBAN") || ua.contains("FB_IAB") || ua.contains("Messenger") {
+        "Facebook in-app"
+    } else if ua.contains("Instagram") {
+        "Instagram in-app"
+    } else if ua.contains("CriOS") || ua.contains("Chrome/") {
+        "Chrome"
+    } else if ua.contains("FxiOS") || ua.contains("Firefox/") {
+        "Firefox"
+    } else if ua.contains("Safari/") {
+        "Safari"
+    } else {
+        "Other"
+    };
+    format!("{device} · {browser}")
+}
+
 /// Tells a frame's owners and editors (not the sender) that a friend photo needs their OK.
 fn notify_pending_friend_photo(state: &Arc<AppState>, frame: &FrameRow, sender_id: &str, sender_name: &str) {
     let recipients: Vec<String> = state
@@ -1663,6 +1807,10 @@ pub async fn api_admin_metrics(
         "metrics_token_configured": !state.cfg.metrics_token().is_empty(),
         "live": live,
         "db": db_stats,
+        "client_errors": state.db.client_error_summary().unwrap_or_else(|e| {
+            tracing::warn!("client error summary failed: {e}");
+            json!({ "total_7d": 0, "groups": [] })
+        }),
     })))
 }
 
@@ -3587,6 +3735,8 @@ pub struct TelemetryIn {
     pub refresh_ms: Option<i64>,
     /// This wake: time to join Wi-Fi.
     pub wifi_ms: Option<i64>,
+    /// Why the chip last started: "deepsleep" | "poweron" | "crash" | "brownout" | "watchdog" | "software" | "other"
+    pub reset_reason: Option<String>,
 }
 
 /// SSIDs are at most 32 bytes; drop control characters so a hostile name can't
@@ -3672,12 +3822,16 @@ pub async fn device_telemetry(
         body.awake_ms,
         body.wifi_ms,
         body.refresh_ms,
+        body.reset_reason.as_deref().filter(|r| {
+            matches!(*r, "deepsleep" | "poweron" | "crash" | "brownout" | "watchdog" | "software" | "other")
+        }),
     );
     state
         .metrics
         .record_device_telemetry(&frame.slug, battery_pct, body.rssi);
 
     if let Some(ref fr) = updated {
+        note_frame_back(&state, fr);
         if battery_pct.is_some() {
             alert_on_unusual_battery(&state, fr);
         }
