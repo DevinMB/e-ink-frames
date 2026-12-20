@@ -3180,9 +3180,9 @@ impl Database {
                 let mut fstmt = conn
                     .prepare(
                         "SELECT fr.id, fr.name, fr.slug,
-                                (SELECT COUNT(*) FROM frame_notes fn WHERE fn.frame_id = fr.id) AS note_count,
-                                (SELECT fn.body FROM frame_notes fn WHERE fn.frame_id = fr.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_body,
-                                (SELECT fn.author_name FROM frame_notes fn WHERE fn.frame_id = fr.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_author,
+                                0 AS note_count,
+                                NULL AS latest_note_body,
+                                NULL AS latest_note_author,
                                 CASE
                                   WHEN COALESCE(fr.friend_photo_mode, 'off') = 'off' THEN 'off'
                                   WHEN rl.rule = 'block' THEN 'off'
@@ -3199,7 +3199,7 @@ impl Database {
                          ORDER BY fr.name ASC",
                     )
                     .map_err(|e| e.to_string())?;
-                let frames: Vec<FriendFrameBrief> = fstmt
+                let mut frames: Vec<FriendFrameBrief> = fstmt
                     .query_map(params![other_id, user_id], |r| {
                         Ok(FriendFrameBrief {
                             id: r.get(0)?,
@@ -3216,6 +3216,27 @@ impl Database {
                     .map_err(|e| e.to_string())?
                     .flatten()
                     .collect();
+                // Only notes this viewer may see count toward the preview and the badge.
+                let mut nstmt = conn
+                    .prepare(
+                        "SELECT author_user_id, author_name, body FROM frame_notes
+                         WHERE frame_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 40",
+                    )
+                    .map_err(|e| e.to_string())?;
+                for fb in &mut frames {
+                    let rows: Vec<(String, String, String)> = nstmt
+                        .query_map(params![fb.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .map_err(|e| e.to_string())?
+                        .flatten()
+                        .collect();
+                    let visible: Vec<&(String, String, String)> = rows
+                        .iter()
+                        .filter(|(a, _, _)| Self::note_author_visible_conn(&conn, &fb.id, a, user_id))
+                        .collect();
+                    fb.note_count = visible.len() as i64;
+                    fb.latest_note_author = visible.first().map(|(_, n, _)| n.clone());
+                    fb.latest_note_body = visible.first().map(|(_, _, b)| b.clone());
+                }
                 peer.frames = Some(frames);
                 accepted.push(peer);
             } else if !is_req {
@@ -3527,6 +3548,44 @@ impl Database {
             .flatten()
             .collect();
         Ok(Some(n))
+    }
+
+    /// Circles stay apart: someone looking at a frame that isn't theirs sees words written by
+    /// the frame's own people, by themselves, and by people they share a circle with, never
+    /// by a friend from one of the owner's other circles.
+    fn note_author_visible_conn(conn: &Connection, frame_id: &str, author_id: &str, viewer_id: &str) -> bool {
+        if author_id.is_empty() || author_id == viewer_id || author_id == "local-admin" {
+            return true;
+        }
+        let author_is_member: bool = conn
+            .query_row(
+                "SELECT 1 FROM frame_memberships WHERE frame_id = ?1 AND user_id = ?2",
+                params![frame_id, author_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some();
+        author_is_member || Self::users_share_circle_conn(conn, viewer_id, author_id)
+    }
+
+    /// Notes (and their comments) as a friend of the frame's owner may see them.
+    /// Frame members see everything; use `list_frame_notes` for them.
+    pub fn list_frame_notes_for_friend(&self, frame_id: &str, viewer_id: &str) -> Result<Vec<FrameNoteRow>, String> {
+        let mut notes = self.list_frame_notes(frame_id)?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        notes.retain(|n| Self::note_author_visible_conn(&conn, frame_id, &n.author_user_id, viewer_id));
+        for n in &mut notes {
+            n.comments
+                .retain(|c| Self::note_author_visible_conn(&conn, frame_id, &c.author_user_id, viewer_id));
+        }
+        Ok(notes)
+    }
+
+    pub fn note_visible_to_friend(&self, note: &FrameNoteRow, viewer_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::note_author_visible_conn(&conn, &note.frame_id, &note.author_user_id, viewer_id)
     }
 
     pub fn list_frame_notes(&self, frame_id: &str) -> Result<Vec<FrameNoteRow>, String> {

@@ -2078,8 +2078,104 @@ pub async fn run_self_tests() -> Result<(), String> {
         );
     }
 
+    // 25. Circles stay apart on notes: a friend from one of the owner's circles never sees
+    // notes or comments written by a friend from another circle (list, Home preview, replies).
+    {
+        let kin = state.db.create_circle("Kin")?;
+        let pals = state.db.create_circle("Pals")?;
+        let host = state.db.create_invited_user("host25@example.com", "Host", "user")?;
+        let kid = state.db.create_invited_user("kid25@example.com", "Kid", "user")?;
+        let pal = state.db.create_invited_user("pal25@example.com", "Pal", "user")?;
+        state.db.set_user_circles(&host.id, &[kin.id.clone(), pals.id.clone()])?;
+        state.db.set_user_circles(&kid.id, &[kin.id.clone()])?;
+        state.db.set_user_circles(&pal.id, &[pals.id.clone()])?;
+        for (who, email) in [(&kid.id, "host25@example.com"), (&pal.id, "host25@example.com")] {
+            state.db.create_friend_request(who, email)?;
+        }
+        for inc in state.db.list_friendships_for_user(&host.id)?.incoming {
+            state.db.respond_friend_request(&inc.friendship_id, &host.id, "accept")?;
+        }
+        let hf = state.db.create_frame("Host Wall", "", "landscape", 24, true, false, "spectra6_73", false)?;
+        state.db.grant_frame_owner(&hf.id, &host.id, "test")?;
+
+        let ck = |uid: &str| format!("{}={}", auth::SESSION_COOKIE, auth::create_session_cookie(&cfg, uid));
+        let (host_c, kid_c, pal_c) = (ck(&host.id), ck(&kid.id), ck(&pal.id));
+        let post = |uri: String, cookie: String, body: Value| {
+            let app = app.clone();
+            async move {
+                send(
+                    &app,
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header(header::COOKIE, cookie)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+            }
+        };
+        let get_json = |uri: String, cookie: String| {
+            let app = app.clone();
+            async move {
+                let (st, _, b) = send(&app, Request::builder().uri(uri).header(header::COOKIE, cookie).body(Body::empty()).unwrap()).await;
+                assert_eq!(st, StatusCode::OK);
+                serde_json::from_slice::<Value>(&b).unwrap()
+            }
+        };
+        let notes_uri = format!("/api/frames/{}/notes", hf.id);
+        let note_id = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap()["note"]["id"].as_str().unwrap().to_string();
+
+        let (st, _, hb) = post(notes_uri.clone(), host_c.clone(), json!({ "body": "From the host", "show_on_screen": false })).await;
+        assert_eq!(st, StatusCode::CREATED, "{}", String::from_utf8_lossy(&hb));
+        let host_note = note_id(&hb);
+        let (st, _, pb) = post(notes_uri.clone(), pal_c.clone(), json!({ "body": "From a pal", "show_on_screen": false })).await;
+        assert_eq!(st, StatusCode::CREATED);
+        let pal_note = note_id(&pb);
+        let (st, _, _) = post(format!("/api/notes/{host_note}/comments"), pal_c.clone(), json!({ "body": "pal reply" })).await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (st, _, _) = post(notes_uri.clone(), kid_c.clone(), json!({ "body": "From kin", "show_on_screen": false })).await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let bodies = |v: &Value| -> Vec<String> {
+            v["notes"].as_array().unwrap().iter().map(|n| n["body"].as_str().unwrap().to_string()).collect()
+        };
+        // The kin friend sees the host's note and their own, not the pal's note or the pal's reply.
+        let kid_view = get_json(notes_uri.clone(), kid_c.clone()).await;
+        let kb = bodies(&kid_view);
+        assert!(kb.contains(&"From the host".into()) && kb.contains(&"From kin".into()), "{kb:?}");
+        assert!(!kb.contains(&"From a pal".into()), "cross-circle note leaked: {kb:?}");
+        let hn = kid_view["notes"].as_array().unwrap().iter().find(|n| n["id"] == host_note.as_str()).unwrap();
+        assert!(hn["comments"].as_array().unwrap().is_empty(), "cross-circle reply leaked");
+        // ...and can't reply to the hidden note.
+        let (st, _, _) = post(format!("/api/notes/{pal_note}/comments"), kid_c.clone(), json!({ "body": "hi?" })).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        // The pal is likewise shielded from kin.
+        let pb2 = bodies(&get_json(notes_uri.clone(), pal_c.clone()).await);
+        assert!(!pb2.contains(&"From kin".into()) && pb2.contains(&"From a pal".into()), "{pb2:?}");
+        // The owner sees everything.
+        assert_eq!(bodies(&get_json(notes_uri.clone(), host_c.clone()).await).len(), 3);
+
+        // Home's friend-frame card: count and latest preview follow the same rule.
+        let fr = get_json("/api/friends".into(), kid_c.clone()).await;
+        let card = fr["accepted"].as_array().unwrap().iter()
+            .flat_map(|p| p["frames"].as_array().cloned().unwrap_or_default())
+            .find(|f| f["id"] == hf.id.as_str())
+            .expect("host frame on kid's home");
+        assert_eq!(card["note_count"], 2, "{card}");
+        assert_ne!(card["latest_note_author"], "Pal", "{card}");
+        let fr = get_json("/api/friends".into(), pal_c.clone()).await;
+        let card = fr["accepted"].as_array().unwrap().iter()
+            .flat_map(|p| p["frames"].as_array().cloned().unwrap_or_default())
+            .find(|f| f["id"] == hf.id.as_str())
+            .unwrap();
+        assert_ne!(card["latest_note_author"], "Kid", "{card}");
+        assert_eq!(card["note_count"], 2, "{card}");
+    }
+
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 24 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 25 SUITES PASSED");
     Ok(())
 }
 
