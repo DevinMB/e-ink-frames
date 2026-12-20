@@ -305,6 +305,49 @@ fn stored_render_opts(state: &AppState, frame: &FrameRow, photo: &PhotoRow) -> P
     opts
 }
 
+/// Frames on firmware 2.4.6+ with a 7.3" Spectra 6 panel draw the on-screen note
+/// themselves (as an overlay on whatever photo is showing). Older firmware gets the
+/// note baked into one photo, as before.
+const OVERLAY_MIN_FIRMWARE: (u32, u32, u32) = (2, 4, 6);
+
+fn parse_semver(v: &str) -> Option<(u32, u32, u32)> {
+    let mut it = v.trim().trim_start_matches('v').split('.').map(|p| p.parse::<u32>().ok());
+    Some((it.next()??, it.next()??, it.next().flatten().unwrap_or(0)))
+}
+
+fn frame_draws_note_overlay(frame: &FrameRow) -> bool {
+    // PhotoPainter boards only: the Feather S2 has no room for an extra screen-sized file.
+    let photopainter = frame.board_id.as_deref().map(|b| b.starts_with("waveshare-photopainter")).unwrap_or(true);
+    photopainter
+        && frame.display_profile == "spectra6_73"
+        && frame
+            .firmware_version
+            .as_deref()
+            .and_then(parse_semver)
+            .map(|v| v >= OVERLAY_MIN_FIRMWARE)
+            .unwrap_or(false)
+}
+
+/// The note currently shown on this frame's screen (at most one), as placard text.
+fn onscreen_note_text(state: &AppState, frame_id: &str) -> String {
+    state
+        .db
+        .list_frame_notes(frame_id)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|n| n.show_on_screen)
+        .map(|n| format!("{} - {}", n.body, n.author_name))
+        .unwrap_or_default()
+}
+
+fn note_overlay_bytes(state: &AppState, frame: &FrameRow) -> Option<Vec<u8>> {
+    if !frame_draws_note_overlay(frame) {
+        return None;
+    }
+    let text = onscreen_note_text(state, &frame.id);
+    imaging::render_note_overlay(&text, &frame.display_profile, &frame.orientation)
+}
+
 fn active_note_text(state: &AppState, frame_id: &str, photo_id: &str) -> String {
     state
         .db
@@ -2283,11 +2326,12 @@ pub async fn api_create_frame_note(
         return Err(err(StatusCode::BAD_REQUEST, "Note must be 1..180 characters"));
     }
 
+    let overlay = frame_draws_note_overlay(&frame);
     let mut target_photo = None;
     if let Some(ref pid) = body.photo_id {
         target_photo = state.db.get_photo(&frame_id, pid).map_err(db_err)?;
     }
-    if target_photo.is_none() {
+    if target_photo.is_none() && !overlay {
         let photos = state.db.list_photos(&frame_id).map_err(db_err)?;
         if let Some(ref pinned) = frame.pinned_photo_id {
             target_photo = photos.iter().find(|p| &p.id == pinned).cloned();
@@ -2335,6 +2379,10 @@ pub async fn api_create_frame_note(
         .map_err(db_err)?;
 
     if body.show_on_screen {
+        let _ = state.db.clear_other_onscreen_notes(&frame_id, &note.id);
+    }
+    // Overlay frames draw the note over whatever photo is showing: nothing to bake or pin.
+    if body.show_on_screen && !overlay {
         if let Some(ref tp) = target_photo {
             let placard = format!("{} - {}", note.body, author_name);
             rerender_photo_with_note(&state, &frame, tp, &placard);
@@ -3262,6 +3310,13 @@ pub async fn device_manifest(
         })
     });
 
+    let overlay_json = note_overlay_bytes(&state, &frame).map(|bytes| {
+        json!({
+            "sha256": hex::encode(Sha256::digest(&bytes)),
+            "url": format!("{base}/api/device/{slug}/note-overlay.bin"),
+        })
+    });
+
     let photos_json: Vec<Value> = photos
         .into_iter()
         .map(|p| {
@@ -3296,7 +3351,27 @@ pub async fn device_manifest(
         "wifi": wifi_json,
         "firmware": fw_json,
         "photos": photos_json,
+        "note_overlay": overlay_json,
     })))
+}
+
+/// The on-screen note as a transparent full-screen overlay (see imaging::render_note_overlay).
+pub async fn device_note_overlay(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Query(q): Query<TokenQuery>,
+) -> Result<Response, ApiError> {
+    let frame = auth_device(&state, &slug, &headers, q.token.as_deref())?;
+    let bytes = note_overlay_bytes(&state, &frame).ok_or_else(|| err(StatusCode::NOT_FOUND, "No note on screen"))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 pub async fn device_photo_file(
@@ -3685,5 +3760,19 @@ mod credit_tests {
         assert!(site_credit().is_null(), "blank name hides the credit");
         std::env::remove_var("CREDIT_NAME");
         std::env::remove_var("CREDIT_URL");
+    }
+}
+
+#[cfg(test)]
+mod overlay_version_tests {
+    use super::parse_semver;
+
+    #[test]
+    fn semver_parsing() {
+        assert_eq!(parse_semver("2.4.6"), Some((2, 4, 6)));
+        assert_eq!(parse_semver("v2.10"), Some((2, 10, 0)));
+        assert!(parse_semver("2.4.5").unwrap() < (2, 4, 6));
+        assert!(parse_semver("2.10.0").unwrap() > (2, 4, 6));
+        assert_eq!(parse_semver("garbage"), None);
     }
 }

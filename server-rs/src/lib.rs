@@ -78,6 +78,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Auth & Google SSO (invite-only)
         .route("/invite/:token", get(routes::auth_invite_landing))
         .route("/api/auth/status", get(routes::auth_status))
+        .route("/api/device/:slug/note-overlay.bin", get(routes::device_note_overlay))
         .route("/api/auth/google/start", get(routes::auth_google_start))
         .route("/api/auth/google/callback", get(routes::auth_google_callback))
         .route("/api/auth/login", post(routes::auth_login))
@@ -1689,6 +1690,104 @@ pub async fn run_self_tests() -> Result<(), String> {
     let (_, _, sb) = send(&app, list_req(&buddy1_cookie)).await;
     let sj: Value = serde_json::from_slice(&sb).unwrap();
     assert!(sj["senders"].as_array().unwrap().iter().any(|x| x["user_id"] == buddy2.id.as_str() && x["rule"] == "ask"));
+
+    // 20c. Firmware 2.4.6+ draws the on-screen note itself, over whatever photo is showing:
+    // no photo is re-rendered or pinned, and the manifest carries a transparent overlay.
+    let tele = |fw: &str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/device/{}/telemetry", frame.slug))
+            .header(header::AUTHORIZATION, format!("Bearer {}", frame.token))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "firmware_version": fw }).to_string()))
+            .unwrap()
+    };
+    assert_eq!(send(&app, tele("2.4.6")).await.0, StatusCode::OK);
+    let set_board = |board: &str| {
+        Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("/api/frames/{}", frame.id))
+            .header(header::COOKIE, &sso_admin_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "board_id": board }).to_string()))
+            .unwrap()
+    };
+    let board_before = state.db.get_frame(&frame.id)?.unwrap().board_id;
+    assert_eq!(board_before.as_deref(), Some("inky-impression-73-feather-s2"));
+    assert_eq!(send(&app, set_board("photopainter_73")).await.0, StatusCode::OK);
+    let shas_before: Vec<(String, String)> = state.db.list_photos(&frame.id)?.into_iter().map(|p| (p.id, p.sha256)).collect();
+    let pinned_before = state.db.get_frame(&frame.id)?.unwrap().pinned_photo_id;
+    let post_note = |text: &str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/frames/{}/notes", frame.id))
+            .header(header::COOKIE, &buddy1_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "body": text, "show_on_screen": true }).to_string()))
+            .unwrap()
+    };
+    let manifest = || {
+        Request::builder()
+            .uri(format!("/api/device/{}/manifest", frame.slug))
+            .header(header::AUTHORIZATION, format!("Bearer {}", frame.token))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (st, _, nb) = send(&app, post_note("Safe travels")).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let first_note: Value = serde_json::from_slice(&nb).unwrap();
+    assert!(first_note["note"]["photo_id"].is_null(), "overlay notes aren't tied to a photo");
+    let (st, _, mb) = send(&app, manifest()).await;
+    assert_eq!(st, StatusCode::OK);
+    let mj: Value = serde_json::from_slice(&mb).unwrap();
+    let ov_sha = mj["note_overlay"]["sha256"].as_str().unwrap().to_string();
+    assert!(mj["note_overlay"]["url"].as_str().unwrap().ends_with("/note-overlay.bin"));
+    let (st, _, ob) = send(
+        &app,
+        Request::builder()
+            .uri(format!("/api/device/{}/note-overlay.bin", frame.slug))
+            .header(header::AUTHORIZATION, format!("Bearer {}", frame.token))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ob.len(), 192_000, "full 800x480 4-bit overlay");
+    let see_through = ob.iter().filter(|&&b| b == 0xFF).count();
+    assert!(see_through > 150_000 && see_through < 192_000, "mostly transparent with a caption bar: {see_through}");
+    let shas_after: Vec<(String, String)> = state.db.list_photos(&frame.id)?.into_iter().map(|p| (p.id, p.sha256)).collect();
+    assert_eq!(shas_before, shas_after, "no photo was re-rendered");
+    assert_eq!(state.db.get_frame(&frame.id)?.unwrap().pinned_photo_id, pinned_before, "nothing got pinned");
+
+    // A newer note replaces it (only one note on screen), deleting it clears the overlay.
+    let (_, _, nb2) = send(&app, post_note("Home soon")).await;
+    let second_id = serde_json::from_slice::<Value>(&nb2).unwrap()["note"]["id"].as_str().unwrap().to_string();
+    let on_screen: Vec<_> = state.db.list_frame_notes(&frame.id)?.into_iter().filter(|n| n.show_on_screen).collect();
+    assert_eq!(on_screen.len(), 1);
+    assert_eq!(on_screen[0].id, second_id);
+    let (_, _, mb) = send(&app, manifest()).await;
+    let mj: Value = serde_json::from_slice(&mb).unwrap();
+    assert_ne!(mj["note_overlay"]["sha256"].as_str().unwrap(), ov_sha, "new text, new overlay");
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/api/frames/{}/notes/{}", frame.id, second_id))
+            .header(header::COOKIE, &buddy1_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, mb) = send(&app, manifest()).await;
+    assert!(serde_json::from_slice::<Value>(&mb).unwrap()["note_overlay"].is_null());
+    // Feather S2 boards have no room for an overlay file: they keep the baked-in note.
+    assert_eq!(send(&app, set_board("inky_feather_s2")).await.0, StatusCode::OK);
+    let (_, _, nb3) = send(&app, post_note("Baked for the S2")).await;
+    assert!(!serde_json::from_slice::<Value>(&nb3).unwrap()["note"]["photo_id"].is_null(), "S2 note is baked into a photo");
+    let (_, _, mb) = send(&app, manifest()).await;
+    assert!(serde_json::from_slice::<Value>(&mb).unwrap()["note_overlay"].is_null(), "no overlay for S2");
+    assert_eq!(send(&app, tele("2.4.5")).await.0, StatusCode::OK);
 
     // 21. Welcome Friend Request on Pre-Invite & Invite Link + Clean Ownership Handoff on Adoption
     {

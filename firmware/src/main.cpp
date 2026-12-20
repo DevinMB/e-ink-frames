@@ -37,7 +37,7 @@
 #include "root_cas.h"
 #include "spectra6_epd.h"
 
-static constexpr const char *FW_VERSION = "2.4.5";
+static constexpr const char *FW_VERSION = "2.4.6";
 #ifdef BOARD_INKY_FEATHER_S2
 static constexpr const char *BOARD_ID   = "inky-impression-73-feather-s2";
 static constexpr size_t MAX_PHOTOS_LITTLEFS = 4;  // 4MB flash dual-OTA layout (~896KB LittleFS)
@@ -891,6 +891,73 @@ void postTelemetry(const BatteryReading &bat, size_t cachedCount, const String &
   http.end();
 }
 
+// ---------- On-screen note overlay ----------
+// The server sends the current board note as a transparent screen-sized .bin; the frame
+// lays it over whichever photo it shows (see Spectra6Display::displayBinFile).
+static const char *NOTE_OVERLAY_PATH = "/note_overlay.bin";
+static const char *NOTE_OVERLAY_TMP = "/note_overlay.tmp";
+
+void syncNoteOverlay(bool present, const String &sha, const String &url) {
+  prefs.begin("framehub", true);
+  String haveSha = prefs.getString("ov_sha", "");
+  prefs.end();
+
+  if (!present || url.isEmpty()) {
+    if (photoFs->exists(NOTE_OVERLAY_PATH)) photoFs->remove(NOTE_OVERLAY_PATH);
+    if (haveSha.length()) {
+      prefs.begin("framehub", false);
+      prefs.remove("ov_sha");
+      prefs.end();
+      Serial.println("[note] Overlay cleared");
+    }
+    return;
+  }
+  if (haveSha == sha && photoFs->exists(NOTE_OVERLAY_PATH)) return;
+
+  WiFiClient plainClient;
+  WiFiClientSecure tlsClient;
+  HTTPClient http;
+  beginHttp(http, plainClient, tlsClient, url);
+  int code = http.GET();
+  if (code != 200) {
+    Serial.printf("[note] Overlay HTTP %d\n", code);
+    http.end();
+    return;
+  }
+  File f = photoFs->open(NOTE_OVERLAY_TMP, FILE_WRITE);
+  if (!f) {
+    http.end();
+    return;
+  }
+  WiFiClient *stream = http.getStreamPtr();
+  static uint8_t ovIoBuf[2048];
+  size_t written = 0;
+  uint32_t lastData = millis();
+  while (http.connected() && written < photopainter::E6_BIN_BYTES && (millis() - lastData) < 15000) {
+    size_t avail = stream->available();
+    if (avail > 0) {
+      size_t n = stream->readBytes(ovIoBuf, min(avail, sizeof(ovIoBuf)));
+      f.write(ovIoBuf, n);
+      written += n;
+      lastData = millis();
+    } else {
+      delay(5);
+    }
+  }
+  f.close();
+  http.end();
+  if (written != photopainter::E6_BIN_BYTES) {
+    photoFs->remove(NOTE_OVERLAY_TMP);
+    return;
+  }
+  if (photoFs->exists(NOTE_OVERLAY_PATH)) photoFs->remove(NOTE_OVERLAY_PATH);
+  photoFs->rename(NOTE_OVERLAY_TMP, NOTE_OVERLAY_PATH);
+  prefs.begin("framehub", false);
+  prefs.putString("ov_sha", sha);
+  prefs.end();
+  Serial.println("[note] Overlay updated");
+}
+
 bool syncWithServer(const BatteryReading &bat) {
   if (!isConfigured()) return false;
   if (!connectWifi(bat.usbCharging)) return false;
@@ -980,6 +1047,12 @@ bool syncWithServer(const BatteryReading &bat) {
     }
   }
 
+  // On-screen note (newer servers only; a missing key means "no note").
+  JsonObject ovObj = doc["note_overlay"];
+  bool ovPresent = !ovObj.isNull();
+  String ovSha = ovPresent ? String(ovObj["sha256"] | "") : String("");
+  String ovUrl = ovPresent ? String(ovObj["url"] | "") : String("");
+
   std::vector<String> remoteIds;
   std::vector<String> remoteShas;
   JsonArray photos = doc["photos"].as<JsonArray>();
@@ -1005,6 +1078,10 @@ bool syncWithServer(const BatteryReading &bat) {
       photoFs->remove(photoShaPath(lid));
     }
   }
+
+#ifndef BOARD_INKY_FEATHER_S2
+  syncNoteOverlay(ovPresent, ovSha, ovUrl);
+#endif
 
   // Download missing photos (allow full batch while USB charging, up to 12 on battery)
   int maxBatch = bat.usbCharging ? static_cast<int>(maxCachedPhotos) : 12;
@@ -1082,10 +1159,15 @@ bool renderPhotoById(const String &photoId, bool showLowBat) {
 
   Serial.printf("[display] Powering EPD_VCC (ALDO4) & rendering %s (rot180=%d, portrait=%d, lowBat=%d)...\n",
                 photoId.c_str(), cfg.rotate180 ? 1 : 0, cfg.portrait ? 1 : 0, showLowBat ? 1 : 0);
+  File ov;
+#ifndef BOARD_INKY_FEATHER_S2
+  if (photoFs->exists(NOTE_OVERLAY_PATH)) ov = photoFs->open(NOTE_OVERLAY_PATH, FILE_READ);
+#endif
   setEpdPower(true);
   display.begin();
-  bool ok = display.displayBinFile(f, cfg.rotate180, showLowBat, cfg.portrait);
+  bool ok = display.displayBinFile(f, cfg.rotate180, showLowBat, cfg.portrait, ov ? &ov : nullptr);
   f.close();
+  if (ov) ov.close();
   display.endAndLowPowerPins();
   setEpdPower(false);
 

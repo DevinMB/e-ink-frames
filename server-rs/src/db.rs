@@ -3427,6 +3427,17 @@ impl Database {
         Ok(None)
     }
 
+    /// A new on-screen note replaces the old one: clear the flag on every other note.
+    pub fn clear_other_onscreen_notes(&self, frame_id: &str, keep_note_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE frame_notes SET show_on_screen = 0 WHERE frame_id = ?1 AND id != ?2 AND show_on_screen = 1",
+            params![frame_id, keep_note_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn create_frame_note(
         &self,
         frame_id: &str,

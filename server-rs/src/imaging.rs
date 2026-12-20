@@ -617,3 +617,42 @@ fn glyph_5x7(c: char) -> [u8; 7] {
         _ => [0x00; 7],
     }
 }
+
+/// Nibble the frame treats as "see-through" in a note overlay (Spectra 6 never uses it).
+pub const OVERLAY_TRANSPARENT: u8 = 0x0F;
+
+/// Render the board-note placard on its own, as a full-screen 4-bit overlay in the frame's
+/// file layout: every pixel is OVERLAY_TRANSPARENT except the caption bar. The frame lays it
+/// over whichever photo it shows, so the note stays up as photos rotate and no photo has to
+/// be re-rendered or re-downloaded. Returns None for displays that can't take an overlay.
+pub fn render_note_overlay(note_text: &str, display_profile: &str, orientation: &str) -> Option<Vec<u8>> {
+    let profile = displays::get_profile(Some(display_profile));
+    if profile.bpp != 4 || profile.id != "spectra6_73" || note_text.trim().is_empty() {
+        return None;
+    }
+    let portrait = orientation == "portrait";
+    let (w, h) = if portrait { (profile.height, profile.width) } else { (profile.width, profile.height) };
+    const SEE_THROUGH: Rgb<u8> = Rgb([255, 0, 255]);
+    let mut canvas = RgbImage::from_pixel(w, h, SEE_THROUGH);
+    render_note_placard(&mut canvas, note_text);
+
+    // Map to panel codes: see-through stays transparent, everything else snaps to the
+    // nearest panel ink (the placard only uses near-white and near-black).
+    let nearest = |px: &Rgb<u8>| -> u8 {
+        let mut best = 0usize;
+        let mut best_d = u32::MAX;
+        for (i, c) in profile.quant_palette.iter().enumerate() {
+            let d = (0..3).map(|k| (px[k] as i32 - c[k] as i32).pow(2) as u32).sum::<u32>();
+            if d < best_d {
+                best_d = d;
+                best = i;
+            }
+        }
+        profile.codes[best]
+    };
+    let codes: Vec<u8> = canvas
+        .pixels()
+        .map(|px| if *px == SEE_THROUGH { OVERLAY_TRANSPARENT } else { nearest(px) })
+        .collect();
+    Some(displays::pack_codes(codes, w, h, profile, if portrait { "portrait" } else { "landscape" }))
+}
