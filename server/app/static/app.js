@@ -363,6 +363,7 @@ let homeRefreshSeq = 0;
 function openHomeView(skipRefresh = false) {
   state.activeView = "home";
   closeMobileSidebar();
+  if (!$("#adminModal").classList.contains("hidden")) closeModal("adminModal");
   $("#homeView").classList.remove("hidden");
   $("#frameView").classList.add("hidden");
   $("#mobileFrameTitle").textContent = "FrameHub";
@@ -390,6 +391,7 @@ async function openFrameView(frameId) {
   state.activeFrameId = frameId;
   state.activeView = "frame";
   closeMobileSidebar();
+  if (!$("#adminModal").classList.contains("hidden")) closeModal("adminModal");
   $("#homeView").classList.add("hidden");
   $("#frameView").classList.remove("hidden");
   $("#backToHomeBtn")?.classList.toggle("hidden", !shouldOfferHome());
@@ -3572,7 +3574,10 @@ function closeModal(id) {
     return;
   }
   $(`#${id}`).classList.add("hidden");
-  if (id === "adminModal") stopMetricsAutoRefresh();
+  if (id === "adminModal") {
+    stopMetricsAutoRefresh();
+    document.body.classList.remove("admin-open");
+  }
 }
 
 function closeMobileSidebar() {
@@ -4074,8 +4079,24 @@ function syncMetricsAutoRefresh() {
   }
 }
 
+const ADMIN_GROUPS = { frames: ["fleet", "wifi"], people: ["users", "invites", "circles"], health: ["metrics", "diary"] };
+const adminLastTab = { frames: "fleet", people: "users", health: "metrics" };
+
+function adminGroupOf(tab) {
+  return Object.keys(ADMIN_GROUPS).find((g) => ADMIN_GROUPS[g].includes(tab)) || "frames";
+}
+
 function setAdminTab(tab) {
+  const group = adminGroupOf(tab);
+  adminLastTab[group] = tab;
+  $$("[data-admin-group]").forEach((b) => {
+    const on = b.dataset.adminGroup === group;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  $$("[data-admin-subnav]").forEach((n) => n.classList.toggle("hidden", n.dataset.adminSubnav !== group));
   $$("[data-admin-tab]").forEach((b) => b.classList.toggle("active", b.dataset.adminTab === tab));
+  $("#adminModal").scrollTop = 0;
   $("#adminTabFleet").classList.toggle("hidden", tab !== "fleet");
   $("#adminTabMetrics").classList.toggle("hidden", tab !== "metrics");
   $("#adminTabDiary").classList.toggle("hidden", tab !== "diary");
@@ -4096,6 +4117,7 @@ async function openAdminConsole(initialTab = "fleet") {
   if (!isAdminUser()) return;
   closeMobileSidebar();
   $("#adminModal").classList.remove("hidden");
+  document.body.classList.add("admin-open");
   setAdminTab(initialTab);
   await refreshAdminConsole();
 }
@@ -4296,11 +4318,12 @@ function renderObservabilityDashboard(data) {
   const db = data.db || {};
   const ver = data.version || {};
 
-  $("#obsRuntimeSummary").textContent = `Healthy · ${ver.runtime || "rust-axum"}`;
-  $("#obsUptimePill").textContent = `Uptime ${fmtUptime(live.uptime_seconds)}`;
-  $("#obsMemPill").textContent = `RAM ${live.process_rss_bytes ? fmtBytes(live.process_rss_bytes) : "—"}`;
-  $("#obsCommitPill").textContent = `Build ${(ver.commit || "dev").slice(0, 10)}`;
-  $("#obsSamplesPill").textContent = `${db.telemetry_samples_total || 0} telemetry samples`;
+  $("#obsRuntimeSummary").textContent = "Server is running normally";
+  $("#obsUptimePill").textContent = `Up ${fmtUptime(live.uptime_seconds)}`;
+  $("#obsMemPill").textContent = `Memory ${live.process_rss_bytes ? fmtBytes(live.process_rss_bytes) : "—"}`;
+  $("#obsCommitPill").textContent = `Version ${(ver.commit || "dev").slice(0, 7)}`;
+  $("#obsSamplesPill").textContent = `${db.telemetry_samples_total || 0} readings`;
+  $("#obsSinceNote").textContent = `Counts below are since the server last restarted, ${fmtUptime(live.uptime_seconds)} ago.`;
 
   const totalReq = live.requests_total || 0;
   const errReq = (live.status_4xx || 0) + (live.status_5xx || 0);
@@ -4313,45 +4336,52 @@ function renderObservabilityDashboard(data) {
   kpiWrap.textContent = "";
   const cards = [
     {
-      label: "HTTP Requests",
+      label: "Requests",
       val: String(totalReq),
-      sub: `${okPct}% ok · ${live.status_5xx || 0} 5xx · ${live.status_4xx || 0} 4xx`,
+      sub: `${okPct}% worked · ${live.status_5xx || 0} server errors · ${live.status_4xx || 0} turned away`,
       tone: (live.status_5xx || 0) > 0 ? "warn" : "ok",
+      title: "Every page, photo, and frame request the server answered. \"Turned away\" means a bad link, a missing login, or a blocked request.",
     },
     {
-      label: "API Latency",
-      val: `${live.latency_p50_ms || 0} ms`,
-      sub: `p95 ${live.latency_p95_ms || 0} ms · p99 ${live.latency_p99_ms || 0} ms`,
-      tone: "",
+      label: "Response time",
+      val: `${live.latency_p95_ms || 0} ms`,
+      sub: `Most are ${live.latency_p50_ms || 0} ms · slowest 1% ${live.latency_p99_ms || 0} ms`,
+      tone: (live.latency_p95_ms || 0) > 800 ? "warn" : "",
+      title: "95% of requests finished within this time.",
     },
     {
-      label: "Security Shields",
+      label: "Blocked requests",
       val: String(secBlocks),
-      sub: `${live.rate_limited_total || 0} rate-lim · ${live.csrf_blocked_total || 0} CSRF · ${live.auth_failures_total || 0} auth`,
+      sub: `${live.auth_failures_total || 0} bad login · ${live.rate_limited_total || 0} too fast · ${live.csrf_blocked_total || 0} cross-site`,
       tone: secBlocks > 15 ? "warn" : "",
+      title: "Requests the server refused on purpose: a missing or expired login, someone sending requests too fast, or another website trying to act as you.",
     },
     {
-      label: "E-Ink Pipeline",
-      val: `${live.dither_jobs_total || 0} renders`,
-      sub: `avg ${live.dither_avg_ms || 0} ms · ${fmtBytes(live.bytes_eink_gz_total || 0)} gz`,
+      label: "Photos processed",
+      val: String(live.dither_jobs_total || 0),
+      sub: `About ${live.dither_avg_ms || 0} ms each · ${fmtBytes(live.bytes_eink_gz_total || 0)} ready for frames`,
       tone: "",
+      title: "Photos converted into e-ink colors for the frames.",
     },
     {
-      label: "Fleet Syncs",
+      label: "Frame check-ins",
       val: String(syncTotal),
-      sub: `${db.online_frames || 0}/${db.total_frames || 0} online · ${live.device_ota_downloads_total || 0} OTA`,
+      sub: `${db.online_frames || 0} of ${db.total_frames || 0} frames online · ${live.device_ota_downloads_total || 0} firmware updates`,
       tone: "",
+      title: "Times frames woke up to fetch photos or report battery and Wi-Fi.",
     },
     {
-      label: "Storage & Social",
+      label: "Storage used",
       val: fmtBytes(totalDisk),
-      sub: `DB ${fmtBytes(db.db_file_bytes || 0)} · ${db.total_photos || 0} photos · ${db.total_notes || 0} notes`,
+      sub: `${db.total_photos || 0} photos · ${db.total_notes || 0} notes · database ${fmtBytes(db.db_file_bytes || 0)}`,
       tone: "",
+      title: "Disk space for photos plus the database.",
     },
   ];
   for (const c of cards) {
     const div = document.createElement("div");
     div.className = `obs-kpi ${c.tone}`;
+    if (c.title) div.title = c.title;
     const lbl = document.createElement("div");
     lbl.className = "obs-kpi-label";
     lbl.textContent = c.label;
@@ -4508,7 +4538,7 @@ function diaryViewport() {
 
 function diaryCurrentPage() {
   if (!$("#adminModal")?.classList.contains("hidden")) {
-    const activeTab = $(".admin-tabs .seg-btn.active")?.dataset?.adminTab || "fleet";
+    const activeTab = $(".admin-sub-btn.active")?.dataset?.adminTab || "fleet";
     return `admin:${activeTab}`;
   }
   if (!$("#uploadModal")?.classList.contains("hidden")) {
@@ -5541,6 +5571,9 @@ function bindEvents() {
   });
   $("#adminUserCircleFilter")?.addEventListener("change", () => {
     if (state.adminData) renderAdminUsers(state.adminData.users || [], state.adminData.frames || [], state.adminData.circles || []);
+  });
+  $$("[data-admin-group]").forEach((btn) => {
+    btn.addEventListener("click", () => setAdminTab(adminLastTab[btn.dataset.adminGroup]));
   });
   $$("[data-admin-tab]").forEach((btn) => {
     btn.addEventListener("click", () => setAdminTab(btn.dataset.adminTab));

@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=43" />
+  <link rel="stylesheet" href="/static/styles.css?v=44" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -1035,25 +1035,36 @@
   </div>
 
   <!-- Admin Console Modal (Mercury / OpenAI Platform inspired) -->
-  <div class="modal-backdrop hidden" id="adminModal" role="dialog" aria-modal="true">
-    <div class="modal-card modal-xl">
-      <div class="modal-header">
-        <div>
-          <h2>Admin Console</h2>
-          <p class="modal-sub">Fleet health, user permissions, privacy Circles, adoption codes, and encrypted Wi-Fi presets.</p>
+  <div class="admin-page hidden" id="adminModal" role="region" aria-labelledby="adminTitle">
+    <div class="admin-shell">
+      <header class="admin-head">
+        <div class="admin-head-row">
+          <div>
+            <h2 id="adminTitle">Admin</h2>
+            <p class="admin-head-sub">Frames, people, and how the server is doing.</p>
+          </div>
+          <button class="icon-close" data-close="adminModal" type="button" aria-label="Close admin">✕</button>
         </div>
-        <button class="icon-close" data-close="adminModal" type="button" aria-label="Close">✕</button>
-      </div>
+        <nav class="admin-nav" role="tablist" aria-label="Admin sections">
+          <button class="admin-nav-btn active" role="tab" aria-selected="true" data-admin-group="frames" type="button">Frames</button>
+          <button class="admin-nav-btn" role="tab" aria-selected="false" data-admin-group="people" type="button">People</button>
+          <button class="admin-nav-btn" role="tab" aria-selected="false" data-admin-group="health" type="button">Health</button>
+        </nav>
+        <div class="admin-subnav" data-admin-subnav="frames">
+          <button class="admin-sub-btn active" data-admin-tab="fleet" type="button">All frames</button>
+          <button class="admin-sub-btn" data-admin-tab="wifi" type="button">Shared Wi-Fi</button>
+        </div>
+        <div class="admin-subnav hidden" data-admin-subnav="people">
+          <button class="admin-sub-btn" data-admin-tab="users" type="button">People</button>
+          <button class="admin-sub-btn" data-admin-tab="invites" type="button">Invite links</button>
+          <button class="admin-sub-btn" data-admin-tab="circles" type="button">Circles</button>
+        </div>
+        <div class="admin-subnav hidden" data-admin-subnav="health">
+          <button class="admin-sub-btn" data-admin-tab="metrics" type="button">Server</button>
+          <button class="admin-sub-btn" data-admin-tab="diary" type="button">Usage diary</button>
+        </div>
+      </header>
       <div class="admin-body">
-        <div class="admin-tabs">
-          <button class="seg-btn active" data-admin-tab="fleet" type="button">Fleet Overview</button>
-          <button class="seg-btn" data-admin-tab="metrics" type="button">Observability</button>
-          <button class="seg-btn" data-admin-tab="diary" type="button">Usage Diary</button>
-          <button class="seg-btn" data-admin-tab="users" type="button">Users &amp; Access</button>
-          <button class="seg-btn" data-admin-tab="invites" type="button">Invite Links</button>
-          <button class="seg-btn" data-admin-tab="circles" type="button">Privacy Circles</button>
-          <button class="seg-btn" data-admin-tab="wifi" type="button">Wi-Fi Presets</button>
-        </div>
 
         <section id="adminTabDiary" class="admin-panel hidden">
           <div class="obs-card">
@@ -1061,7 +1072,7 @@
               <div>
                 <h3>Usage Diary</h3>
                 <p class="obs-card-sub">
-                  While on, FrameHub logs the screens you open and for how long, every change you make (route, status &amp; timing), every error shown in the UI, and notes you jot down with the floating <strong>Note</strong> button. Never records form values, passwords, or secrets. Turns itself off after 21 days and forgets entries 30 days later.
+                  A private log for polishing the app. While it's on, FrameHub notes which screens you open, what you change, any errors you see, and anything you jot down with the floating <strong>Note</strong> button. It never records what you type, passwords, or photos. It turns itself off after 21 days and deletes entries after 30.
                 </p>
               </div>
               <span class="obs-status-badge unpaired" id="diaryStateBadge">Off</span>
@@ -1088,8 +1099,8 @@
           <div class="obs-card">
             <div class="obs-card-head">
               <div>
-                <h3>Recorded Entries</h3>
-                <p class="obs-card-sub">Most recent notes, UI errors, actions &amp; screens</p>
+                <h3>Entries</h3>
+                <p class="obs-card-sub">Newest first</p>
               </div>
               <div class="diary-filter-pills" role="group" aria-label="Filter diary entries">
                 <button class="fit-pill-btn active" data-diary-filter="" type="button">All</button>
@@ -1108,19 +1119,19 @@
             <div class="obs-status-strip">
               <span class="obs-live-dot" aria-hidden="true"></span>
               <strong id="obsRuntimeSummary">System healthy</strong>
-              <span class="obs-meta-pill" id="obsUptimePill">Uptime —</span>
-              <span class="obs-meta-pill" id="obsMemPill">RAM —</span>
-              <span class="obs-meta-pill" id="obsCommitPill">Build —</span>
+              <span class="obs-meta-pill" id="obsUptimePill">Up —</span>
+              <span class="obs-meta-pill" id="obsMemPill">Memory —</span>
+              <span class="obs-meta-pill" id="obsCommitPill">Version —</span>
             </div>
             <div class="obs-actions">
               <label class="social-toggle-chip" style="padding:5px 10px;">
                 <input type="checkbox" id="obsAutoRefresh" checked />
-                <span>Live 10s</span>
+                <span>Auto-refresh</span>
               </label>
               <button class="btn-secondary btn-sm" id="obsRefreshBtn" type="button">Refresh</button>
-              <button class="btn-secondary btn-sm" id="obsCopyPromBtn" type="button" title="Copy Prometheus /metrics scrape URL">Prometheus URL</button>
             </div>
           </div>
+          <p class="obs-since" id="obsSinceNote">Counts below start over whenever the server restarts.</p>
 
           <div class="obs-golden-grid" id="obsGoldenKpis"></div>
 
@@ -1128,8 +1139,8 @@
             <div class="obs-card">
               <div class="obs-card-head">
                 <div>
-                  <h3>Live Request Traffic (30m)</h3>
-                  <p class="obs-card-sub" id="obsTrafficSub">Requests per minute · errors highlighted</p>
+                  <h3>Requests, last 30 minutes</h3>
+                  <p class="obs-card-sub" id="obsTrafficSub">Per minute. Failed requests in red.</p>
                 </div>
                 <span class="obs-legend">
                   <span><i class="leg-dot leg-req"></i>Requests</span>
@@ -1142,13 +1153,13 @@
             <div class="obs-card">
               <div class="obs-card-head">
                 <div>
-                  <h3>7-Day Platform Activity</h3>
-                  <p class="obs-card-sub" id="obsActivitySub">Photos uploaded, board notes &amp; frame check-ins</p>
+                  <h3>Activity, last 7 days</h3>
+                  <p class="obs-card-sub" id="obsActivitySub">Photos added, notes left, and frame check-ins</p>
                 </div>
                 <span class="obs-legend">
                   <span><i class="leg-dot leg-photo"></i>Photos</span>
                   <span><i class="leg-dot leg-note"></i>Notes</span>
-                  <span><i class="leg-dot leg-ping"></i>Syncs</span>
+                  <span><i class="leg-dot leg-ping"></i>Check-ins</span>
                 </span>
               </div>
               <div class="obs-chart-box" id="obsActivityChart"></div>
@@ -1158,8 +1169,8 @@
           <div class="obs-card">
             <div class="obs-card-head">
               <div>
-                <h3>Fleet Telemetry &amp; Battery Trends</h3>
-                <p class="obs-card-sub">Live status, battery history sparkline, Wi-Fi signal strength &amp; firmware across all displays</p>
+                <h3>Frame health</h3>
+                <p class="obs-card-sub">Battery trend, Wi-Fi signal, and firmware for every frame</p>
               </div>
               <span class="obs-meta-pill" id="obsSamplesPill">0 samples</span>
             </div>
@@ -1169,9 +1180,9 @@
                   <tr>
                     <th>Frame</th>
                     <th>Status</th>
-                    <th>Battery &amp; Trend</th>
-                    <th>Wi-Fi RSSI</th>
-                    <th>Firmware &amp; Cache</th>
+                    <th>Battery</th>
+                    <th>Wi-Fi signal</th>
+                    <th>Firmware &amp; photos saved</th>
                   </tr>
                 </thead>
                 <tbody id="obsFrameHealthBody"></tbody>
@@ -1183,8 +1194,8 @@
             <div class="obs-card">
               <div class="obs-card-head">
                 <div>
-                  <h3>Endpoint Latency &amp; Volume</h3>
-                  <p class="obs-card-sub">Normalized route performance since process start</p>
+                  <h3>Busiest routes</h3>
+                  <p class="obs-card-sub">Since the server last restarted</p>
                 </div>
               </div>
               <div class="admin-table-wrap">
@@ -1194,7 +1205,7 @@
                       <th>Route</th>
                       <th>Hits</th>
                       <th>Errors</th>
-                      <th>Avg / Max</th>
+                      <th>Avg / slowest</th>
                     </tr>
                   </thead>
                   <tbody id="obsRoutesBody"></tbody>
@@ -1205,26 +1216,27 @@
             <div class="obs-card">
               <div class="obs-card-head">
                 <div>
-                  <h3>Recent Security &amp; System Events</h3>
-                  <p class="obs-card-sub">Rate limits, CSRF blocks, auth failures, device syncs &amp; OTA updates</p>
+                  <h3>Recent events</h3>
+                  <p class="obs-card-sub">Blocked requests, frame check-ins, and firmware updates</p>
                 </div>
               </div>
               <div class="obs-event-feed" id="obsEventFeed"></div>
             </div>
           </div>
+          <p class="obs-footnote">Using Prometheus or Grafana? <button class="link-btn" id="obsCopyPromBtn" type="button">Copy the metrics URL</button></p>
         </section>
 
         <section id="adminTabFleet" class="admin-panel">
           <div class="admin-kpis" id="adminKpis"></div>
           <div class="admin-filter-bar">
-            <input type="search" id="adminFleetSearch" class="admin-filter-input" placeholder="Search frames by name, location, or claim code..." aria-label="Search fleet frames" />
+            <input type="search" id="adminFleetSearch" class="admin-filter-input" placeholder="Search frames" aria-label="Search frames by name, location, or claim code" />
             <select id="adminFleetStatusFilter" class="admin-filter-select" aria-label="Filter frames by status">
               <option value="all">All statuses</option>
               <option value="online">Online</option>
               <option value="low_battery">Low battery</option>
               <option value="adoptable">Adoptable</option>
               <option value="unpaired">Unpaired</option>
-              <option value="nsfw">NSFW (18+)</option>
+              <option value="nsfw">Marked 18+</option>
             </select>
             <span class="admin-filter-count" id="adminFleetCount"></span>
           </div>
@@ -1232,11 +1244,11 @@
             <table class="admin-table mobile-cards">
               <thead>
                 <tr>
-                  <th>Frame &amp; Display</th>
+                  <th>Frame</th>
                   <th>Battery</th>
-                  <th>Sync &amp; Firmware</th>
+                  <th>Last check-in</th>
                   <th>Members</th>
-                  <th>Adoption</th>
+                  <th>Claim code</th>
                 </tr>
               </thead>
               <tbody id="adminFleetBody"></tbody>
@@ -1246,21 +1258,21 @@
 
         <section id="adminTabUsers" class="admin-panel hidden">
           <form id="adminInviteForm" class="admin-inline-form">
-            <input type="email" id="inviteEmail" required placeholder="member@gmail.com" />
-            <input type="text" id="inviteName" placeholder="Display name (optional)" />
-            <select id="inviteRole">
+            <input type="email" id="inviteEmail" required placeholder="Email address" aria-label="Email address" />
+            <input type="text" id="inviteName" placeholder="Name (optional)" aria-label="Name" />
+            <select id="inviteRole" aria-label="Role">
               <option value="user">Member</option>
               <option value="admin">Admin</option>
             </select>
-            <select id="inviteCircle" aria-label="Privacy Circle">
+            <select id="inviteCircle" aria-label="Circle">
               <option value="">No Circle yet</option>
             </select>
-            <button class="btn-primary-pill btn-sm" type="submit">Add / Pre-invite</button>
+            <button class="btn-primary-pill btn-sm" type="submit">Add person</button>
           </form>
           <div class="admin-filter-bar">
-            <input type="search" id="adminUserSearch" class="admin-filter-input" placeholder="Filter users by name, email, or frame..." aria-label="Search users" />
-            <select id="adminUserCircleFilter" class="admin-filter-select" aria-label="Filter users by Privacy Circle">
-              <option value="all">All Circles</option>
+            <input type="search" id="adminUserSearch" class="admin-filter-input" placeholder="Search people" aria-label="Search people by name, email, or frame" />
+            <select id="adminUserCircleFilter" class="admin-filter-select" aria-label="Filter people by circle">
+              <option value="all">All circles</option>
               <option value="none">No Circle</option>
             </select>
             <span class="admin-filter-count" id="adminUsersCount"></span>
@@ -1270,53 +1282,54 @@
 
         <section id="adminTabInvites" class="admin-panel hidden">
           <p class="field-hint" style="margin-top:0;">
-            FrameHub is <strong>invite-only</strong>. Generate a private invite link scoped to a Circle, Social setting, and optional Frame — send it to family or friends and they'll be auto-assigned on first Google sign-in.
+            FrameHub is invite-only. Make a link, send it to someone, and when they sign in with Google they're put in the circle you chose, with the frame you picked (if any).
           </p>
           <form id="adminInviteLinkForm" class="admin-inline-form">
-            <input type="text" id="invLinkLabel" required maxlength="60" placeholder="Label (e.g. Mom &amp; Dad, College Crew)" />
-            <select id="invLinkCircle">
+            <input type="text" id="invLinkLabel" required maxlength="60" placeholder="Who is it for? (e.g. Mom &amp; Dad)" aria-label="Who the link is for" />
+            <select id="invLinkCircle" aria-label="Circle">
               <option value="">No Circle</option>
             </select>
-            <select id="invLinkFrame">
-              <option value="">No preset frame (user adopts)</option>
+            <select id="invLinkFrame" aria-label="Frame">
+              <option value="">No frame (they can claim one)</option>
             </select>
-            <select id="invLinkUses">
-              <option value="1">1 use (single person)</option>
-              <option value="2">2 uses</option>
-              <option value="5">5 uses</option>
-              <option value="10">10 uses</option>
+            <select id="invLinkUses" aria-label="How many people can use it">
+              <option value="1">For 1 person</option>
+              <option value="2">For 2 people</option>
+              <option value="5">For up to 5</option>
+              <option value="10">For up to 10</option>
             </select>
-            <select id="invLinkExpires">
+            <select id="invLinkExpires" aria-label="Expires">
               <option value="7">Expires in 7 days</option>
               <option value="30">Expires in 30 days</option>
               <option value="0">Never expires</option>
             </select>
             <label class="social-toggle-chip" style="padding:7px 11px;">
               <input type="checkbox" id="invLinkSocial" checked />
-              <span>Social</span>
+              <span>Friends features</span>
             </label>
-            <button class="btn-primary-pill btn-sm" type="submit">Generate Link</button>
+            <button class="btn-primary-pill btn-sm" type="submit">Make link</button>
           </form>
           <div id="adminInvitesList" class="admin-users-list"></div>
         </section>
 
         <section id="adminTabCircles" class="admin-panel hidden">
           <p class="field-hint" style="margin-top:0;">
-            Circles isolate your social groups with fail-closed privacy: two members can only send friend requests or post notes on each other's boards if they share at least one Circle (e.g. keep <strong>Family</strong> and <strong>Friends</strong> completely separate).
+            Circles keep groups apart. People can only find each other, become friends, or leave notes if they're in the same circle, so <strong>Family</strong> and <strong>Friends</strong> never mix unless someone is in both.
           </p>
           <form id="adminCircleForm" class="admin-inline-form">
             <input type="text" id="circleNameInput" required maxlength="40" placeholder="New circle name (e.g. Road Trip Crew)" />
-            <button class="btn-primary-pill btn-sm" type="submit">Create Circle</button>
+            <button class="btn-primary-pill btn-sm" type="submit">Create circle</button>
           </form>
           <div id="adminCirclesList" class="admin-users-list"></div>
         </section>
 
         <section id="adminTabWifi" class="admin-panel hidden">
+          <p class="field-hint" style="margin-top:0;">Save a Wi-Fi network once and add it to any frame in one tap. Passwords are stored encrypted.</p>
           <form id="adminPresetForm" class="admin-inline-form">
-            <input type="text" id="presetLabel" required placeholder="Label (e.g. Home Wi-Fi)" />
-            <input type="text" id="presetSsid" required placeholder="SSID" />
-            <input type="password" id="presetPassword" placeholder="Password (encrypted AES-256-GCM)" />
-            <button class="btn-primary-pill btn-sm" type="submit">Save preset</button>
+            <input type="text" id="presetLabel" required placeholder="Nickname (e.g. Home)" aria-label="Nickname" />
+            <input type="text" id="presetSsid" required placeholder="Network name" aria-label="Network name" />
+            <input type="password" id="presetPassword" placeholder="Password" aria-label="Password" />
+            <button class="btn-primary-pill btn-sm" type="submit">Save network</button>
           </form>
           <div id="adminPresetsList" class="admin-users-list"></div>
         </section>
@@ -1397,6 +1410,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=43"></script>
+  <script src="/static/app.js?v=44"></script>
 </body>
 </html>
