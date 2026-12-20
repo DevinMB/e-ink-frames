@@ -459,6 +459,24 @@ pub async fn api_displays() -> Json<Value> {
 
 // ---------- Auth & Google SSO ----------
 
+/// Optional "Made by" credit on the sign-in page, set per deployment with
+/// `CREDIT_NAME` and `CREDIT_URL` (https only). Omitted when either is missing.
+pub fn site_credit() -> Value {
+    let name: String = std::env::var("CREDIT_NAME")
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(60)
+        .collect();
+    let url = std::env::var("CREDIT_URL").unwrap_or_default().trim().to_string();
+    let url_ok = url.starts_with("https://") && url.len() <= 200 && !url.contains(char::is_whitespace);
+    if name.is_empty() || !url_ok {
+        return Value::Null;
+    }
+    json!({ "name": name, "url": url })
+}
+
 pub async fn auth_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -470,6 +488,7 @@ pub async fn auth_status(
         "password_enabled": !state.cfg.admin_password().is_empty(),
         "authenticated": user.is_some(),
         "user": user,
+        "credit": site_credit(),
     }))
 }
 
@@ -3636,4 +3655,25 @@ pub async fn firmware_board_file(
 ) -> Result<Response, ApiError> {
     let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
     serve_board_firmware_file(&state, Some(&board_key), &filename)
+}
+
+#[cfg(test)]
+mod credit_tests {
+    use super::site_credit;
+
+    #[test]
+    fn credit_needs_name_and_https_url() {
+        std::env::set_var("CREDIT_NAME", "Sam Example");
+        std::env::set_var("CREDIT_URL", "http://example.com");
+        assert!(site_credit().is_null(), "plain http is refused");
+        std::env::set_var("CREDIT_URL", "javascript:alert(1)");
+        assert!(site_credit().is_null());
+        std::env::set_var("CREDIT_URL", "https://example.com/about");
+        assert_eq!(site_credit()["name"], "Sam Example");
+        assert_eq!(site_credit()["url"], "https://example.com/about");
+        std::env::set_var("CREDIT_NAME", "  ");
+        assert!(site_credit().is_null(), "blank name hides the credit");
+        std::env::remove_var("CREDIT_NAME");
+        std::env::remove_var("CREDIT_URL");
+    }
 }
