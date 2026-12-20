@@ -503,14 +503,24 @@ function renderHomeView() {
     }
   }
 
+  renderHomeCircleSuggestions();
+
   // 2. Your Frames Tile Grid
   const grid = $("#homeFramesGrid");
   const emptyBox = $("#homeEmptyFrames");
   grid.textContent = "";
   if (!fCount) {
     emptyBox.classList.remove("hidden");
-    $("#homeEmptyHeading").textContent = isAdminUser() ? "No frames yet" : "Adopt your first frame";
-    $("#homeEmptyActionBtn").textContent = isAdminUser() ? "+ Create a frame" : "Adopt a frame";
+    // People without a frame are first-class: they send photos and notes to friends' frames.
+    const frameless = !isAdminUser() && isSocialEnabled();
+    emptyBox.dataset.mode = frameless ? "frameless" : "owner";
+    $("#homeEmptyHeading").textContent = isAdminUser() ? "No frames yet" : frameless ? "No frame of your own? No problem." : "Adopt your first frame";
+    $("#homeEmptyCopy").textContent = frameless
+      ? "Send photos and notes to the frames of friends and family in your circle. If you do have a frame, adopt it with the 6-character code shown on its screen."
+      : "Adopt a frame using its 6-character claim code or create a new frame to start sharing photos.";
+    $("#homeEmptyActionBtn").textContent = isAdminUser() ? "+ Create a frame" : frameless ? "Find people in your circle" : "Adopt a frame";
+    $("#homeEmptySecondaryBtn")?.classList.toggle("hidden", !frameless);
+    emptyBox.classList.toggle("compact", frameless);
   } else {
     emptyBox.classList.add("hidden");
     for (const f of state.frames) {
@@ -597,6 +607,10 @@ function renderHomeView() {
 
   // 3. Friends' Boards Section (1-tap Board Notes right on Home!)
   const frSec = $("#homeFriendsSection");
+  // Without a frame of your own, friends' frames are the main thing you use: put them first.
+  const framesSec = grid.closest(".home-section");
+  if (!fCount && !isAdminUser()) framesSec.before(frSec);
+  else framesSec.after(frSec);
   const frGrid = $("#homeFriendsGrid");
   frGrid.textContent = "";
   const showFriends = isSocialEnabled() && accepted.length > 0;
@@ -3393,156 +3407,300 @@ function renderNotesList() {
 
 // ---------- Segregated Friends Modal ----------
 
+async function loadSocialData() {
+  const [friends, circle] = await Promise.all([
+    api("/api/friends"),
+    api("/api/circle").catch(() => ({ members: [], circles: [], hidden: false })),
+  ]);
+  state.friendsData = friends;
+  state.circleData = circle;
+  const incomingCount = (friends.incoming || []).length;
+  const badge = $("#friendsBadge");
+  if (badge) {
+    badge.textContent = String(incomingCount);
+    badge.classList.toggle("hidden", incomingCount === 0);
+  }
+  return { friends, circle };
+}
+
 async function refreshFriendsBadge() {
   if (!isSocialEnabled()) return;
   try {
-    const data = await api("/api/friends");
-    state.friendsData = data;
-    const incomingCount = (data.incoming || []).length;
-    const badge = $("#friendsBadge");
-    if (badge) {
-      badge.textContent = String(incomingCount);
-      badge.classList.toggle("hidden", incomingCount === 0);
-    }
+    await loadSocialData();
   } catch (_) {}
 }
 
 async function openFriendsModal() {
   if (!isSocialEnabled()) return;
   closeMobileSidebar();
+  if ($("#circleSearch")) $("#circleSearch").value = "";
   $("#friendsModal").classList.remove("hidden");
   await refreshFriendsModal();
 }
 
 async function refreshFriendsModal() {
   try {
-    const data = await api("/api/friends");
-    state.friendsData = data;
-    renderFriendsModal(data);
-    const badge = $("#friendsBadge");
-    const incomingCount = (data.incoming || []).length;
-    if (badge) {
-      badge.textContent = String(incomingCount);
-      badge.classList.toggle("hidden", incomingCount === 0);
-    }
+    const { friends, circle } = await loadSocialData();
+    renderFriendsModal(friends, circle);
   } catch (err) {
     toast(err.message);
   }
 }
 
-function renderFriendsModal(data) {
-  const incWrap = $("#friendsIncomingWrap");
-  const incList = $("#friendsIncomingList");
-  const accList = $("#friendsAcceptedList");
-  const outWrap = $("#friendsOutgoingWrap");
-  const outList = $("#friendsOutgoingList");
+// Re-render whatever is showing after a friendship change.
+async function afterSocialChange() {
+  if (!$("#friendsModal").classList.contains("hidden")) await refreshFriendsModal();
+  else await refreshFriendsBadge();
+  if (!$("#homeView")?.classList.contains("hidden")) renderHomeView();
+}
 
-  incList.innerHTML = "";
-  incWrap.classList.toggle("hidden", !(data.incoming || []).length);
-  for (const req of data.incoming || []) {
-    const card = document.createElement("div");
-    card.className = "admin-user-card";
-    card.innerHTML = `
-      <div class="admin-user-top">
-        <div><strong class="f-name"></strong> <span class="field-hint f-email" style="margin:0"></span></div>
-        <div style="display:flex;gap:6px;">
-          <button type="button" class="btn-primary-pill btn-sm f-accept">Accept</button>
-          <button type="button" class="btn-secondary btn-sm f-decline">Decline</button>
-        </div>
-      </div>
-    `;
-    card.querySelector(".f-name").textContent = req.name;
-    card.querySelector(".f-email").textContent = req.email;
-    card.querySelector(".f-accept").addEventListener("click", async () => {
-      await api(`/api/friends/${req.friendship_id}/respond`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "accept" }),
-      });
-      toast(`Connected with ${req.name}`);
-      await refreshFriendsModal();
-    });
-    card.querySelector(".f-decline").addEventListener("click", async () => {
-      await api(`/api/friends/${req.friendship_id}/respond`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "decline" }),
-      });
-      await refreshFriendsModal();
-    });
-    incList.appendChild(card);
-  }
-
-  accList.innerHTML = "";
-  if (!(data.accepted || []).length) {
-    accList.innerHTML = `<p class="field-hint" style="margin:4px 0;">No accepted friends yet. Send a request by email to anyone in your circle.</p>`;
-  } else {
-    for (const fr of data.accepted) {
-      const card = document.createElement("div");
-      card.className = "admin-user-card";
-      card.innerHTML = `
-        <div class="admin-user-top">
-          <div><strong class="f-name"></strong> <span class="field-hint f-email" style="margin:0"></span></div>
-          <button type="button" class="btn-danger-ghost btn-sm f-remove">Remove</button>
-        </div>
-        <div class="friend-frames-row"></div>
-      `;
-      card.querySelector(".f-name").textContent = fr.name;
-      card.querySelector(".f-email").textContent = fr.email;
-      card.querySelector(".f-remove").addEventListener("click", async () => {
-        await api(`/api/friends/${fr.friendship_id}`, { method: "DELETE" });
-        toast(`Removed ${fr.name}`);
-        await refreshFriendsModal();
-      });
-      const framesRow = card.querySelector(".friend-frames-row");
-      if (!(fr.frames || []).length) {
-        framesRow.innerHTML = `<span class="field-hint" style="margin:0">No frames accepting notes yet</span>`;
-      } else {
-        for (const frame of fr.frames) {
-          if (frame.friend_photo_mode && frame.friend_photo_mode !== "off") {
-            const dropBtn = document.createElement("button");
-            dropBtn.type = "button";
-            dropBtn.className = "btn-primary-pill btn-sm";
-            dropBtn.textContent = `Send photo to ${frame.name}`;
-            dropBtn.addEventListener("click", () => {
-              closeModal("friendsModal");
-              openFriendDropModal(frame, fr);
-            });
-            framesRow.appendChild(dropBtn);
-          }
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "btn-secondary btn-sm";
-          btn.textContent = `Leave note on ${frame.name}`;
-          btn.addEventListener("click", () => {
-            closeModal("friendsModal");
-            openNotesDrawer(frame.id, frame.name);
-          });
-          framesRow.appendChild(btn);
-        }
-      }
-      accList.appendChild(card);
+// One person row: avatar, name, small meta line, actions on the right.
+function personRow({ name, avatarUrl, meta = [], actions = [] }) {
+  const row = document.createElement("div");
+  row.className = "person-row";
+  const av = makeAvatarEl(name, "", avatarUrl);
+  av.classList.add("person-avatar");
+  const main = document.createElement("div");
+  main.className = "person-main";
+  const nm = document.createElement("div");
+  nm.className = "person-name";
+  nm.textContent = name || "Someone";
+  main.appendChild(nm);
+  if (meta.length) {
+    const m = document.createElement("div");
+    m.className = "person-meta";
+    for (const bit of meta) {
+      const span = document.createElement("span");
+      span.className = bit.cls || "";
+      span.textContent = bit.t;
+      m.appendChild(span);
     }
+    main.appendChild(m);
+  }
+  const acts = document.createElement("div");
+  acts.className = "person-actions";
+  actions.forEach((a) => acts.appendChild(a));
+  row.append(av, main, acts);
+  return row;
+}
+
+function makeBtn(label, cls, onClick) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = cls;
+  b.textContent = label;
+  if (onClick) {
+    b.addEventListener("click", async () => {
+      b.disabled = true;
+      try {
+        await onClick(b);
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        b.disabled = false;
+      }
+    });
+  }
+  return b;
+}
+
+function relationPill(text, cls = "") {
+  const span = document.createElement("span");
+  span.className = `relation-pill ${cls}`.trim();
+  span.textContent = text;
+  return span;
+}
+
+// Add / Accept from the circle list or home. The server accepts if they already asked.
+async function addCircleFriend(member) {
+  const res = await api("/api/friends/request", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ user_id: member.user_id }),
+  });
+  const first = (member.name || "them").split(" ")[0];
+  toast(res.relation === "friends" ? `You and ${first} are now friends` : `Request sent to ${first}`);
+  await afterSocialChange();
+}
+
+async function respondFriend(friendshipId, action, name) {
+  await api(`/api/friends/${friendshipId}/respond`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action }),
+  });
+  if (action === "accept") toast(`You and ${(name || "your friend").split(" ")[0]} are now friends`);
+  await afterSocialChange();
+}
+
+function circleMemberActions(m) {
+  if (m.relation === "friends") return [relationPill("Friends", "ok")];
+  if (m.relation === "requested") return [relationPill("Requested")];
+  if (m.relation === "incoming") {
+    return [makeBtn("Accept", "btn-primary-pill btn-sm", () => respondFriend(m.friendship_id, "accept", m.name))];
+  }
+  return [makeBtn("Add friend", "btn-secondary btn-sm", () => addCircleFriend(m))];
+}
+
+function circleMemberMeta(m, multiCircle) {
+  const meta = [];
+  if (m.has_frame) meta.push({ t: "Has a frame", cls: "tag-frame" });
+  if (m.relation === "incoming") meta.push({ t: "Wants to be friends", cls: "tag-incoming" });
+  if (multiCircle && (m.circles || []).length) meta.push({ t: m.circles.join(" · ") });
+  return meta;
+}
+
+function emptyNote(text) {
+  const p = document.createElement("p");
+  p.className = "people-empty";
+  p.textContent = text;
+  return p;
+}
+
+function renderCircleDirectory(circle) {
+  const list = $("#circleDirList");
+  const search = $("#circleSearch");
+  const title = $("#circleDirTitle");
+  if (!list) return;
+  list.textContent = "";
+  const circles = circle?.circles || [];
+  const members = circle?.members || [];
+  title.textContent = circles.length === 1 ? `Your circle · ${circles[0]}` : "Your circle";
+  search.classList.toggle("hidden", members.length < 8);
+  if (!circles.length) {
+    list.appendChild(emptyNote("You're not in a circle yet. Whoever invited you to FrameHub can add you to one."));
+    return;
+  }
+  if (!members.length) {
+    list.appendChild(emptyNote("No one else is in your circle yet."));
+    return;
+  }
+  const q = (search.value || "").trim().toLowerCase();
+  const shown = q ? members.filter((m) => (m.name || "").toLowerCase().includes(q)) : members;
+  if (!shown.length) {
+    list.appendChild(emptyNote(`No one named "${search.value.trim()}" in your circle.`));
+    return;
+  }
+  const multi = circles.length > 1;
+  for (const m of shown) {
+    list.appendChild(personRow({
+      name: m.name,
+      avatarUrl: m.avatar_url,
+      meta: circleMemberMeta(m, multi),
+      actions: circleMemberActions(m),
+    }));
+  }
+}
+
+function renderFriendsModal(data, circle) {
+  // Waiting for you
+  const incList = $("#friendsIncomingList");
+  incList.textContent = "";
+  const incoming = data.incoming || [];
+  $("#friendsIncomingWrap").classList.toggle("hidden", !incoming.length);
+  for (const req of incoming) {
+    incList.appendChild(personRow({
+      name: req.name || req.email,
+      avatarUrl: req.avatar_url,
+      meta: [{ t: "Wants to be friends", cls: "tag-incoming" }],
+      actions: [
+        makeBtn("Accept", "btn-primary-pill btn-sm", () => respondFriend(req.friendship_id, "accept", req.name)),
+        makeBtn("Decline", "btn-ghost btn-sm", () => respondFriend(req.friendship_id, "decline", req.name)),
+      ],
+    }));
   }
 
-  outList.innerHTML = "";
-  outWrap.classList.toggle("hidden", !(data.outgoing || []).length);
-  for (const out of data.outgoing || []) {
-    const card = document.createElement("div");
-    card.className = "admin-user-card";
-    card.innerHTML = `
-      <div class="admin-user-top">
-        <div><strong class="f-name"></strong> <span class="field-hint f-email" style="margin:0"></span></div>
-        <button type="button" class="btn-secondary btn-sm f-cancel">Cancel</button>
-      </div>
-    `;
-    card.querySelector(".f-name").textContent = out.name;
-    card.querySelector(".f-email").textContent = out.email;
-    card.querySelector(".f-cancel").addEventListener("click", async () => {
-      await api(`/api/friends/${out.friendship_id}`, { method: "DELETE" });
-      await refreshFriendsModal();
+  // Your circle
+  renderCircleDirectory(circle);
+  if ($("#circleHiddenToggle")) $("#circleHiddenToggle").checked = Boolean(circle?.hidden);
+
+  // Friends (with what you can do on their frames)
+  const accList = $("#friendsAcceptedList");
+  accList.textContent = "";
+  const accepted = data.accepted || [];
+  if (!accepted.length) {
+    accList.appendChild(emptyNote("No friends yet. Add people from your circle above."));
+  }
+  for (const fr of accepted) {
+    const frames = fr.frames || [];
+    const wrap = document.createElement("div");
+    wrap.className = "friend-block";
+    const removeBtn = makeBtn("Remove", "btn-ghost btn-sm friend-remove", async () => {
+      if (!confirm(`Remove ${fr.name || "this friend"} as a friend?`)) return;
+      await api(`/api/friends/${fr.friendship_id}`, { method: "DELETE" });
+      toast(`Removed ${fr.name}`);
+      await afterSocialChange();
     });
-    outList.appendChild(card);
+    wrap.appendChild(personRow({
+      name: fr.name || fr.email,
+      avatarUrl: fr.avatar_url,
+      meta: [{ t: frames.length ? `${frames.length} frame${frames.length === 1 ? "" : "s"} open to friends` : "No frames open to friends" }],
+      actions: [removeBtn],
+    }));
+    if (frames.length) {
+      const row = document.createElement("div");
+      row.className = "friend-frames-row";
+      for (const frame of frames) {
+        if (frame.friend_photo_mode && frame.friend_photo_mode !== "off") {
+          row.appendChild(makeBtn(`Send a photo to ${frame.name}`, "btn-primary-pill btn-sm", () => {
+            closeModal("friendsModal");
+            openFriendDropModal(frame, fr);
+          }));
+        }
+        row.appendChild(makeBtn(`Leave a note on ${frame.name}`, "btn-secondary btn-sm", () => {
+          closeModal("friendsModal");
+          openNotesDrawer(frame.id, frame.name);
+        }));
+      }
+      wrap.appendChild(row);
+    }
+    accList.appendChild(wrap);
+  }
+
+  // Requests you sent
+  const outList = $("#friendsOutgoingList");
+  outList.textContent = "";
+  const outgoing = data.outgoing || [];
+  $("#friendsOutgoingWrap").classList.toggle("hidden", !outgoing.length);
+  for (const out of outgoing) {
+    outList.appendChild(personRow({
+      name: out.name || out.email,
+      avatarUrl: out.avatar_url,
+      meta: [{ t: "Waiting for them to accept" }],
+      actions: [makeBtn("Cancel", "btn-ghost btn-sm", async () => {
+        await api(`/api/friends/${out.friendship_id}`, { method: "DELETE" });
+        await afterSocialChange();
+      })],
+    }));
+  }
+}
+
+// Home: a few people from your circle you aren't connected with yet.
+function renderHomeCircleSuggestions() {
+  const sec = $("#homeCircleSection");
+  const row = $("#homeCircleRow");
+  if (!sec || !row) return;
+  row.textContent = "";
+  const members = isSocialEnabled() ? (state.circleData?.members || []) : [];
+  // Incoming requests already have their own banner above; suggest new people only.
+  const open = members.filter((m) => m.relation === "none");
+  // Frame owners first: they're the people you can send photos to.
+  open.sort((a, b) => b.has_frame - a.has_frame);
+  sec.classList.toggle("hidden", !open.length);
+  for (const m of open.slice(0, 6)) {
+    const card = document.createElement("article");
+    card.className = "circle-card";
+    const av = makeAvatarEl(m.name, "", m.avatar_url);
+    av.classList.add("circle-card-avatar");
+    const nm = document.createElement("div");
+    nm.className = "circle-card-name";
+    nm.textContent = m.name || "Someone";
+    const sub = document.createElement("div");
+    sub.className = "circle-card-sub";
+    sub.textContent = m.has_frame ? "Has a frame" : "In your circle";
+    const btn = makeBtn("Add friend", "btn-secondary btn-sm", () => addCircleFriend(m));
+    card.append(av, nm, sub, btn);
+    row.appendChild(card);
   }
 }
 
@@ -4817,7 +4975,34 @@ function bindEvents() {
     $("#newFrameForm").reset();
     $("#newFrameModal").classList.remove("hidden");
   });
+  const openAdopt = () => {
+    $("#adoptCodeInput").value = "";
+    $("#adoptModal").classList.remove("hidden");
+    setTimeout(() => $("#adoptCodeInput").focus(), 60);
+  };
+  $("#homeEmptySecondaryBtn")?.addEventListener("click", openAdopt);
+  $("#homeSeeCircleBtn")?.addEventListener("click", openFriendsModal);
+  $("#circleSearch")?.addEventListener("input", () => renderCircleDirectory(state.circleData));
+  $("#circleHiddenToggle")?.addEventListener("change", async (e) => {
+    const hidden = e.target.checked;
+    try {
+      await api("/api/me/social", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hidden_from_circle: hidden }),
+      });
+      if (state.circleData) state.circleData.hidden = hidden;
+      toast(hidden ? "You're hidden from your circle list" : "You're visible to your circle again");
+    } catch (err) {
+      e.target.checked = !hidden;
+      toast(err.message);
+    }
+  });
   $("#homeEmptyActionBtn")?.addEventListener("click", () => {
+    if ($("#homeEmptyFrames")?.dataset.mode === "frameless") {
+      openFriendsModal();
+      return;
+    }
     if (isAdminUser()) {
       $("#newFrameForm").reset();
       $("#newFrameModal").classList.remove("hidden");

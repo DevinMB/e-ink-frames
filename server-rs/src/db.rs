@@ -196,6 +196,9 @@ pub struct UserRow {
     pub is_active: bool,
     pub social_enabled: bool,
     pub tour_completed: bool,
+    /// Opted out of the circle directory (still reachable by email + still sees the directory).
+    #[serde(default)]
+    pub circle_hidden: bool,
     pub created_at: String,
     pub last_login_at: Option<String>,
     #[serde(default)]
@@ -286,6 +289,20 @@ pub struct FriendPeer {
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frames: Option<Vec<FriendFrameBrief>>,
+}
+
+/// One person in the viewer's circle directory. Never includes email.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CircleMember {
+    pub user_id: String,
+    pub name: String,
+    pub avatar_url: String,
+    pub has_frame: bool,
+    /// Names of the circles the viewer shares with this person.
+    pub circles: Vec<String>,
+    /// "none" | "requested" | "incoming" | "friends"
+    pub relation: String,
+    pub friendship_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -492,6 +509,7 @@ fn map_user_row(row: &Row<'_>) -> rusqlite::Result<UserRow> {
         is_active: row.get::<_, Option<i64>>("is_active")?.unwrap_or(1) != 0,
         social_enabled: row.get::<_, Option<i64>>("social_enabled")?.unwrap_or(1) != 0,
         tour_completed: row.get::<_, Option<String>>("tour_completed_at").ok().flatten().is_some(),
+        circle_hidden: row.get::<_, Option<i64>>("circle_hidden").ok().flatten().unwrap_or(0) != 0,
         created_at: row.get("created_at")?,
         last_login_at: row.get("last_login_at")?,
         frames: Vec::new(),
@@ -816,6 +834,13 @@ impl Database {
         if !user_cols.contains("tour_completed_at") {
             conn.execute(
                 "ALTER TABLE users ADD COLUMN tour_completed_at TEXT",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if !user_cols.contains("circle_hidden") {
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN circle_hidden INTEGER NOT NULL DEFAULT 0",
                 [],
             )
             .map_err(|e| e.to_string())?;
@@ -2831,35 +2856,192 @@ impl Database {
         if !Self::users_share_circle_conn(&conn, requester_id, &target.id) {
             return Ok(false);
         }
+        Self::request_friend_conn(&conn, requester_id, &target.id)?;
+        Ok(true)
+    }
+
+    /// One-tap request from the circle directory. Only people actually listed in the
+    /// requester's directory can be reached this way. Returns the new relation.
+    pub fn request_friend_in_circle(&self, requester_id: &str, target_id: &str) -> Result<Option<String>, String> {
+        if requester_id == target_id {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if !Self::in_circle_directory_conn(&conn, requester_id, target_id) {
+            return Ok(None);
+        }
+        Self::request_friend_conn(&conn, requester_id, target_id).map(Some)
+    }
+
+    /// Shared request logic:
+    /// - they already asked me -> accept (we're friends);
+    /// - I asked before and they declined -> leave it (no re-nagging; I see "requested");
+    /// - I declined them earlier and now ask -> reopen as my request;
+    /// - otherwise create a pending request.
+    fn request_friend_conn(conn: &Connection, requester_id: &str, target_id: &str) -> Result<String, String> {
         let now = utc_now_iso();
-        let existing: Option<(String, String)> = conn
+        let existing: Option<(String, String, String)> = conn
             .query_row(
-                "SELECT id, status FROM friendships
+                "SELECT id, status, requester_id FROM friendships
                  WHERE (requester_id = ?1 AND addressee_id = ?2) OR (requester_id = ?2 AND addressee_id = ?1)",
-                params![requester_id, target.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                params![requester_id, target_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(|e| e.to_string())?;
 
-        if let Some((fid, status)) = existing {
-            if status == "declined" {
-                conn.execute(
-                    "UPDATE friendships SET requester_id = ?1, addressee_id = ?2, status = 'pending', updated_at = ?3 WHERE id = ?4",
-                    params![requester_id, target.id, now, fid],
-                )
-                .map_err(|e| e.to_string())?;
-            }
-            return Ok(true);
+        if let Some((fid, status, prev_requester)) = existing {
+            let i_asked = prev_requester == requester_id;
+            return match (status.as_str(), i_asked) {
+                ("accepted", _) => Ok("friends".to_string()),
+                ("pending", false) => {
+                    conn.execute(
+                        "UPDATE friendships SET status = 'accepted', updated_at = ?1 WHERE id = ?2",
+                        params![now, fid],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok("friends".to_string())
+                }
+                ("declined", false) => {
+                    conn.execute(
+                        "UPDATE friendships SET requester_id = ?1, addressee_id = ?2, status = 'pending', updated_at = ?3 WHERE id = ?4",
+                        params![requester_id, target_id, now, fid],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok("requested".to_string())
+                }
+                _ => Ok("requested".to_string()),
+            };
         }
 
         conn.execute(
             "INSERT INTO friendships (id, requester_id, addressee_id, status, created_at, updated_at)
              VALUES (?1, ?2, ?3, 'pending', ?4, ?5)",
-            params![Uuid::new_v4().to_string(), requester_id, target.id, now, now],
+            params![Uuid::new_v4().to_string(), requester_id, target_id, now, now],
         )
         .map_err(|e| e.to_string())?;
-        Ok(true)
+        Ok("requested".to_string())
+    }
+
+    /// True when `target` is listed in `viewer`'s circle directory: both active and
+    /// social, sharing at least one circle, and `target` hasn't hidden themselves.
+    fn in_circle_directory_conn(conn: &Connection, viewer_id: &str, target_id: &str) -> bool {
+        conn.query_row(
+            "SELECT 1 FROM user_circles me
+             INNER JOIN user_circles them ON them.circle_id = me.circle_id
+             INNER JOIN users u ON u.id = them.user_id
+             INNER JOIN users v ON v.id = me.user_id
+             WHERE me.user_id = ?1 AND them.user_id = ?2
+               AND u.is_active = 1 AND u.social_enabled = 1 AND COALESCE(u.circle_hidden, 0) = 0
+               AND v.is_active = 1 AND v.social_enabled = 1
+             LIMIT 1",
+            params![viewer_id, target_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
+    /// Everyone in the viewer's circles (minus hidden/inactive/non-social people),
+    /// with the viewer's friendship state toward each. Names and avatars only.
+    pub fn list_circle_directory(&self, viewer_id: &str) -> Result<Vec<CircleMember>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT u.id, COALESCE(u.name, ''), COALESCE(u.avatar_url, ''), c.name,
+                        EXISTS (SELECT 1 FROM frame_memberships fm WHERE fm.user_id = u.id AND fm.role = 'owner')
+                 FROM user_circles me
+                 INNER JOIN user_circles them ON them.circle_id = me.circle_id AND them.user_id != me.user_id
+                 INNER JOIN users u ON u.id = them.user_id
+                 INNER JOIN circles c ON c.id = me.circle_id
+                 WHERE me.user_id = ?1
+                   AND u.is_active = 1 AND u.social_enabled = 1 AND COALESCE(u.circle_hidden, 0) = 0
+                 ORDER BY LOWER(COALESCE(NULLIF(u.name, ''), u.id)) ASC, c.name ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<(String, String, String, String, bool)> = stmt
+            .query_map(params![viewer_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i64>(4)? != 0))
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+
+        let mut members: Vec<CircleMember> = Vec::new();
+        for (uid, name, avatar, circle, has_frame) in rows {
+            if let Some(m) = members.iter_mut().find(|m| m.user_id == uid) {
+                if !m.circles.contains(&circle) {
+                    m.circles.push(circle);
+                }
+                continue;
+            }
+            members.push(CircleMember {
+                user_id: uid,
+                name,
+                avatar_url: avatar,
+                has_frame,
+                circles: vec![circle],
+                relation: "none".to_string(),
+                friendship_id: None,
+            });
+        }
+
+        let mut fstmt = conn
+            .prepare(
+                "SELECT id, requester_id, addressee_id, status FROM friendships
+                 WHERE requester_id = ?1 OR addressee_id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let links: Vec<(String, String, String, String)> = fstmt
+            .query_map(params![viewer_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        for (fid, req, add, status) in links {
+            let i_asked = req == viewer_id;
+            let other = if i_asked { &add } else { &req };
+            if let Some(m) = members.iter_mut().find(|m| &m.user_id == other) {
+                let relation = match (status.as_str(), i_asked) {
+                    ("accepted", _) => "friends",
+                    ("pending", true) | ("declined", true) => "requested",
+                    ("pending", false) => "incoming",
+                    _ => "none",
+                };
+                m.relation = relation.to_string();
+                if relation != "none" {
+                    m.friendship_id = Some(fid);
+                }
+            }
+        }
+        Ok(members)
+    }
+
+    pub fn list_user_circle_names(&self, user_id: &str) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.name FROM user_circles uc INNER JOIN circles c ON c.id = uc.circle_id
+                 WHERE uc.user_id = ?1 ORDER BY c.name ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let names = stmt
+            .query_map(params![user_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        Ok(names)
+    }
+
+    pub fn set_user_circle_hidden(&self, user_id: &str, hidden: bool) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE users SET circle_hidden = ?1 WHERE id = ?2",
+            params![if hidden { 1 } else { 0 }, user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn respond_friend_request(
