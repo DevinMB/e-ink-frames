@@ -4491,43 +4491,170 @@ input.has-saved::placeholder { color: var(--ok); opacity: 0.85; }
   .frame-row-thumb { width: 56px; height: 56px; }
 }
 
-/* Friend photo rules */
+/* Friend photo rules: exceptions only */
 .friend-senders {
-  margin-top: 4px;
+  margin: 4px 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: var(--bg-surface);
 }
 
 .friend-senders-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.fx-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.fx-sub {
   font-size: 12px;
-  font-weight: 600;
   color: var(--ink-muted);
-  margin: 6px 0 0;
+  margin-top: 1px;
 }
 
-.friend-sender-row {
-  justify-content: flex-start;
-  padding: 6px 8px 6px 10px;
+.fx-list {
+  display: flex;
+  flex-direction: column;
 }
 
-.friend-sender-avatar {
-  width: 26px;
-  height: 26px;
+.fx-list:not(:empty) {
+  margin-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.fx-row,
+.fx-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 4px 0;
+}
+
+.fx-row + .fx-row {
+  border-top: 1px solid var(--border);
+}
+
+.fx-avatar {
+  width: 28px;
+  height: 28px;
   font-size: 11px;
   flex-shrink: 0;
 }
 
-.friend-sender-row .frame-member-name {
+.fx-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  text-align: left;
 }
 
-.friend-sender-select {
-  width: auto;
+.fx-pill {
   flex-shrink: 0;
-  padding: 4px 26px 4px 8px;
-  font-size: 12.5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+}
+
+.fx-pill.is-allow {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+.fx-pill.is-block {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.fx-x {
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  border: 0;
   border-radius: 8px;
-  min-height: 0;
+  background: none;
+  color: var(--ink-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.fx-picker {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.fx-picker-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.fx-search {
+  width: 100%;
+  margin-bottom: 6px;
+}
+
+.fx-results {
+  max-height: 248px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin: 0 -4px;
+}
+
+.fx-option {
+  width: 100%;
+  border: 0;
+  background: none;
+  font: inherit;
+  padding: 4px;
+  border-radius: 10px;
+  cursor: pointer;
+}
+
+.fx-option-act {
+  flex-shrink: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--brass);
+}
+
+.fx-empty {
+  margin: 8px 4px;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.fx-x:focus-visible,
+.fx-option:focus-visible {
+  outline: 2px solid var(--brass);
+  outline-offset: 1px;
+}
+
+@media (hover: hover) {
+  .fx-x:hover {
+    background: var(--bg-subtle);
+    color: var(--ink);
+  }
+
+  .fx-option:hover {
+    background: var(--bg-subtle);
+  }
 }
 
 .pending-drop-trust {
@@ -4721,4 +4848,30 @@ body.touring .toast-stack {
   .coach-card {
     transition: none;
   }
+}
+
+#friendRuleAddBtn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.fx-picker .seg-btn.active {
+  background: var(--ink);
+  color: #fff;
+}
+
+.fx-search {
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 9px 12px;
+  font: inherit;
+  font-size: 16px;
+  background: var(--bg-surface);
+  color: var(--ink);
+}
+
+.fx-search:focus {
+  outline: none;
+  border-color: var(--brass);
+  box-shadow: 0 0 0 3px var(--brass-soft);
 }
