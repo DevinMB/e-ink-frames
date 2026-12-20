@@ -2045,7 +2045,51 @@ pub async fn api_list_friends(
 
 #[derive(Deserialize)]
 pub struct FriendRequestIn {
-    pub email: String,
+    /// Fallback: request by email (non-enumerating response).
+    #[serde(default)]
+    pub email: Option<String>,
+    /// One-tap request from the circle directory.
+    #[serde(default)]
+    pub user_id: Option<String>,
+}
+
+/// Everyone in the caller's circles (names + avatars only) with friendship state.
+pub async fn api_circle_directory(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if !user.social_enabled || user.id == "local-admin" {
+        return Ok(Json(json!({ "members": [], "circles": [], "hidden": user.circle_hidden })));
+    }
+    let members = state.db.list_circle_directory(&user.id).map_err(db_err)?;
+    let circles = state.db.list_user_circle_names(&user.id).map_err(db_err)?;
+    Ok(Json(json!({
+        "members": members,
+        "circles": circles,
+        "hidden": user.circle_hidden,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct MySocialIn {
+    pub hidden_from_circle: bool,
+}
+
+pub async fn api_update_my_social(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<MySocialIn>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if user.id == "local-admin" {
+        return Err(err(StatusCode::BAD_REQUEST, "Not available for the local admin account"));
+    }
+    state
+        .db
+        .set_user_circle_hidden(&user.id, body.hidden_from_circle)
+        .map_err(db_err)?;
+    Ok(Json(json!({ "hidden_from_circle": body.hidden_from_circle })))
 }
 
 pub async fn api_request_friend(
@@ -2060,8 +2104,23 @@ pub async fn api_request_friend(
             "Social features are disabled on this account",
         ));
     }
+    if let Some(target_id) = body.user_id.as_deref().filter(|s| !s.is_empty()) {
+        // Directory requests only reach people already listed to the caller, so an
+        // explicit answer reveals nothing new.
+        let relation = if user.id == "local-admin" {
+            None
+        } else {
+            state.db.request_friend_in_circle(&user.id, target_id).map_err(db_err)?
+        };
+        let relation = relation.ok_or_else(|| err(StatusCode::NOT_FOUND, "That person isn't in your circle"))?;
+        return Ok(Json(json!({ "status": "ok", "relation": relation })));
+    }
+    let email = body.email.as_deref().map(str::trim).unwrap_or("");
+    if email.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "Enter an email address"));
+    }
     if user.id != "local-admin" {
-        let _ = state.db.create_friend_request(&user.id, &body.email);
+        let _ = state.db.create_friend_request(&user.id, email);
     }
     // Non-enumerating response prevents probing cross-circle or non-existent emails
     Ok(Json(json!({

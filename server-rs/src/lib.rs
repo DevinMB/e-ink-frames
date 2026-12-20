@@ -146,6 +146,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/admin/users/:user_id/frames", put(routes::api_admin_set_user_frames))
         .route("/api/admin/frames/:frame_id/adoptable", post(routes::api_admin_toggle_adoptable))
         // Segregated Friends, Board Notes & Threaded Comments
+        .route("/api/circle", get(routes::api_circle_directory))
+        .route("/api/me/social", put(routes::api_update_my_social))
         .route("/api/friends", get(routes::api_list_friends))
         .route("/api/friends/request", post(routes::api_request_friend))
         .route("/api/friends/:friendship_id/respond", post(routes::api_respond_friend))
@@ -452,6 +454,96 @@ pub async fn run_self_tests() -> Result<(), String> {
     let inc = state.db.list_friendships_for_user(&buddy1.id)?.incoming;
     assert_eq!(inc.len(), 1);
     state.db.respond_friend_request(&inc[0].friendship_id, &buddy1.id, "accept")?;
+
+    // 8b. Circle directory: members see each other (names only, never emails),
+    // one-tap requests, hide-me opt-out, no re-nagging after a decline.
+    let club = state.db.create_circle("Book Club")?;
+    let carol = state.db.create_invited_user("carol@example.com", "Carol", "user")?;
+    let dave = state.db.create_invited_user("dave@example.com", "Dave", "user")?;
+    let erin = state.db.create_invited_user("erin@example.com", "Erin", "user")?;
+    for u in [&carol, &dave, &erin] {
+        state.db.set_user_circles(&u.id, &[club.id.clone()])?;
+    }
+    let cookie_for = |uid: &str| format!("{}={}", auth::SESSION_COOKIE, auth::create_session_cookie(&cfg, uid));
+    let (carol_c, dave_c, erin_c) = (cookie_for(&carol.id), cookie_for(&dave.id), cookie_for(&erin.id));
+    let directory = |cookie: String| {
+        let app = app.clone();
+        async move {
+            let (st, _, body) = send(
+                &app,
+                Request::builder().uri("/api/circle").header(header::COOKIE, cookie).body(Body::empty()).unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+    };
+    let relation_of = |dir: &Value, uid: &str| -> Option<String> {
+        dir["members"].as_array().unwrap().iter()
+            .find(|m| m["user_id"] == uid)
+            .map(|m| m["relation"].as_str().unwrap().to_string())
+    };
+    let request = |cookie: String, uid: String| {
+        let app = app.clone();
+        async move {
+            let (st, _, body) = send(
+                &app,
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/friends/request")
+                    .header(header::COOKIE, cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "user_id": uid }).to_string()))
+                    .unwrap(),
+            )
+            .await;
+            (st, serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null))
+        }
+    };
+
+    let dir = directory(dave_c.clone()).await;
+    assert_eq!(dir["circles"], json!(["Book Club"]));
+    assert_eq!(dir["members"].as_array().unwrap().len(), 2);
+    assert!(!dir.to_string().contains("@example.com"), "directory must not expose emails");
+    assert_eq!(relation_of(&dir, &carol.id).as_deref(), Some("none"));
+
+    // Erin hides herself: gone from Dave's list and not reachable by one-tap.
+    let (st, _, _) = send(
+        &app,
+        Request::builder()
+            .method(Method::PUT)
+            .uri("/api/me/social")
+            .header(header::COOKIE, &erin_c)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"hidden_from_circle":true}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(relation_of(&directory(dave_c.clone()).await, &erin.id), None);
+    assert_eq!(request(dave_c.clone(), erin.id.clone()).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(directory(erin_c.clone()).await["hidden"], json!(true));
+
+    // Someone outside the circle can't one-tap Carol.
+    assert_eq!(request(parent_cookie.clone(), carol.id.clone()).await.0, StatusCode::NOT_FOUND);
+
+    // Dave -> Carol; Carol sees it as incoming.
+    let (st, body) = request(dave_c.clone(), carol.id.clone()).await;
+    assert_eq!((st, body["relation"].as_str()), (StatusCode::OK, Some("requested")));
+    assert_eq!(relation_of(&directory(carol_c.clone()).await, &dave.id).as_deref(), Some("incoming"));
+
+    // Carol declines; Dave tapping again doesn't re-send it.
+    let pending = state.db.list_friendships_for_user(&carol.id)?.incoming;
+    state.db.respond_friend_request(&pending[0].friendship_id, &carol.id, "decline")?;
+    assert_eq!(relation_of(&directory(dave_c.clone()).await, &carol.id).as_deref(), Some("requested"));
+    request(dave_c.clone(), carol.id.clone()).await;
+    assert!(state.db.list_friendships_for_user(&carol.id)?.incoming.is_empty());
+
+    // Carol changes her mind and asks Dave; Dave tapping Add accepts it.
+    assert_eq!(request(carol_c.clone(), dave.id.clone()).await.1["relation"], "requested");
+    assert_eq!(relation_of(&directory(dave_c.clone()).await, &carol.id).as_deref(), Some("incoming"));
+    assert_eq!(request(dave_c.clone(), carol.id.clone()).await.1["relation"], "friends");
+    assert_eq!(relation_of(&directory(carol_c.clone()).await, &dave.id).as_deref(), Some("friends"));
 
     let (st, _, nbody) = send(
         &app,

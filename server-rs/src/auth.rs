@@ -33,6 +33,8 @@ pub struct SessionUser {
     pub is_active: bool,
     pub social_enabled: bool,
     pub tour_completed: bool,
+    /// Opted out of the circle directory.
+    pub circle_hidden: bool,
     pub sensitive_label: String,
 }
 
@@ -47,6 +49,7 @@ impl SessionUser {
             is_active: true,
             social_enabled: true,
             tour_completed: false,
+            circle_hidden: false,
             sensitive_label: "Sensitive / NSFW".to_string(),
         }
     }
@@ -284,6 +287,7 @@ pub fn resolve_user(
         is_active: user.is_active,
         social_enabled: user.social_enabled,
         tour_completed: user.tour_completed,
+        circle_hidden: user.circle_hidden,
         sensitive_label,
     })
 }

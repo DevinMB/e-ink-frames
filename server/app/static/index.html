@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=33" />
+  <link rel="stylesheet" href="/static/styles.css?v=34" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -151,6 +151,14 @@
           <div class="home-requests-list" id="homeRequestsList"></div>
         </section>
 
+        <section class="home-section hidden" id="homeCircleSection">
+          <div class="home-section-head">
+            <h2 class="home-section-title">People in your circle</h2>
+            <button class="link-btn" id="homeSeeCircleBtn" type="button">See everyone</button>
+          </div>
+          <div class="home-circle-row" id="homeCircleRow"></div>
+        </section>
+
         <section class="home-section">
           <div class="home-section-head">
             <h2 class="home-section-title">Your Frames</h2>
@@ -159,7 +167,10 @@
           <div class="empty-state hidden" id="homeEmptyFrames">
             <h2 class="empty-heading" id="homeEmptyHeading">No frames yet</h2>
             <p class="empty-copy" id="homeEmptyCopy">Adopt a frame using its 6-character claim code or create a new frame to start sharing photos.</p>
-            <button class="btn-primary-pill" id="homeEmptyActionBtn" type="button">Adopt a frame</button>
+            <div class="empty-actions">
+              <button class="btn-primary-pill" id="homeEmptyActionBtn" type="button">Adopt a frame</button>
+              <button class="btn-secondary hidden" id="homeEmptySecondaryBtn" type="button">Adopt a frame</button>
+            </div>
           </div>
         </section>
 
@@ -526,40 +537,58 @@
     </div>
   </div>
 
-  <!-- Friends Modal (Circle-Segregated — Zero Global Directory) -->
-  <div class="modal-backdrop hidden" id="friendsModal" role="dialog" aria-modal="true">
+  <!-- Friends Modal: circle directory (names only, opt-out) + requests + friends -->
+  <div class="modal-backdrop hidden" id="friendsModal" role="dialog" aria-modal="true" aria-labelledby="friendsModalTitle">
     <div class="modal-card modal-md">
       <div class="modal-header">
         <div>
-          <h2>Friends</h2>
-          <p class="modal-sub">Connect by email with people in your circle to post notes on each other's boards.</p>
+          <h2 id="friendsModalTitle">Friends</h2>
+          <p class="modal-sub">Friends see each other's frames on their home screen, can send photos (you approve them first), and leave notes.</p>
         </div>
         <button class="icon-close" data-close="friendsModal" type="button" aria-label="Close">✕</button>
       </div>
-      <div class="admin-body">
-        <form id="friendRequestForm" class="admin-inline-form">
-          <input type="email" id="friendEmailInput" required placeholder="Enter friend's email address..." />
-          <button class="btn-primary-pill btn-sm" type="submit">Send request</button>
-        </form>
+      <div class="admin-body friends-body">
+        <section id="friendsIncomingWrap" class="friends-sec hidden">
+          <div class="section-mini-title">Waiting for you</div>
+          <div id="friendsIncomingList" class="people-list"></div>
+        </section>
 
-        <div id="friendsIncomingWrap" class="hidden">
-          <div class="section-mini-title">Incoming requests</div>
-          <div id="friendsIncomingList" class="admin-users-list"></div>
-        </div>
+        <section class="friends-sec" aria-labelledby="circleDirTitle">
+          <div class="friends-sec-head">
+            <div class="section-mini-title" id="circleDirTitle">Your circle</div>
+            <input type="search" id="circleSearch" class="circle-search hidden" placeholder="Search names" aria-label="Search your circle" />
+          </div>
+          <div id="circleDirList" class="people-list"></div>
+        </section>
 
-        <div>
-          <div class="section-mini-title">Accepted friends</div>
-          <div id="friendsAcceptedList" class="admin-users-list"></div>
-        </div>
+        <section class="friends-sec">
+          <div class="section-mini-title">Friends</div>
+          <div id="friendsAcceptedList" class="people-list"></div>
+        </section>
 
-        <div id="friendsOutgoingWrap" class="hidden">
-          <div class="section-mini-title">Pending sent requests</div>
-          <div id="friendsOutgoingList" class="admin-users-list"></div>
-        </div>
+        <section id="friendsOutgoingWrap" class="friends-sec hidden">
+          <div class="section-mini-title">Requests you sent</div>
+          <div id="friendsOutgoingList" class="people-list"></div>
+        </section>
+
+        <details class="friends-more">
+          <summary>Privacy &amp; add by email</summary>
+          <label class="switch-row">
+            <input type="checkbox" id="circleHiddenToggle" />
+            <span>
+              <strong>Hide me from my circle</strong>
+              <span class="sub">You won't appear in other people's circle list. You'll still see yours, and people can still add you by email.</span>
+            </span>
+          </label>
+          <form id="friendRequestForm" class="admin-inline-form">
+            <input type="email" id="friendEmailInput" required placeholder="Friend's email address" aria-label="Friend's email address" />
+            <button class="btn-secondary btn-sm" type="submit">Send request</button>
+          </form>
+          <p class="field-hint">Email requests only reach people who share a circle with you.</p>
+        </details>
       </div>
     </div>
   </div>
-
   <!-- Frame Settings & Pairing Drawer -->
   <div class="drawer-backdrop hidden" id="settingsDrawer" role="dialog" aria-modal="true">
     <div class="drawer-panel">
@@ -1360,6 +1389,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=33"></script>
+  <script src="/static/app.js?v=34"></script>
 </body>
 </html>
