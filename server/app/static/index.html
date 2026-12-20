@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=41" />
+  <link rel="stylesheet" href="/static/styles.css?v=42" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -643,8 +643,25 @@
           <p class="field-hint">Friends' photos are temporary, and sending one never lets them see your album.</p>
         </div>
         <div id="friendSendersBox" class="friend-senders owner-only hidden">
-          <div class="friend-senders-title">Set it per friend</div>
-          <div id="friendSendersList" class="frame-members-list"></div>
+          <div class="fx-head">
+            <div>
+              <div class="friend-senders-title">Exceptions</div>
+              <div class="fx-sub" id="friendRuleSummary">Everyone else follows the setting above.</div>
+            </div>
+            <button class="btn-secondary btn-sm" id="friendRuleAddBtn" type="button" aria-expanded="false" aria-controls="friendRulePicker">+ Add</button>
+          </div>
+          <div id="friendSendersList" class="fx-list"></div>
+          <div id="friendRulePicker" class="fx-picker hidden">
+            <div class="fx-picker-top">
+              <div class="segmented" role="radiogroup" aria-label="Rule for the friend you pick">
+                <button class="seg-btn active" type="button" role="radio" aria-checked="true" data-rule="auto">Always allow</button>
+                <button class="seg-btn" type="button" role="radio" aria-checked="false" data-rule="block">Block</button>
+              </div>
+              <button class="btn-ghost btn-sm" id="friendRuleCancelBtn" type="button">Cancel</button>
+            </div>
+            <input type="search" id="friendRuleSearch" class="fx-search" placeholder="Search friends" aria-label="Search friends" autocomplete="off" />
+            <div id="friendRuleResults" class="fx-results" role="listbox" aria-label="Friends"></div>
+          </div>
         </div>
         <label class="checkbox-inline owner-only">
           <input type="checkbox" id="setIsNsfw" />
@@ -1366,6 +1383,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=41"></script>
+  <script src="/static/app.js?v=42"></script>
 </body>
 </html>

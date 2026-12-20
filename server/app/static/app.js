@@ -3150,11 +3150,8 @@ function updateMemberShareExplain() {
 }
 
 // Per-friend photo rules: "ask" (follow the frame), "auto" (skip approval), "block".
-const SENDER_RULES = [
-  ["ask", "Ask me"],
-  ["auto", "Always allow"],
-  ["block", "Blocked"],
-];
+// Only exceptions are listed, so the section stays small no matter how many friends you have.
+const friendRules = { frameId: null, senders: [], pickRule: "auto" };
 
 async function setFriendSenderRule(frameId, userId, rule) {
   await api(`/api/frames/${frameId}/friend-senders/${userId}`, {
@@ -3162,61 +3159,161 @@ async function setFriendSenderRule(frameId, userId, rule) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ rule }),
   });
+  const s = friendRules.frameId === frameId && friendRules.senders.find((x) => x.user_id === userId);
+  if (s) s.rule = rule;
+}
+
+function friendRuleMode() {
+  return $("#setFriendPhotoMode")?.value || "approve";
+}
+
+// In "always allow" mode an always-allow exception means nothing, so only blocks count.
+function relevantException(s) {
+  return s.rule === "block" || (s.rule === "auto" && friendRuleMode() === "approve");
 }
 
 function syncFriendSendersVisibility() {
   const box = $("#friendSendersBox");
   if (!box) return;
-  const off = $("#setFriendPhotoMode")?.value === "off";
-  box.classList.toggle("hidden", off || !$("#friendSendersList")?.children.length || !isOwnerActiveFrame());
+  const off = friendRuleMode() === "off";
+  box.classList.toggle("hidden", off || !friendRules.senders.length || !isOwnerActiveFrame());
+  if (!off) renderFriendRules();
 }
 
-async function loadFriendSendersUi(frameId) {
+function setFriendRulePicker(open) {
+  const picker = $("#friendRulePicker");
+  if (!picker) return;
+  picker.classList.toggle("hidden", !open);
+  $("#friendRuleAddBtn").setAttribute("aria-expanded", open ? "true" : "false");
+  $("#friendRuleAddBtn").classList.toggle("hidden", open);
+  if (open) {
+    if (friendRuleMode() === "auto") friendRules.pickRule = "block";
+    $("#friendRuleSearch").value = "";
+    renderFriendRules();
+    if (window.matchMedia("(hover: hover)").matches) $("#friendRuleSearch").focus();
+  }
+}
+
+function renderFriendRules() {
   const list = $("#friendSendersList");
   if (!list) return;
+  const frameId = friendRules.frameId;
+  const mode = friendRuleMode();
+  const exceptions = friendRules.senders.filter(relevantException);
+  const allowed = exceptions.filter((s) => s.rule === "auto").length;
+  const blocked = exceptions.length - allowed;
+  const modeText = mode === "auto" ? "show their photos right away" : "ask you first";
+  $("#friendRuleSummary").textContent = exceptions.length
+    ? [allowed && `${allowed} always allowed`, blocked && `${blocked} blocked`].filter(Boolean).join(" · ") + `. Everyone else will ${modeText}.`
+    : `None yet. All ${friendRules.senders.length} friend${friendRules.senders.length === 1 ? "" : "s"} will ${modeText}.`;
+
   list.textContent = "";
-  syncFriendSendersVisibility();
-  let senders = [];
-  try {
-    senders = (await api(`/api/frames/${frameId}/friend-senders`)).senders || [];
-  } catch {
-    return;
-  }
-  if (state.activeFrameId !== frameId) return;
-  for (const s of senders) {
+  for (const s of exceptions) {
     const row = document.createElement("div");
-    row.className = "frame-member-row friend-sender-row";
+    row.className = "fx-row";
     const av = makeAvatarEl(s.name, "", s.avatar_url);
-    av.classList.add("friend-sender-avatar");
-    const nm = document.createElement("div");
-    nm.className = "frame-member-name frame-member-info";
+    av.classList.add("fx-avatar");
+    const nm = document.createElement("span");
+    nm.className = "fx-name";
     nm.textContent = s.name;
-    const sel = document.createElement("select");
-    sel.className = "friend-sender-select";
-    sel.setAttribute("aria-label", `Photos from ${s.name}`);
-    for (const [v, t] of SENDER_RULES) sel.add(new Option(t, v, false, v === s.rule));
-    sel.dataset.rule = s.rule;
-    sel.addEventListener("change", async () => {
-      const first = s.name.split(" ")[0];
+    const pill = document.createElement("span");
+    pill.className = `fx-pill ${s.rule === "block" ? "is-block" : "is-allow"}`;
+    pill.textContent = s.rule === "block" ? "Blocked" : "Always allow";
+    const x = document.createElement("button");
+    x.type = "button";
+    x.className = "fx-x";
+    x.setAttribute("aria-label", `Remove exception for ${s.name}`);
+    x.textContent = "✕";
+    x.addEventListener("click", async () => {
       try {
-        await setFriendSenderRule(frameId, s.user_id, sel.value);
-        sel.dataset.rule = sel.value;
-        toast(
-          sel.value === "auto"
-            ? `${first}'s photos will show without asking`
-            : sel.value === "block"
-              ? `${first} can't send photos to this frame`
-              : `You'll approve ${first}'s photos first`,
-        );
+        await setFriendSenderRule(frameId, s.user_id, "ask");
+        renderFriendRules();
+        toast(`${s.name.split(" ")[0]} now follows the frame setting`);
       } catch (err) {
-        sel.value = sel.dataset.rule;
         toast(err.message);
       }
     });
-    row.append(av, nm, sel);
+    row.append(av, nm, pill, x);
     list.appendChild(row);
   }
+
+  // Picker: everyone without a relevant exception, filtered by search.
+  const picker = $("#friendRulePicker");
+  if (!picker || picker.classList.contains("hidden")) return;
+  $$("#friendRulePicker .seg-btn").forEach((b) => {
+    const on = b.dataset.rule === friendRules.pickRule;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-checked", on ? "true" : "false");
+    b.classList.toggle("hidden", b.dataset.rule === "auto" && mode === "auto");
+  });
+  const q = ($("#friendRuleSearch").value || "").trim().toLowerCase();
+  const candidates = friendRules.senders.filter((s) => !relevantException(s));
+  $("#friendRuleSearch").classList.toggle("hidden", candidates.length < 6);
+  const results = $("#friendRuleResults");
+  results.textContent = "";
+  const shown = candidates.filter((s) => !q || s.name.toLowerCase().includes(q));
+  for (const s of shown) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "fx-option";
+    b.setAttribute("role", "option");
+    const av = makeAvatarEl(s.name, "", s.avatar_url);
+    av.classList.add("fx-avatar");
+    const nm = document.createElement("span");
+    nm.className = "fx-name";
+    nm.textContent = s.name;
+    const act = document.createElement("span");
+    act.className = "fx-option-act";
+    act.textContent = friendRules.pickRule === "block" ? "Block" : "Allow";
+    b.append(av, nm, act);
+    b.addEventListener("click", async () => {
+      const rule = friendRules.pickRule;
+      try {
+        await setFriendSenderRule(frameId, s.user_id, rule);
+        setFriendRulePicker(false);
+        renderFriendRules();
+        const first = s.name.split(" ")[0];
+        toast(rule === "block" ? `${first} can't send photos to this frame` : `${first}'s photos will show without asking`);
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+    results.appendChild(b);
+  }
+  if (!shown.length) {
+    const p = document.createElement("p");
+    p.className = "fx-empty";
+    p.textContent = candidates.length ? `No friend named "${$("#friendRuleSearch").value.trim()}".` : "Every friend already has an exception.";
+    results.appendChild(p);
+  }
+}
+
+async function loadFriendSendersUi(frameId) {
+  friendRules.frameId = frameId;
+  friendRules.senders = [];
+  friendRules.pickRule = "auto";
+  setFriendRulePicker(false);
   syncFriendSendersVisibility();
+  try {
+    const senders = (await api(`/api/frames/${frameId}/friend-senders`)).senders || [];
+    if (state.activeFrameId !== frameId) return;
+    friendRules.senders = senders;
+  } catch {
+    return;
+  }
+  syncFriendSendersVisibility();
+}
+
+function bindFriendRuleControls() {
+  $("#friendRuleAddBtn")?.addEventListener("click", () => setFriendRulePicker(true));
+  $("#friendRuleCancelBtn")?.addEventListener("click", () => setFriendRulePicker(false));
+  $("#friendRuleSearch")?.addEventListener("input", renderFriendRules);
+  $$("#friendRulePicker .seg-btn").forEach((b) =>
+    b.addEventListener("click", () => {
+      friendRules.pickRule = b.dataset.rule;
+      renderFriendRules();
+    }),
+  );
 }
 
 async function loadFrameMembersUi(frameId) {
@@ -5580,6 +5677,7 @@ function bindEvents() {
   $("#coachNextBtn")?.addEventListener("click", () => advanceTour(1));
   $("#tourModal")?.addEventListener("keydown", trapTourFocus);
   $("#setFriendPhotoMode")?.addEventListener("change", syncFriendSendersVisibility);
+  bindFriendRuleControls();
 
   // Upload dropzone & file picker
   $("#pickFileBtn").addEventListener("click", (e) => {
