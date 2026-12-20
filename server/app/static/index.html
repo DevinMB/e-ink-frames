@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=34" />
+  <link rel="stylesheet" href="/static/styles.css?v=35" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -127,8 +127,13 @@
             <p class="home-sub" id="homeSummarySub">Your frames &amp; boards</p>
           </div>
           <div class="home-header-actions">
-            <button class="btn-secondary btn-sm" id="homeAdoptBtn" type="button">Adopt frame</button>
-            <button class="btn-secondary btn-sm admin-only hidden" id="homeNewFrameBtn" type="button">+ New frame</button>
+            <div class="add-frame-wrap">
+              <button class="btn-secondary btn-sm" id="homeAddFrameBtn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="homeAddFrameMenu">+ Add a frame</button>
+              <div class="add-frame-menu hidden" id="homeAddFrameMenu" role="menu">
+                <button role="menuitem" id="homeAdoptBtn" type="button"><strong>Adopt a frame</strong><span>Use the 6-character code on its screen</span></button>
+                <button role="menuitem" id="homeNewFrameBtn" class="admin-only hidden" type="button"><strong>Create a new frame</strong><span>Set up a brand-new board</span></button>
+              </div>
+            </div>
           </div>
         </header>
 
@@ -176,7 +181,7 @@
 
         <section class="home-section hidden" id="homeFriendsSection">
           <div class="home-section-head">
-            <h2 class="home-section-title">Friends' Boards</h2>
+            <h2 class="home-section-title">Friends' frames</h2>
             <button class="link-btn" id="homeManageFriendsBtn" type="button">Manage friends</button>
           </div>
           <div class="home-friends-grid" id="homeFriendsGrid"></div>
@@ -543,7 +548,7 @@
       <div class="modal-header">
         <div>
           <h2 id="friendsModalTitle">Friends</h2>
-          <p class="modal-sub">Friends see each other's frames on their home screen, can send photos (you approve them first), and leave notes.</p>
+          <p class="modal-sub">Friends can see your frames, send you photos, and leave notes.</p>
         </div>
         <button class="icon-close" data-close="friendsModal" type="button" aria-label="Close">✕</button>
       </div>
@@ -553,22 +558,9 @@
           <div id="friendsIncomingList" class="people-list"></div>
         </section>
 
-        <section class="friends-sec" aria-labelledby="circleDirTitle">
-          <div class="friends-sec-head">
-            <div class="section-mini-title" id="circleDirTitle">Your circle</div>
-            <input type="search" id="circleSearch" class="circle-search hidden" placeholder="Search names" aria-label="Search your circle" />
-          </div>
-          <div id="circleDirList" class="people-list"></div>
-        </section>
-
-        <section class="friends-sec">
-          <div class="section-mini-title">Friends</div>
-          <div id="friendsAcceptedList" class="people-list"></div>
-        </section>
-
-        <section id="friendsOutgoingWrap" class="friends-sec hidden">
-          <div class="section-mini-title">Requests you sent</div>
-          <div id="friendsOutgoingList" class="people-list"></div>
+        <section class="friends-sec" aria-label="People in your circle">
+          <input type="search" id="circleSearch" class="circle-search hidden" placeholder="Search people" aria-label="Search people" />
+          <div id="circleDirList"></div>
         </section>
 
         <details class="friends-more">
@@ -1389,6 +1381,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=34"></script>
+  <script src="/static/app.js?v=35"></script>
 </body>
 </html>

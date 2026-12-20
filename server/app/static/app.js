@@ -421,16 +421,11 @@ function renderHomeView() {
   const fCount = state.frames.length;
   const accepted = state.friendsData?.accepted || [];
   const incoming = state.friendsData?.incoming || [];
-  const friendBoards = [];
-  for (const fr of accepted) {
-    for (const bf of fr.frames || []) {
-      friendBoards.push({ friend: fr, frame: bf });
-    }
-  }
+  const friendBoards = friendFramesDeduped(accepted);
 
   const subParts = [`${fCount} frame${fCount === 1 ? "" : "s"}`];
   if (isSocialEnabled() && friendBoards.length > 0) {
-    subParts.push(`${friendBoards.length} friend board${friendBoards.length === 1 ? "" : "s"}`);
+    subParts.push(`${friendBoards.length} friend frame${friendBoards.length === 1 ? "" : "s"}`);
   }
   if (isSocialEnabled() && incoming.length > 0) {
     subParts.push(`${incoming.length} pending request${incoming.length === 1 ? "" : "s"}`);
@@ -523,86 +518,7 @@ function renderHomeView() {
     emptyBox.classList.toggle("compact", frameless);
   } else {
     emptyBox.classList.add("hidden");
-    for (const f of state.frames) {
-      const tile = document.createElement("article");
-      tile.className = "home-frame-tile";
-      tile.tabIndex = 0;
-
-      const coverWrap = document.createElement("div");
-      coverWrap.className = "home-tile-cover-wrap";
-      const cover = document.createElement("div");
-      cover.className = `home-tile-cover${f.is_nsfw ? " nsfw-blur" : ""}`;
-      if (f.cover_preview_url) {
-        const img = document.createElement("img");
-        img.src = f.cover_preview_url;
-        img.alt = "";
-        img.loading = "lazy";
-        cover.appendChild(img);
-      } else {
-        cover.textContent = "No photos yet";
-      }
-      coverWrap.appendChild(cover);
-
-      const body = document.createElement("div");
-      body.className = "home-tile-body";
-
-      const top = document.createElement("div");
-      top.className = "home-tile-top";
-      const nameEl = document.createElement("div");
-      nameEl.className = "home-tile-name";
-      nameEl.textContent = f.name;
-      const countEl = document.createElement("span");
-      countEl.className = "home-tile-count";
-      countEl.textContent = `${f.photo_count || 0} photo${f.photo_count === 1 ? "" : "s"}`;
-      top.append(nameEl, countEl);
-
-      const meta = document.createElement("div");
-      meta.className = "home-tile-meta";
-      const bits = [];
-      if (f.subtitle) bits.push(f.subtitle);
-      if (f.guest_mode) bits.push("Guest Mode");
-      if (f.battery_pct != null) bits.push(`Battery ${f.battery_pct}%`);
-      else if (f.last_seen_at) bits.push(fmtRelative(f.last_seen_at));
-      else bits.push("Not paired yet");
-      meta.textContent = bits.join(" · ");
-
-      body.append(top, meta);
-
-      if ((f.pending_friend_photos || 0) > 0) {
-        const pend = document.createElement("div");
-        pend.className = "home-tile-pending";
-        pend.textContent = `${f.pending_friend_photos} friend photo${f.pending_friend_photos === 1 ? "" : "s"} awaiting approval`;
-        body.appendChild(pend);
-      }
-
-      if (f.latest_note_body) {
-        const noteStrip = document.createElement("div");
-        noteStrip.className = "home-tile-note";
-        const noteTxt = document.createElement("span");
-        noteTxt.className = "home-tile-note-text";
-        const who = f.latest_note_author ? ` — ${f.latest_note_author}` : "";
-        noteTxt.textContent = `"${f.latest_note_body}"${who}`;
-        const noteCnt = document.createElement("span");
-        noteCnt.className = "home-tile-count";
-        noteCnt.textContent = f.note_count > 1 ? `${f.note_count} notes` : "Note";
-        noteStrip.append(noteTxt, noteCnt);
-        noteStrip.addEventListener("click", (e) => {
-          e.stopPropagation();
-          openNotesDrawer(f.id, f.name);
-        });
-        body.appendChild(noteStrip);
-      }
-
-      tile.append(coverWrap, body);
-      tile.addEventListener("click", () => openFrameView(f.id));
-      tile.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          openFrameView(f.id);
-        }
-      });
-      grid.appendChild(tile);
-    }
+    for (const f of state.frames) grid.appendChild(homeFrameRow(f));
   }
 
   // 3. Friends' Boards Section (1-tap Board Notes right on Home!)
@@ -611,6 +527,9 @@ function renderHomeView() {
   const framesSec = grid.closest(".home-section");
   if (!fCount && !isAdminUser()) framesSec.before(frSec);
   else framesSec.after(frSec);
+  // Discovery comes after the things you already use (your frames, friends' frames).
+  const circleSec = $("#homeCircleSection");
+  if (circleSec) (fCount || isAdminUser() ? frSec : framesSec).after(circleSec);
   const frGrid = $("#homeFriendsGrid");
   frGrid.textContent = "";
   const showFriends = isSocialEnabled() && accepted.length > 0;
@@ -619,67 +538,203 @@ function renderHomeView() {
     if (!friendBoards.length) {
       const p = document.createElement("p");
       p.className = "field-hint";
-      p.textContent = "Your friends haven't opened any frames for notes yet.";
+      p.textContent = "None of your friends' frames are open to notes or photos yet.";
       frGrid.appendChild(p);
     } else {
-      for (const { friend, frame } of friendBoards) {
-        const card = document.createElement("article");
-        card.className = "home-friend-card";
-
-        const head = document.createElement("div");
-        head.className = "home-friend-head";
-        const titleBox = document.createElement("div");
-        titleBox.className = "home-friend-title";
-        const fName = document.createElement("div");
-        fName.className = "home-friend-frame";
-        fName.textContent = frame.name;
-        const owner = document.createElement("div");
-        owner.className = "home-friend-owner";
-        owner.textContent = friend.name || friend.email;
-        titleBox.append(fName, owner);
-        head.append(makeAvatarEl(friend.name, friend.email, friend.avatar_url), titleBox);
-
-        const quote = document.createElement("p");
-        quote.className = "home-friend-quote";
-        if (frame.latest_note_body) {
-          const who = frame.latest_note_author ? ` — ${frame.latest_note_author}` : "";
-          quote.textContent = `"${frame.latest_note_body}"${who}`;
-        } else {
-          quote.textContent = "No notes yet — say hello on their board.";
-        }
-
-        const foot = document.createElement("div");
-        foot.className = "home-friend-foot";
-        const cnt = document.createElement("span");
-        cnt.className = "home-tile-meta";
-        const footBits = [];
-        if (frame.note_count > 0) footBits.push(`${frame.note_count} note${frame.note_count === 1 ? "" : "s"}`);
-        if (frame.friend_photo_mode && frame.friend_photo_mode !== "off") footBits.push("Drops open");
-        cnt.textContent = footBits.length ? footBits.join(" · ") : "Board open";
-
-        const acts = document.createElement("div");
-        acts.className = "home-friend-actions";
-        if (frame.friend_photo_mode && frame.friend_photo_mode !== "off") {
-          const dropBtn = document.createElement("button");
-          dropBtn.type = "button";
-          dropBtn.className = "btn-primary-pill btn-sm";
-          dropBtn.textContent = "Send photo";
-          dropBtn.addEventListener("click", () => openFriendDropModal(frame, friend));
-          acts.appendChild(dropBtn);
-        }
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "btn-secondary btn-sm";
-        btn.textContent = frame.note_count > 0 ? "Open notes" : "Leave note";
-        btn.addEventListener("click", () => openNotesDrawer(frame.id, frame.name));
-        acts.appendChild(btn);
-        foot.append(cnt, acts);
-
-        card.append(head, quote, foot);
-        frGrid.appendChild(card);
-      }
+      for (const entry of friendBoards) frGrid.appendChild(friendFrameCard(entry));
     }
   }
+}
+
+// Plain-language check-in health shared by the home rows.
+function frameHealth(f) {
+  if (!f.last_seen_at) return { cls: "idle", text: "Not set up yet", setup: true };
+  const sinceS = (Date.now() - new Date(f.last_seen_at).getTime()) / 1000;
+  const periodS = Math.max(1, f.refresh_hours || 24) * 3600;
+  if (sinceS <= periodS + 1800) return { cls: "ok", text: `Checked in ${fmtSpan(sinceS)} ago` };
+  if (sinceS <= periodS * 2 + 3600) return { cls: "late", text: `Running late · last seen ${fmtSpan(sinceS)} ago` };
+  return { cls: "warn", text: `Not heard from in ${fmtSpan(sinceS)}` };
+}
+
+// Compact "Your frames" row: what's on the glass, name, one health line, one next step.
+function homeFrameRow(f) {
+  const row = document.createElement("article");
+  row.className = "frame-row";
+  row.tabIndex = 0;
+  row.setAttribute("role", "button");
+  row.setAttribute("aria-label", `Open ${f.name}`);
+
+  const thumb = document.createElement("div");
+  thumb.className = `frame-row-thumb${f.is_nsfw ? " nsfw-blur" : ""}`;
+  if (f.cover_preview_url) {
+    const img = document.createElement("img");
+    img.src = f.cover_preview_url;
+    img.alt = "";
+    img.loading = "lazy";
+    thumb.appendChild(img);
+  } else {
+    thumb.classList.add("is-empty");
+    thumb.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="m21 16-5-5-9 9"/></svg>';
+  }
+
+  const main = document.createElement("div");
+  main.className = "frame-row-main";
+  const top = document.createElement("div");
+  top.className = "frame-row-top";
+  const name = document.createElement("span");
+  name.className = "frame-row-name";
+  name.textContent = f.name;
+  const count = document.createElement("span");
+  count.className = "frame-row-count";
+  count.textContent = `${f.photo_count || 0} photo${f.photo_count === 1 ? "" : "s"}`;
+  top.append(name, count);
+
+  const health = frameHealth(f);
+  const status = document.createElement("div");
+  status.className = "frame-row-status";
+  const dot = document.createElement("span");
+  dot.className = `fs-dot ${health.cls}`;
+  const txt = document.createElement("span");
+  const bits = [health.text];
+  if (f.battery_pct != null && f.last_seen_at) bits.push(`${f.battery_pct}%`);
+  txt.textContent = bits.join(" · ");
+  if (f.battery_pct != null && f.battery_pct <= 20) txt.classList.add("warn");
+  status.append(dot, txt);
+  main.append(top, status);
+
+  const extras = [];
+  if ((f.pending_friend_photos || 0) > 0) {
+    extras.push({ t: `${f.pending_friend_photos} photo${f.pending_friend_photos === 1 ? "" : "s"} to approve`, cls: "attn" });
+  }
+  if (f.latest_note_body) {
+    extras.push({ t: `“${f.latest_note_body}”${f.latest_note_author ? ` — ${f.latest_note_author}` : ""}`, cls: "note", note: true });
+  }
+  if (extras.length) {
+    const ex = document.createElement("div");
+    ex.className = "frame-row-extras";
+    for (const e of extras) {
+      const el = document.createElement(e.note ? "button" : "span");
+      el.className = `frame-row-chip ${e.cls}`;
+      el.textContent = e.t;
+      if (e.note) {
+        el.type = "button";
+        el.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          openNotesDrawer(f.id, f.name);
+        });
+      }
+      ex.appendChild(el);
+    }
+    main.appendChild(ex);
+  }
+
+  // One clear next step for frames that need it; otherwise a quiet chevron.
+  const canSetUp = f.user_role === "owner" || f.user_role === "admin";
+  let action;
+  if (health.setup && canSetUp) {
+    action = document.createElement("button");
+    action.type = "button";
+    action.className = "btn-secondary btn-sm frame-row-action";
+    action.textContent = "Set up";
+    action.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      await openFrameView(f.id);
+      openFlashModal();
+    });
+  } else if (!(f.photo_count > 0) && f.user_role !== "viewer") {
+    action = document.createElement("button");
+    action.type = "button";
+    action.className = "btn-secondary btn-sm frame-row-action";
+    action.textContent = "Add photos";
+    action.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      openFrameView(f.id);
+    });
+  } else {
+    action = document.createElement("span");
+    action.className = "frame-row-chevron";
+    action.setAttribute("aria-hidden", "true");
+    action.textContent = "›";
+  }
+
+  row.append(thumb, main, action);
+  row.addEventListener("click", () => openFrameView(f.id));
+  row.addEventListener("keydown", (e) => {
+    if (e.target === row && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      openFrameView(f.id);
+    }
+  });
+  return row;
+}
+
+// Friends' frames, each listed once with everyone who shares it (a frame is a place,
+// not a person: a frame two friends share is one card, not two).
+function friendFramesDeduped(accepted) {
+  const byId = new Map();
+  for (const fr of accepted) {
+    for (const frame of fr.frames || []) {
+      const e = byId.get(frame.id) || { frame, owners: [] };
+      e.owners.push(fr);
+      byId.set(frame.id, e);
+    }
+  }
+  return [...byId.values()].sort((a, b) => a.frame.name.localeCompare(b.frame.name));
+}
+
+function ownerNames(owners) {
+  const first = owners.map((o) => (o.name || o.email || "Friend").split(" ")[0]);
+  if (first.length <= 2) return first.join(" & ");
+  return `${first.slice(0, -1).join(", ")} & ${first[first.length - 1]}`;
+}
+
+function friendFrameCard({ frame, owners }) {
+  const card = document.createElement("article");
+  card.className = "friend-frame-card";
+
+  const head = document.createElement("div");
+  head.className = "friend-frame-head";
+  const faces = document.createElement("div");
+  faces.className = "avatar-stack";
+  owners.slice(0, 3).forEach((o) => faces.appendChild(makeAvatarEl(o.name, o.email, o.avatar_url)));
+  const titles = document.createElement("div");
+  titles.className = "friend-frame-titles";
+  const nm = document.createElement("div");
+  nm.className = "friend-frame-name";
+  nm.textContent = frame.name;
+  const who = document.createElement("div");
+  who.className = "friend-frame-owners";
+  who.textContent = ownerNames(owners);
+  titles.append(nm, who);
+  head.append(faces, titles);
+
+  const note = document.createElement("button");
+  note.type = "button";
+  note.className = `friend-frame-note${frame.latest_note_body ? "" : " empty"}`;
+  note.textContent = frame.latest_note_body
+    ? `“${frame.latest_note_body}”${frame.latest_note_author ? ` — ${frame.latest_note_author}` : ""}`
+    : "No notes yet. Say hello!";
+  note.addEventListener("click", () => openNotesDrawer(frame.id, frame.name));
+
+  const acts = document.createElement("div");
+  acts.className = "friend-frame-actions";
+  if (frame.friend_photo_mode && frame.friend_photo_mode !== "off") {
+    const drop = document.createElement("button");
+    drop.type = "button";
+    drop.className = "btn-primary-pill btn-sm";
+    drop.textContent = "Send a photo";
+    drop.addEventListener("click", () => openFriendDropModal(frame, { name: ownerNames(owners) }));
+    acts.appendChild(drop);
+  }
+  const nb = document.createElement("button");
+  nb.type = "button";
+  nb.className = "btn-secondary btn-sm";
+  nb.textContent = frame.note_count > 0 ? `Notes (${frame.note_count})` : "Leave a note";
+  nb.addEventListener("click", () => openNotesDrawer(frame.id, frame.name));
+  acts.appendChild(nb);
+
+  card.append(head, note, acts);
+  return card;
 }
 
 async function loadFrames(preserveSelection = true) {
@@ -3533,21 +3588,88 @@ async function respondFriend(friendshipId, action, name) {
   await afterSocialChange();
 }
 
-function circleMemberActions(m) {
-  if (m.relation === "friends") return [relationPill("Friends", "ok")];
-  if (m.relation === "requested") return [relationPill("Requested")];
-  if (m.relation === "incoming") {
-    return [makeBtn("Accept", "btn-primary-pill btn-sm", () => respondFriend(m.friendship_id, "accept", m.name))];
+// Small "⋯" menu for the rare, destructive actions (end a friendship, cancel a request).
+function rowMenu(items, label) {
+  const wrap = document.createElement("div");
+  wrap.className = "row-menu";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "row-menu-btn";
+  btn.setAttribute("aria-label", label);
+  btn.setAttribute("aria-haspopup", "menu");
+  btn.setAttribute("aria-expanded", "false");
+  btn.textContent = "⋯";
+  const menu = document.createElement("div");
+  menu.className = "row-menu-list hidden";
+  menu.setAttribute("role", "menu");
+  for (const it of items) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("role", "menuitem");
+    b.className = it.danger ? "danger" : "";
+    b.textContent = it.label;
+    b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      closeRowMenus();
+      try {
+        await it.run();
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+    menu.appendChild(b);
   }
-  return [makeBtn("Add friend", "btn-secondary btn-sm", () => addCircleFriend(m))];
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const willOpen = menu.classList.contains("hidden");
+    closeRowMenus();
+    menu.classList.toggle("hidden", !willOpen);
+    btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+  });
+  wrap.append(btn, menu);
+  return wrap;
 }
 
-function circleMemberMeta(m, multiCircle) {
-  const meta = [];
-  if (m.has_frame) meta.push({ t: "Has a frame", cls: "tag-frame" });
-  if (m.relation === "incoming") meta.push({ t: "Wants to be friends", cls: "tag-incoming" });
-  if (multiCircle && (m.circles || []).length) meta.push({ t: m.circles.join(" · ") });
-  return meta;
+function closeRowMenus() {
+  $$(".row-menu-list").forEach((m) => m.classList.add("hidden"));
+  $$(".row-menu-btn").forEach((b) => b.setAttribute("aria-expanded", "false"));
+}
+
+async function endFriendship(friendshipId, doneMsg) {
+  await api(`/api/friends/${friendshipId}`, { method: "DELETE" });
+  if (doneMsg) toast(doneMsg);
+  await afterSocialChange();
+}
+
+// One state per person, right-aligned. Rare actions live in the ⋯ menu.
+function personActions(p) {
+  const first = (p.name || "them").split(" ")[0];
+  if (p.relation === "friends") {
+    return [
+      relationPill("Friends", "ok"),
+      rowMenu([{
+        label: `Unfriend ${first}`,
+        danger: true,
+        run: async () => {
+          if (!confirm(`Unfriend ${p.name || "this person"}? You can add each other again later.`)) return;
+          await endFriendship(p.friendship_id, `You and ${first} are no longer friends`);
+        },
+      }], `More options for ${p.name}`),
+    ];
+  }
+  if (p.relation === "requested") {
+    return [
+      relationPill("Requested"),
+      rowMenu([{ label: "Cancel request", run: () => endFriendship(p.friendship_id, "Request cancelled") }], `More options for ${p.name}`),
+    ];
+  }
+  if (p.relation === "incoming") {
+    return [
+      makeBtn("Accept", "btn-primary-pill btn-sm", () => respondFriend(p.friendship_id, "accept", p.name)),
+      rowMenu([{ label: "Decline", run: () => respondFriend(p.friendship_id, "decline", p.name) }], `More options for ${p.name}`),
+    ];
+  }
+  return [makeBtn("Add friend", "btn-secondary btn-sm", () => addCircleFriend(p))];
 }
 
 function emptyNote(text) {
@@ -3557,43 +3679,71 @@ function emptyNote(text) {
   return p;
 }
 
+// Everyone you can connect with, each listed exactly once, grouped by circle.
+// Incoming requests are shown above in "Waiting for you", so they're skipped here.
+function buildPeopleGroups(friends, circle) {
+  const circles = circle?.circles || [];
+  const members = (circle?.members || []).filter((m) => m.relation !== "incoming");
+  const groups = circles.map((name) => ({ title: `${name} circle`, people: [] }));
+  for (const m of members) {
+    const idx = Math.max(0, circles.indexOf((m.circles || [])[0]));
+    if (groups[idx]) groups[idx].people.push(m);
+  }
+  // Friends or sent requests outside your circles (e.g. made before circles existed).
+  const listed = new Set((circle?.members || []).map((m) => m.user_id));
+  const others = [];
+  for (const f of friends.accepted || []) {
+    if (!listed.has(f.user_id)) others.push({ ...f, relation: "friends", has_frame: (f.frames || []).length > 0 });
+  }
+  for (const f of friends.outgoing || []) {
+    if (!listed.has(f.user_id)) others.push({ ...f, relation: "requested" });
+  }
+  if (others.length) groups.push({ title: "Other friends", people: others });
+  return groups.filter((g) => g.people.length);
+}
+
 function renderCircleDirectory(circle) {
   const list = $("#circleDirList");
   const search = $("#circleSearch");
-  const title = $("#circleDirTitle");
   if (!list) return;
   list.textContent = "";
-  const circles = circle?.circles || [];
-  const members = circle?.members || [];
-  title.textContent = circles.length === 1 ? `Your circle · ${circles[0]}` : "Your circle";
-  search.classList.toggle("hidden", members.length < 8);
-  if (!circles.length) {
+  const friends = state.friendsData || {};
+  const groups = buildPeopleGroups(friends, circle);
+  const total = groups.reduce((n, g) => n + g.people.length, 0);
+  search.classList.toggle("hidden", total < 8);
+  if (!(circle?.circles || []).length && !total) {
     list.appendChild(emptyNote("You're not in a circle yet. Whoever invited you to FrameHub can add you to one."));
     return;
   }
-  if (!members.length) {
-    list.appendChild(emptyNote("No one else is in your circle yet."));
+  if (!total) {
+    if (!(friends.incoming || []).length) list.appendChild(emptyNote("No one else is in your circle yet."));
     return;
   }
   const q = (search.value || "").trim().toLowerCase();
-  const shown = q ? members.filter((m) => (m.name || "").toLowerCase().includes(q)) : members;
-  if (!shown.length) {
-    list.appendChild(emptyNote(`No one named "${search.value.trim()}" in your circle.`));
-    return;
+  let shown = 0;
+  for (const g of groups) {
+    const people = q ? g.people.filter((p) => (p.name || "").toLowerCase().includes(q)) : g.people;
+    if (!people.length) continue;
+    const sec = document.createElement("div");
+    sec.className = "people-group";
+    const h = document.createElement("div");
+    h.className = "section-mini-title";
+    h.textContent = g.title;
+    const ul = document.createElement("div");
+    ul.className = "people-list";
+    for (const p of people) {
+      const meta = [];
+      if (p.has_frame) meta.push({ t: "Has a frame", cls: "tag-frame" });
+      ul.appendChild(personRow({ name: p.name || p.email, avatarUrl: p.avatar_url, meta, actions: personActions(p) }));
+      shown++;
+    }
+    sec.append(h, ul);
+    list.appendChild(sec);
   }
-  const multi = circles.length > 1;
-  for (const m of shown) {
-    list.appendChild(personRow({
-      name: m.name,
-      avatarUrl: m.avatar_url,
-      meta: circleMemberMeta(m, multi),
-      actions: circleMemberActions(m),
-    }));
-  }
+  if (!shown) list.appendChild(emptyNote(`No one named "${search.value.trim()}".`));
 }
 
 function renderFriendsModal(data, circle) {
-  // Waiting for you
   const incList = $("#friendsIncomingList");
   incList.textContent = "";
   const incoming = data.incoming || [];
@@ -3609,70 +3759,8 @@ function renderFriendsModal(data, circle) {
       ],
     }));
   }
-
-  // Your circle
   renderCircleDirectory(circle);
   if ($("#circleHiddenToggle")) $("#circleHiddenToggle").checked = Boolean(circle?.hidden);
-
-  // Friends (with what you can do on their frames)
-  const accList = $("#friendsAcceptedList");
-  accList.textContent = "";
-  const accepted = data.accepted || [];
-  if (!accepted.length) {
-    accList.appendChild(emptyNote("No friends yet. Add people from your circle above."));
-  }
-  for (const fr of accepted) {
-    const frames = fr.frames || [];
-    const wrap = document.createElement("div");
-    wrap.className = "friend-block";
-    const removeBtn = makeBtn("Remove", "btn-ghost btn-sm friend-remove", async () => {
-      if (!confirm(`Remove ${fr.name || "this friend"} as a friend?`)) return;
-      await api(`/api/friends/${fr.friendship_id}`, { method: "DELETE" });
-      toast(`Removed ${fr.name}`);
-      await afterSocialChange();
-    });
-    wrap.appendChild(personRow({
-      name: fr.name || fr.email,
-      avatarUrl: fr.avatar_url,
-      meta: [{ t: frames.length ? `${frames.length} frame${frames.length === 1 ? "" : "s"} open to friends` : "No frames open to friends" }],
-      actions: [removeBtn],
-    }));
-    if (frames.length) {
-      const row = document.createElement("div");
-      row.className = "friend-frames-row";
-      for (const frame of frames) {
-        if (frame.friend_photo_mode && frame.friend_photo_mode !== "off") {
-          row.appendChild(makeBtn(`Send a photo to ${frame.name}`, "btn-primary-pill btn-sm", () => {
-            closeModal("friendsModal");
-            openFriendDropModal(frame, fr);
-          }));
-        }
-        row.appendChild(makeBtn(`Leave a note on ${frame.name}`, "btn-secondary btn-sm", () => {
-          closeModal("friendsModal");
-          openNotesDrawer(frame.id, frame.name);
-        }));
-      }
-      wrap.appendChild(row);
-    }
-    accList.appendChild(wrap);
-  }
-
-  // Requests you sent
-  const outList = $("#friendsOutgoingList");
-  outList.textContent = "";
-  const outgoing = data.outgoing || [];
-  $("#friendsOutgoingWrap").classList.toggle("hidden", !outgoing.length);
-  for (const out of outgoing) {
-    outList.appendChild(personRow({
-      name: out.name || out.email,
-      avatarUrl: out.avatar_url,
-      meta: [{ t: "Waiting for them to accept" }],
-      actions: [makeBtn("Cancel", "btn-ghost btn-sm", async () => {
-        await api(`/api/friends/${out.friendship_id}`, { method: "DELETE" });
-        await afterSocialChange();
-      })],
-    }));
-  }
 }
 
 // Home: a few people from your circle you aren't connected with yet.
@@ -4966,6 +5054,29 @@ function bindEvents() {
   $("#navHomeBtn")?.addEventListener("click", () => openHomeView(false));
   $("#backToHomeBtn")?.addEventListener("click", () => openHomeView(false));
   $("#homeManageFriendsBtn")?.addEventListener("click", openFriendsModal);
+  const addMenu = $("#homeAddFrameMenu");
+  const addBtn = $("#homeAddFrameBtn");
+  const setAddMenu = (open) => {
+    addMenu?.classList.toggle("hidden", !open);
+    addBtn?.setAttribute("aria-expanded", open ? "true" : "false");
+  };
+  addBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setAddMenu(addMenu.classList.contains("hidden"));
+  });
+  addMenu?.addEventListener("click", () => setAddMenu(false));
+  document.addEventListener("click", (e) => {
+    if (addMenu && !addMenu.classList.contains("hidden") && !e.target.closest(".add-frame-wrap")) setAddMenu(false);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      setAddMenu(false);
+      closeRowMenus();
+    }
+  });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".row-menu")) closeRowMenus();
+  });
   $("#homeAdoptBtn")?.addEventListener("click", () => {
     $("#adoptCodeInput").value = "";
     $("#adoptModal").classList.remove("hidden");
