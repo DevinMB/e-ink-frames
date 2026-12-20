@@ -4795,3 +4795,71 @@ input.has-saved::placeholder { color: var(--ok); opacity: 0.85; }
   .frame-row { grid-template-columns: 56px minmax(0, 1fr) auto; gap: 12px; padding: 12px; }
   .frame-row-thumb { width: 56px; height: 56px; }
 }
+
+/* Friend photo rules */
+.friend-senders {
+  margin-top: 4px;
+}
+
+.friend-senders-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  margin: 6px 0 0;
+}
+
+.friend-sender-row {
+  justify-content: flex-start;
+  padding: 6px 8px 6px 10px;
+}
+
+.friend-sender-avatar {
+  width: 26px;
+  height: 26px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.friend-sender-row .frame-member-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.friend-sender-select {
+  width: auto;
+  flex-shrink: 0;
+  padding: 4px 26px 4px 8px;
+  font-size: 12.5px;
+  border-radius: 8px;
+  min-height: 0;
+}
+
+.pending-drop-trust {
+  display: block;
+  margin-top: 6px;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 11.5px;
+  font-style: italic;
+  color: var(--ink-muted);
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  text-underline-offset: 2px;
+}
+
+.pending-drop-trust:focus-visible {
+  outline: 2px solid var(--brass);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+@media (hover: hover) {
+  .pending-drop-trust:hover {
+    color: var(--ink);
+    text-decoration-color: currentColor;
+  }
+}

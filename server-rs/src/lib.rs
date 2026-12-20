@@ -101,6 +101,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             patch(routes::api_update_frame_member).delete(routes::api_remove_frame_member),
         )
         .route(
+            "/api/frames/:frame_id/friend-senders",
+            get(routes::api_list_friend_senders),
+        )
+        .route(
+            "/api/frames/:frame_id/friend-senders/:user_id",
+            put(routes::api_set_friend_sender_rule),
+        )
+        .route(
             "/api/frames/:frame_id/friend-drop",
             post(routes::api_friend_drop_photo),
         )
@@ -1591,6 +1599,74 @@ pub async fn run_self_tests() -> Result<(), String> {
     assert_eq!(st, StatusCode::CREATED);
     let auto_j: Value = serde_json::from_slice(&auto_b).unwrap();
     assert_eq!(auto_j["drop"]["approval_status"], "approved");
+
+    // 20b. Per-friend rules: back to "ask me first", then always-allow and block one friend.
+    let patch_mode = |mode: &str| {
+        Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("/api/frames/{}", frame.id))
+            .header(header::COOKIE, &buddy1_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "friend_photo_mode": mode }).to_string()))
+            .unwrap()
+    };
+    assert_eq!(send(&app, patch_mode("approve")).await.0, StatusCode::OK);
+    let list_req = |cookie: &str| {
+        Request::builder()
+            .uri(format!("/api/frames/{}/friend-senders", frame.id))
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (st, _, sb) = send(&app, list_req(&buddy1_cookie)).await;
+    assert_eq!(st, StatusCode::OK);
+    let sj: Value = serde_json::from_slice(&sb).unwrap();
+    let b2 = sj["senders"].as_array().unwrap().iter().find(|x| x["user_id"] == buddy2.id.as_str()).cloned().unwrap();
+    assert_eq!(b2["rule"], "ask");
+    assert!(b2.get("email").is_none(), "sender list never exposes emails");
+    assert_eq!(send(&app, list_req(&buddy2_cookie)).await.0, StatusCode::FORBIDDEN, "only owners see the list");
+
+    let set_rule = |uid: &str, rule: &str| {
+        Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/api/frames/{}/friend-senders/{}", frame.id, uid))
+            .header(header::COOKIE, &buddy1_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "rule": rule }).to_string()))
+            .unwrap()
+    };
+    assert_eq!(send(&app, set_rule(&parent.id, "auto")).await.0, StatusCode::NOT_FOUND, "not a friend");
+    assert_eq!(send(&app, set_rule(&buddy2.id, "maybe")).await.0, StatusCode::BAD_REQUEST);
+    let drop_req = |cap: &str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/frames/{}/friend-drop", frame.id))
+            .header(header::COOKIE, &buddy2_cookie)
+            .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={bnd}"))
+            .body(Body::from(build_drop_mp(bnd, &jpg, cap, "24")))
+            .unwrap()
+    };
+    let (st, _, db_) = send(&app, drop_req("asks first")).await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(serde_json::from_slice::<Value>(&db_).unwrap()["drop"]["approval_status"], "pending");
+
+    assert_eq!(send(&app, set_rule(&buddy2.id, "auto")).await.0, StatusCode::OK);
+    let (st, _, db_) = send(&app, drop_req("trusted")).await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(serde_json::from_slice::<Value>(&db_).unwrap()["drop"]["approval_status"], "approved");
+
+    assert_eq!(send(&app, set_rule(&buddy2.id, "block")).await.0, StatusCode::OK);
+    assert_eq!(send(&app, drop_req("blocked")).await.0, StatusCode::FORBIDDEN);
+    let b2_view = state.db.list_friendships_for_user(&buddy2.id)?;
+    for fr in b2_view.accepted.iter().flat_map(|f| f.frames.clone().unwrap_or_default()) {
+        if fr.id == frame.id {
+            assert_eq!(fr.friend_photo_mode, "off", "blocked friend sees photos as off");
+        }
+    }
+    assert_eq!(send(&app, set_rule(&buddy2.id, "ask")).await.0, StatusCode::OK);
+    let (_, _, sb) = send(&app, list_req(&buddy1_cookie)).await;
+    let sj: Value = serde_json::from_slice(&sb).unwrap();
+    assert!(sj["senders"].as_array().unwrap().iter().any(|x| x["user_id"] == buddy2.id.as_str() && x["rule"] == "ask"));
 
     // 21. Welcome Friend Request on Pre-Invite & Invite Link + Clean Ownership Handoff on Adoption
     {

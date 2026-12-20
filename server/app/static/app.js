@@ -1092,6 +1092,27 @@ function renderStage() {
 
         acts.append(appBtn, decBtn);
         body.append(cap, pMeta, acts);
+        // Quiet shortcut: trust this friend from now on. Doesn't touch this photo.
+        if (p.sender_user_id && isOwnerActiveFrame()) {
+          const first = (p.sender_name || "this friend").split(" ")[0];
+          const trust = document.createElement("button");
+          trust.type = "button";
+          trust.className = "pending-drop-trust";
+          trust.textContent = `Always allow ${first}?`;
+          trust.dataset.sender = p.sender_user_id;
+          trust.addEventListener("click", async () => {
+            try {
+              await setFriendSenderRule(p.frame_id, p.sender_user_id, "auto");
+              $$(".pending-drop-trust").forEach((el) => {
+                if (el.dataset.sender === p.sender_user_id) el.hidden = true;
+              });
+              toast(`Done. ${first}'s next photos will show without asking. Change this in frame settings.`);
+            } catch (err) {
+              toast(err.message);
+            }
+          });
+          body.appendChild(trust);
+        }
         card.append(thumb, body);
         pendGrid.appendChild(card);
       }
@@ -3139,6 +3160,76 @@ function updateMemberShareExplain() {
     : `${name} will be able to ${actionTxt} on this frame. Your ${lbl} photos stay completely hidden.`;
 }
 
+// Per-friend photo rules: "ask" (follow the frame), "auto" (skip approval), "block".
+const SENDER_RULES = [
+  ["ask", "Ask me"],
+  ["auto", "Always allow"],
+  ["block", "Blocked"],
+];
+
+async function setFriendSenderRule(frameId, userId, rule) {
+  await api(`/api/frames/${frameId}/friend-senders/${userId}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ rule }),
+  });
+}
+
+function syncFriendSendersVisibility() {
+  const box = $("#friendSendersBox");
+  if (!box) return;
+  const off = $("#setFriendPhotoMode")?.value === "off";
+  box.classList.toggle("hidden", off || !$("#friendSendersList")?.children.length || !isOwnerActiveFrame());
+}
+
+async function loadFriendSendersUi(frameId) {
+  const list = $("#friendSendersList");
+  if (!list) return;
+  list.textContent = "";
+  syncFriendSendersVisibility();
+  let senders = [];
+  try {
+    senders = (await api(`/api/frames/${frameId}/friend-senders`)).senders || [];
+  } catch {
+    return;
+  }
+  if (state.activeFrameId !== frameId) return;
+  for (const s of senders) {
+    const row = document.createElement("div");
+    row.className = "frame-member-row friend-sender-row";
+    const av = makeAvatarEl(s.name, "", s.avatar_url);
+    av.classList.add("friend-sender-avatar");
+    const nm = document.createElement("div");
+    nm.className = "frame-member-name frame-member-info";
+    nm.textContent = s.name;
+    const sel = document.createElement("select");
+    sel.className = "friend-sender-select";
+    sel.setAttribute("aria-label", `Photos from ${s.name}`);
+    for (const [v, t] of SENDER_RULES) sel.add(new Option(t, v, false, v === s.rule));
+    sel.dataset.rule = s.rule;
+    sel.addEventListener("change", async () => {
+      const first = s.name.split(" ")[0];
+      try {
+        await setFriendSenderRule(frameId, s.user_id, sel.value);
+        sel.dataset.rule = sel.value;
+        toast(
+          sel.value === "auto"
+            ? `${first}'s photos will show without asking`
+            : sel.value === "block"
+              ? `${first} can't send photos to this frame`
+              : `You'll approve ${first}'s photos first`,
+        );
+      } catch (err) {
+        sel.value = sel.dataset.rule;
+        toast(err.message);
+      }
+    });
+    row.append(av, nm, sel);
+    list.appendChild(row);
+  }
+  syncFriendSendersVisibility();
+}
+
 async function loadFrameMembersUi(frameId) {
   const box = $("#frameMembersBox");
   const list = $("#frameMembersList");
@@ -3272,7 +3363,7 @@ async function openSettingsDrawer() {
   $("#setShuffle").checked = Boolean(f.shuffle);
   if ($("#setGuestMode")) $("#setGuestMode").checked = Boolean(f.guest_mode);
   $("#setAllowFriendNotes").checked = f.allow_friend_notes !== false;
-  if ($("#setFriendPhotoMode")) $("#setFriendPhotoMode").value = f.friend_photo_mode || "off";
+  if ($("#setFriendPhotoMode")) $("#setFriendPhotoMode").value = f.friend_photo_mode || "approve";
   if ($("#setIsNsfw")) $("#setIsNsfw").checked = Boolean(f.is_nsfw);
   $("#setAllowOpenWifi").checked = Boolean(f.allow_open_wifi);
   $("#setFirmwareChannel").value = f.firmware_channel || "stable";
@@ -3308,6 +3399,7 @@ async function openSettingsDrawer() {
   state.wifiFormSnapshot = wifiFormSignature();
   if (isOwner) {
     loadFrameMembersUi(f.id);
+    loadFriendSendersUi(f.id);
   }
   $("#settingsDrawer").classList.remove("hidden");
 }
@@ -5497,6 +5589,7 @@ function bindEvents() {
     closeModal("tourModal");
   });
   $("#tourNextBtn")?.addEventListener("click", () => advanceTour(1));
+  $("#setFriendPhotoMode")?.addEventListener("change", syncFriendSendersVisibility);
 
   // Upload dropzone & file picker
   $("#pickFileBtn").addEventListener("click", (e) => {

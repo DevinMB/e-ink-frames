@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=35" />
+  <link rel="stylesheet" href="/static/styles.css?v=36" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -645,12 +645,17 @@
           <span>Allow accepted friends to post board notes on this frame</span>
         </label>
         <div class="form-group owner-only" style="margin-top:8px;">
-          <label for="setFriendPhotoMode">Friend photo drops (write-only &amp; temporary)</label>
+          <label for="setFriendPhotoMode">Photos from friends</label>
           <select id="setFriendPhotoMode">
-            <option value="off">Off — only frame members can add photos</option>
-            <option value="approve">Require my approval before displaying (recommended)</option>
-            <option value="auto">Auto-display briefly on frame</option>
+            <option value="approve">Ask me first (recommended)</option>
+            <option value="auto">Always allow — show them right away</option>
+            <option value="off">Off — friends can't send photos</option>
           </select>
+          <p class="field-hint">Friends' photos are temporary, and sending one never lets them see your album.</p>
+        </div>
+        <div id="friendSendersBox" class="friend-senders owner-only hidden">
+          <div class="friend-senders-title">Set it per friend</div>
+          <div id="friendSendersList" class="frame-members-list"></div>
         </div>
         <label class="checkbox-inline owner-only">
           <input type="checkbox" id="setIsNsfw" />
@@ -1381,6 +1386,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=35"></script>
+  <script src="/static/app.js?v=36"></script>
 </body>
 </html>
