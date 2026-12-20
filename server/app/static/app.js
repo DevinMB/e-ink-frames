@@ -3394,6 +3394,10 @@ async function openSettingsDrawer() {
 }
 
 function closeModal(id) {
+  if (id === "tourModal" && !$("#tourModal").classList.contains("hidden")) {
+    endTour({ completed: false });
+    return;
+  }
   $(`#${id}`).classList.add("hidden");
   if (id === "adminModal") stopMetricsAutoRefresh();
 }
@@ -5534,7 +5538,7 @@ function bindEvents() {
   $$("[data-close]").forEach((btn) => {
     btn.addEventListener("click", () => closeModal(btn.dataset.close));
   });
-  ["uploadModal", "lightboxModal", "settingsDrawer", "notesDrawer", "friendsModal", "adoptModal", "adminModal", "newFrameModal", "flashModal", "tourModal"].forEach((id) => {
+  ["uploadModal", "lightboxModal", "settingsDrawer", "notesDrawer", "friendsModal", "adoptModal", "adminModal", "newFrameModal", "flashModal"].forEach((id) => {
     $(`#${id}`)?.addEventListener("click", (e) => {
       if (e.target.id === id) closeModal(id);
     });
@@ -5552,7 +5556,7 @@ function bindEvents() {
         return;
       }
       if (e.key === "Escape") {
-        closeModal("tourModal");
+        endTour();
         return;
       }
     }
@@ -5571,13 +5575,10 @@ function bindEvents() {
     closeModal("settingsDrawer");
     openGuidedTour(0);
   });
-  $("#tourCloseBtn")?.addEventListener("click", () => closeModal("tourModal"));
-  $("#tourBackBtn")?.addEventListener("click", () => advanceTour(-1));
-  $("#tourSkipBtn")?.addEventListener("click", async () => {
-    await markTourCompleted(false);
-    closeModal("tourModal");
-  });
-  $("#tourNextBtn")?.addEventListener("click", () => advanceTour(1));
+  $("#coachCloseBtn")?.addEventListener("click", () => endTour());
+  $("#coachBackBtn")?.addEventListener("click", () => advanceTour(-1));
+  $("#coachNextBtn")?.addEventListener("click", () => advanceTour(1));
+  $("#tourModal")?.addEventListener("keydown", trapTourFocus);
   $("#setFriendPhotoMode")?.addEventListener("change", syncFriendSendersVisibility);
 
   // Upload dropzone & file picker
@@ -5908,6 +5909,9 @@ function bindEvents() {
 const tour = {
   steps: [],
   idx: 0,
+  el: null,
+  seq: 0,
+  started: null,
 };
 
 function tourStorageKey() {
@@ -5949,209 +5953,263 @@ async function markTourCompleted(showToast = false) {
   }
 }
 
+// Each step opens a real screen, spotlights one thing, and explains it in a sentence or two.
+// Steps whose target isn't on screen for this person (no frames, no friends...) are skipped.
+function tourPickFrame() {
+  const editable = state.frames.filter((f) => f.user_role !== "viewer");
+  const pool = editable.length ? editable : state.frames;
+  return pool.find((f) => f.photo_count > 0) || pool[0] || null;
+}
+
 function buildTourSteps() {
-  const lbl = sensLabel();
+  const frame = tourPickFrame();
+  const social = isSocialEnabled();
+  const toHome = async () => {
+    if (state.activeView !== "home") openHomeView(true);
+  };
+  const toFrame = async () => {
+    if (frame && (state.activeView !== "frame" || state.activeFrameId !== frame.id)) await openFrameView(frame.id);
+  };
   const steps = [
     {
       title: "Welcome to FrameHub",
-      desc: "This is where you pick the photos that show up on your e-ink picture frame. Unlike a regular screen, e-ink looks like printed ink on paper and only wakes up once in a while to check for new photos, which is why the battery lasts for months.",
-      visualHtml: `
-        <div class="tour-mock-row">
-          <div class="tour-mock-frame">
-            <div class="tour-mock-screen"><span class="tour-mock-bar">Living Room</span></div>
-            <div class="tour-mock-label"><span>Your frames</span><span>Checks daily</span></div>
-          </div>
-          <div class="tour-mock-frame">
-            <div class="tour-mock-screen alt"><span class="tour-mock-bar">"Safe travels!" — Alex</span></div>
-            <div class="tour-mock-label"><span>Notes</span><span>Shows on screen</span></div>
-          </div>
-        </div>
-      `,
-      points: [
-        ["Start on Home:", "All of your frames live in one place, so you can jump into any album with one tap."],
-        ["Works offline:", "Your frame saves photos right on the device, so it keeps rotating even if the Wi-Fi goes out."],
-      ],
-    },
-    {
-      title: "Adding & adjusting photos",
-      desc: "Tap + Upload whenever you want to put a new photo on your frame. You can adjust how it sits in the frame before sending it over.",
-      visualHtml: `
-        <div class="tour-mock-row">
-          <div class="tour-mock-frame">
-            <div class="tour-mock-screen"><span class="tour-mock-bar">Drag to reposition</span></div>
-            <div class="tour-mock-label"><span>Fill frame</span><span>Rotate 90°</span></div>
-          </div>
-          <div class="tour-mock-frame">
-            <div class="tour-mock-screen matte"></div>
-            <div class="tour-mock-label"><span>Add a border</span><span>White or black</span></div>
-          </div>
-        </div>
-      `,
-      points: [
-        ["Make any photo fit:", "Drag to crop, rotate sideways pictures, or add a white or black border so tall phone photos don't get cut off."],
-        ["Pick what shows first:", "Tap Show next on any photo and it will appear the very next time your frame wakes up."],
-      ],
+      body: "FrameHub puts your photos on e-ink picture frames. This quick tour walks you through the real app. Nothing changes while you look around.",
     },
   ];
-
-  if (isSocialEnabled()) {
+  if (frame) {
     steps.push(
       {
-        title: "Friends & notes",
-        desc: "You can connect with friends by email so you can leave short messages right on each other's frames.",
-        visualHtml: `
-          <div class="tour-privacy-matrix">
-            <div class="tour-priv-row">
-              <span class="tour-priv-who">Add someone by email</span>
-              <span class="tour-priv-tag">Invite-only</span>
-            </div>
-            <div class="tour-priv-row">
-              <span class="tour-priv-who">Leave a note on a friend's frame</span>
-              <span class="tour-priv-tag ok">Shows on screen</span>
-            </div>
-            <div class="tour-priv-row">
-              <span class="tour-priv-who">Reply to notes in the app</span>
-              <span class="tour-priv-tag">Comment thread</span>
-            </div>
-          </div>
-        `,
-        points: [
-          ["Only people you know:", "There is no public search list. You only connect with friends after both of you accept."],
-          ["Notes right on the picture:", "Short notes appear neatly on their frame, and you can reply back and forth here in the app."],
-        ],
+        go: toHome,
+        target: "#homeFramesGrid .frame-row",
+        title: "Your frames",
+        body: "Every frame you own shows up here. A green dot means it checked in recently. Tap a frame to open it.",
       },
       {
-        title: "Letting friends send a quick photo",
-        desc: "If you want, you can let friends surprise you by putting a temporary photo on your frame for 24 hours, 3 days, or a week.",
-        visualHtml: `
-          <div class="tour-privacy-matrix">
-            <div class="tour-priv-row">
-              <span class="tour-priv-who">Friend taps "Send photo" (1, 3, or 7 days)</span>
-              <span class="tour-priv-tag">Off by default</span>
-            </div>
-            <div class="tour-priv-row">
-              <span class="tour-priv-who">You approve it first (recommended)</span>
-              <span class="tour-priv-tag ok">Approve or Decline</span>
-            </div>
-            <div class="tour-priv-row">
-              <span class="tour-priv-who">Love it? Tap Keep. Otherwise it clears itself</span>
-              <span class="tour-priv-tag">Automatic</span>
-            </div>
-          </div>
-        `,
-        points: [
-          ["How to turn it on:", "Open your frame, tap Setup, and choose Friend photo drops. You can pick Require my approval or Auto-display briefly."],
-          ["They still can't see your album:", "Sending you a photo never lets a friend look through the other photos on your frame."],
-        ],
-      }
+        go: toFrame,
+        target: "#frameStatus",
+        title: "What's on the frame now",
+        body: "This shows the photo on the frame right now. E-ink frames sleep most of the day and wake up to fetch new photos. That's why the battery lasts for months.",
+      },
+      {
+        go: toFrame,
+        target: ["#mobileUploadBtn", "#openUploadBtn"],
+        title: "Add photos",
+        body: "Tap Upload to add photos to this frame. You can crop, rotate, or add a border before it's sent.",
+      },
+      {
+        go: toFrame,
+        target: "#photoGrid .photo-card",
+        title: "Your album",
+        body: "The frame rotates through every photo here. Want one up sooner? Tap Show next and it appears at the next check-in.",
+      },
+      {
+        go: toFrame,
+        target: "#openNotesBtn",
+        title: "Notes",
+        body: "Leave a short message that shows up right on the frame's screen. Friends can leave notes too.",
+      },
+      {
+        go: toFrame,
+        target: "#openSettingsBtn",
+        title: "Setup",
+        body: "Wi-Fi, who can see this frame, and whether friends can send photos. Friends' photos wait for your OK unless you choose to always allow them.",
+      },
+    );
+  } else {
+    steps.push({
+      go: toHome,
+      target: ["#homeAddFrameBtn", "#homeEmptyActionBtn"],
+      title: "Add your frame",
+      body: "Got a frame? Tap here and type the 6-letter code from its screen or box. No frame yet? No problem. You can still enjoy your friends' frames.",
+    });
+  }
+  if (social) {
+    steps.push(
+      {
+        go: toHome,
+        target: "#homeFriendsGrid .friend-frame-card",
+        title: "Friends' frames",
+        body: "These are your friends' frames. Leave a note or send a photo. They approve it before it shows, and you never see their album.",
+      },
+      {
+        go: toHome,
+        target: ["#homeManageFriendsBtn", "#homeSeeCircleBtn"],
+        title: "Find your people",
+        body: "See everyone in your circle and add them as friends. Only people in your circle can find you.",
+      },
     );
   }
-
-  steps.push(
-    {
-      title: "Your privacy & who sees what",
-      desc: "Your frame is completely private unless you decide to share it. You are always in charge of who can open your album and what shows up on the physical screen.",
-      visualHtml: `
-        <div class="tour-privacy-matrix">
-          <div class="tour-priv-row">
-            <span class="tour-priv-who">Your frame's photos</span>
-            <span class="tour-priv-tag locked">Only you + people you add</span>
-          </div>
-          <div class="tour-priv-row">
-            <span class="tour-priv-who">Regular friends</span>
-            <span class="tour-priv-tag">Can't browse your photos</span>
-          </div>
-          <div class="tour-priv-row">
-            <span class="tour-priv-who">Shared viewers &amp; ${lbl} photos</span>
-            <span class="tour-priv-tag">Hidden unless you allow it</span>
-          </div>
-          <div class="tour-priv-row">
-            <span class="tour-priv-who">Company coming over?</span>
-            <span class="tour-priv-tag ok">1-tap Guest Mode</span>
-          </div>
-        </div>
-      `,
-      points: [
-        ["You control sharing:", `In Setup, you can share a frame with a friend so they can browse or upload. Even then, any photo you mark ${lbl} stays completely hidden from them unless you switch it on for that specific person.`],
-        ["Even the host can't snoop:", "Once you claim a frame, nobody else, not even the person running the server, can open your photos."],
-        ["Hide photos when guests visit:", `Mark individual photos ${lbl} and tap Guest Mode at the top of your frame to temporarily keep them off the screen without deleting them.`],
-      ],
-    },
-    {
-      title: "You're all set!",
-      desc: "That's the whole app. If you ever want a quick refresher later, you can open this guide again anytime.",
-      visualHtml: `
-        <div class="tour-privacy-matrix">
-          <div class="tour-priv-row">
-            <span class="tour-priv-who">Have a 6-letter claim code for your frame?</span>
-            <span class="tour-priv-tag ok">Tap Adopt frame</span>
-          </div>
-          <div class="tour-priv-row">
-            <span class="tour-priv-who">Ready to add pictures?</span>
-            <span class="tour-priv-tag">Tap + Upload</span>
-          </div>
-          <div class="tour-priv-row">
-            <span class="tour-priv-who">Want to see this guide again later?</span>
-            <span class="tour-priv-tag">Menu → App Guide</span>
-          </div>
-        </div>
-      `,
-      points: [
-        ["Save to your phone's home screen:", "Install FrameHub like an app so you can send photos straight from your camera roll's Share menu."],
-        ["Find this anytime:", "Tap App Guide at the bottom of the menu or Replay tour inside Frame Setup."],
-      ],
-      isFinal: true,
-    }
-  );
+  steps.push({
+    go: toHome,
+    target: ["#mobileMenuBtn", "#replayTourSidebarBtn"],
+    title: "That's it!",
+    body: "Want a refresher later? Open the menu and tap App Guide to replay this tour.",
+    isFinal: true,
+  });
   return steps;
+}
+
+function tourTargetVisible(el) {
+  if (!el || !el.isConnected) return false;
+  const r = el.getBoundingClientRect();
+  if (r.width < 2 || r.height < 2) return false;
+  const cs = getComputedStyle(el);
+  return cs.visibility !== "hidden" && cs.display !== "none" && !el.closest(".hidden");
+}
+
+function tourFindTarget(sel) {
+  for (const s of [].concat(sel || [])) {
+    for (const el of $$(s)) if (tourTargetVisible(el)) return el;
+  }
+  return null;
+}
+
+async function tourWaitForTarget(sel, ms = 2500) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const el = tourFindTarget(sel);
+    if (el || Date.now() > end) return el;
+    await new Promise((r) => setTimeout(r, 80));
+  }
 }
 
 function openGuidedTour(startIdx = 0) {
   closeMobileSidebar();
+  ["uploadModal", "lightboxModal", "settingsDrawer", "notesDrawer", "friendsModal", "adoptModal"].forEach((id) => $(`#${id}`)?.classList.add("hidden"));
   tour.steps = buildTourSteps();
   tour.idx = Math.max(0, Math.min(startIdx, tour.steps.length - 1));
-  renderTourStep();
+  tour.started = { view: state.activeView, frameId: state.activeFrameId };
+  tour.seq = 0;
   $("#tourModal").classList.remove("hidden");
+  document.body.classList.add("touring");
+  showTourStep(1);
   diaryTrackScreenChange();
 }
 
-function renderTourStep() {
-  const step = tour.steps[tour.idx];
-  if (!step) return;
-  const total = tour.steps.length;
-  $("#tourStepLabel").textContent = `Step ${tour.idx + 1} of ${total}`;
-  $("#tourProgressFill").style.width = `${Math.round(((tour.idx + 1) / total) * 100)}%`;
-  $("#tourVisual").innerHTML = step.visualHtml;
-  $("#tourTitle").textContent = step.title;
-  $("#tourDesc").textContent = step.desc;
-
-  const pts = $("#tourPoints");
-  pts.textContent = "";
-  for (const [lead, text] of step.points || []) {
-    const row = document.createElement("div");
-    row.className = "tour-point";
-    const dot = document.createElement("span");
-    dot.className = "tour-point-dot";
-    const body = document.createElement("div");
-    const strong = document.createElement("strong");
-    strong.textContent = `${lead} `;
-    body.append(strong, document.createTextNode(text));
-    row.append(dot, body);
-    pts.appendChild(row);
-  }
-
-  $("#tourBackBtn").classList.toggle("hidden", tour.idx === 0);
-  $("#tourSkipBtn").classList.toggle("hidden", Boolean(step.isFinal));
-
-  const nextBtn = $("#tourNextBtn");
-  if (step.isFinal) {
-    if (state.frames.length === 0) {
-      nextBtn.textContent = "Adopt my frame";
-    } else {
-      nextBtn.textContent = "Finish tour";
+async function showTourStep(dir) {
+  const seq = ++tour.seq;
+  const card = $("#coachCard");
+  card.classList.add("is-moving");
+  for (;;) {
+    const step = tour.steps[tour.idx];
+    if (!step) return;
+    if (step.go) {
+      try {
+        await step.go();
+      } catch (_) {}
     }
-  } else {
-    nextBtn.textContent = "Next";
+    if (seq !== tour.seq) return;
+    tour.el = step.target ? await tourWaitForTarget(step.target) : null;
+    if (seq !== tour.seq) return;
+    if (!step.target || tour.el) break;
+    // Not on screen for this person: skip it in the direction they're going.
+    const next = tour.idx + (dir < 0 ? -1 : 1);
+    if (next < 0 || next >= tour.steps.length) break;
+    tour.idx = next;
+  }
+  if (tour.el) tour.el.scrollIntoView({ block: "center", inline: "nearest" });
+  renderTourCard();
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  if (seq !== tour.seq) return;
+  placeTour();
+  card.classList.remove("is-moving");
+  card.focus({ preventScroll: true });
+}
+
+function renderTourCard() {
+  const step = tour.steps[tour.idx];
+  const total = tour.steps.length;
+  $("#coachStep").textContent = `${tour.idx + 1} of ${total}`;
+  $("#coachTitle").textContent = step.title;
+  $("#coachBody").textContent = step.body;
+  const dots = $("#coachDots");
+  dots.textContent = "";
+  for (let i = 0; i < total; i++) {
+    const d = document.createElement("span");
+    if (i === tour.idx) d.className = "on";
+    dots.appendChild(d);
+  }
+  $("#coachBackBtn").classList.toggle("hidden", tour.idx === 0);
+  $("#coachNextBtn").textContent = step.isFinal
+    ? state.frames.length === 0 && canAdoptFrames() ? "Add my frame" : "Done"
+    : tour.idx === 0 ? "Show me around" : "Next";
+  $("#tourModal").classList.toggle("no-target", !tour.el);
+}
+
+function canAdoptFrames() {
+  return Boolean($("#adoptModal"));
+}
+
+// Spotlight hugs the target; the card sits beside it (desktop) or at the top/bottom edge (phone).
+function placeTour() {
+  const spot = $("#coachSpot");
+  const card = $("#coachCard");
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const phone = vw <= 640;
+  card.style.left = card.style.top = card.style.right = card.style.bottom = "";
+  card.classList.toggle("phone", phone);
+  card.classList.remove("at-top");
+  if (!tour.el || !tour.el.isConnected) {
+    spot.style.cssText = "";
+    return;
+  }
+  const r = tour.el.getBoundingClientRect();
+  const pad = 6;
+  const radius = Math.min(16, parseFloat(getComputedStyle(tour.el).borderRadius) + pad || 12);
+  Object.assign(spot.style, {
+    left: `${r.left - pad}px`,
+    top: `${r.top - pad}px`,
+    width: `${r.width + pad * 2}px`,
+    height: `${r.height + pad * 2}px`,
+    borderRadius: `${radius}px`,
+  });
+  const ch = card.offsetHeight;
+  const cw = card.offsetWidth;
+  const gap = 14;
+  if (phone) {
+    // Keep the card on the opposite half from the target.
+    const targetMid = r.top + r.height / 2;
+    if (targetMid > vh / 2) card.classList.add("at-top");
+    return;
+  }
+  let top;
+  if (r.bottom + gap + ch <= vh - 12) top = r.bottom + gap;
+  else if (r.top - gap - ch >= 12) top = r.top - gap - ch;
+  else top = Math.max(12, Math.min(vh - ch - 12, r.top));
+  let left = r.left + r.width / 2 - cw / 2;
+  // Beside the target when it is tall and there's room on the right.
+  if (top === Math.max(12, Math.min(vh - ch - 12, r.top)) && r.right + gap + cw <= vw - 12) left = r.right + gap;
+  left = Math.max(12, Math.min(vw - cw - 12, left));
+  card.style.left = `${left}px`;
+  card.style.top = `${top}px`;
+}
+
+let tourPlaceRaf = 0;
+function schedulePlaceTour() {
+  if ($("#tourModal")?.classList.contains("hidden")) return;
+  cancelAnimationFrame(tourPlaceRaf);
+  tourPlaceRaf = requestAnimationFrame(placeTour);
+}
+window.addEventListener("resize", schedulePlaceTour);
+window.addEventListener("scroll", schedulePlaceTour, true);
+
+async function endTour({ completed = true, thenAdopt = false } = {}) {
+  tour.seq++;
+  $("#tourModal").classList.add("hidden");
+  document.body.classList.remove("touring");
+  tour.el = null;
+  if (completed) await markTourCompleted(false);
+  // Put them back where they started.
+  const st = tour.started || {};
+  if (st.view === "frame" && st.frameId && state.frames.some((f) => f.id === st.frameId)) {
+    if (state.activeView !== "frame" || state.activeFrameId !== st.frameId) await openFrameView(st.frameId);
+  } else if (state.activeView !== "home") {
+    openHomeView(true);
+  }
+  if (thenAdopt) {
+    $("#adoptModal")?.classList.remove("hidden");
+    setTimeout(() => $("#adoptCodeInput")?.focus(), 60);
   }
 }
 
@@ -6159,20 +6217,29 @@ async function advanceTour(delta) {
   const next = tour.idx + delta;
   if (next < 0) return;
   if (next >= tour.steps.length) {
-    await markTourCompleted(false);
-    closeModal("tourModal");
-    if (state.frames.length === 0) {
-      $("#adoptModal")?.classList.remove("hidden");
-      setTimeout(() => $("#adoptCodeInput")?.focus(), 60);
-    } else {
-      toast("Tour complete — replay anytime from App Guide or Setup");
-    }
+    const adopt = state.frames.length === 0 && canAdoptFrames();
+    await endTour({ completed: true, thenAdopt: adopt });
+    if (!adopt) toast("Tour done. Replay it anytime from App Guide in the menu.");
     return;
   }
   tour.idx = next;
-  renderTourStep();
-  const body = $("#tourModal .tour-body");
-  if (body) body.scrollTop = 0;
+  showTourStep(delta);
+}
+
+// Keep keyboard focus inside the tour card while it's open.
+function trapTourFocus(e) {
+  if (e.key !== "Tab") return;
+  const items = $$("#coachCard button").filter((b) => !b.classList.contains("hidden"));
+  if (!items.length) return;
+  const first = items[0];
+  const last = items[items.length - 1];
+  if (e.shiftKey && (document.activeElement === first || document.activeElement === $("#coachCard"))) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
 }
 
 bindEvents();

@@ -4047,253 +4047,6 @@ body.diary-active .admin-body {
   gap: 12px;
 }
 
-.tour-card {
-  width: min(540px, 94vw);
-  max-height: 90dvh;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  border-radius: 20px;
-}
-
-.tour-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 16px 20px 12px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-surface);
-}
-
-.tour-progress-meta {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex: 1;
-  min-width: 0;
-}
-
-.tour-step-pill {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--ink-muted);
-  white-space: nowrap;
-}
-
-.tour-progress-track {
-  flex: 1;
-  height: 5px;
-  border-radius: 999px;
-  background: var(--bg-subtle);
-  overflow: hidden;
-}
-
-.tour-progress-fill {
-  height: 100%;
-  border-radius: 999px;
-  background: var(--ink);
-  transition: width 0.22s ease;
-}
-
-.tour-body {
-  padding: 20px 22px 16px;
-  overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
-  flex: 1 1 auto;
-}
-
-.tour-visual {
-  background: linear-gradient(180deg, #faf8f3 0%, #f4f1e8 100%);
-  border: 1px solid #e6dfd1;
-  border-radius: 14px;
-  padding: 16px;
-  margin-bottom: 16px;
-}
-
-.tour-title {
-  margin: 0 0 6px;
-  font-family: var(--font-sans);
-  font-size: 22px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  line-height: 1.15;
-  color: var(--ink);
-}
-
-.tour-desc {
-  margin: 0 0 14px;
-  font-size: 13.5px;
-  line-height: 1.55;
-  color: var(--ink-muted);
-}
-
-.tour-points {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.tour-point {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  font-size: 13px;
-  line-height: 1.45;
-  color: var(--ink);
-  background: var(--bg-rail);
-  border: 1px solid var(--border);
-  border-radius: 11px;
-  padding: 9px 12px;
-}
-
-.tour-point-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--brass);
-  flex-shrink: 0;
-  margin-top: 6px;
-}
-
-.tour-point strong {
-  color: var(--ink);
-}
-
-/* Visual Mini-Illustrations inside the Guided Tour */
-.tour-mock-row {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.tour-mock-frame {
-  background: #fff;
-  border: 2px solid #2b2926;
-  border-radius: 10px;
-  padding: 8px;
-  box-shadow: 0 4px 12px rgba(17, 24, 39, 0.08);
-}
-
-.tour-mock-screen {
-  aspect-ratio: 5 / 3;
-  border-radius: 6px;
-  background: linear-gradient(135deg, #283645 0%, #5b7268 55%, #d6b66f 100%);
-  position: relative;
-  overflow: hidden;
-  display: flex;
-  align-items: flex-end;
-  padding: 6px;
-}
-
-.tour-mock-screen.alt {
-  background: linear-gradient(135deg, #d8c6a6 0%, #9b5245 55%, #2b3a4a 100%);
-}
-
-.tour-mock-screen.matte {
-  background: #f2f0ea;
-  justify-content: center;
-  align-items: center;
-  padding: 5px;
-}
-
-.tour-mock-screen.matte::before {
-  content: "";
-  width: 56%;
-  height: 100%;
-  border-radius: 3px;
-  background: linear-gradient(135deg, #3b5870 0%, #b57b42 100%);
-}
-
-.tour-mock-bar {
-  font-size: 9.5px;
-  font-weight: 600;
-  background: rgba(255, 255, 255, 0.92);
-  color: #111827;
-  padding: 2px 6px;
-  border-radius: 4px;
-  max-width: 100%;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.tour-mock-label {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--ink);
-  margin-top: 6px;
-  display: flex;
-  justify-content: space-between;
-  gap: 4px;
-}
-
-.tour-mock-label span:last-child {
-  color: var(--ink-muted);
-  font-weight: 500;
-}
-
-.tour-privacy-matrix {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
-.tour-priv-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  background: #fff;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 8px 11px;
-  font-size: 12px;
-}
-
-.tour-priv-who {
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.tour-priv-tag {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--bg-subtle);
-  color: var(--ink);
-  white-space: nowrap;
-}
-
-.tour-priv-tag.ok {
-  background: var(--ok-bg);
-  color: var(--ok);
-}
-
-.tour-priv-tag.locked {
-  background: #111827;
-  color: #fff;
-}
-
-.tour-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 13px 20px;
-  border-top: 1px solid var(--border);
-  background: var(--bg-surface);
-}
-
-.tour-footer-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-left: auto;
-}
-
 @media (max-width: 640px) {
   .getting-started-card {
     flex-direction: column;
@@ -4314,34 +4067,6 @@ body.diary-active .admin-body {
   .settings-guide-row {
     flex-direction: column;
     align-items: flex-start;
-  }
-
-  #tourModal.modal-backdrop {
-    align-items: flex-end;
-    padding: 0;
-  }
-
-  .tour-card {
-    width: 100%;
-    max-width: 100%;
-    max-height: 92dvh;
-    border-radius: 20px 20px 0 0;
-  }
-
-  .tour-top {
-    padding: 14px 16px 10px;
-  }
-
-  .tour-body {
-    padding: 16px 16px 14px;
-  }
-
-  .tour-title {
-    font-size: 24px;
-  }
-
-  .tour-footer {
-    padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px));
   }
 }
 
@@ -4831,5 +4556,169 @@ input.has-saved::placeholder { color: var(--ok); opacity: 0.85; }
   .pending-drop-trust:hover {
     color: var(--ink);
     text-decoration-color: currentColor;
+  }
+}
+
+/* ---------- Guided tour (coach marks over the real app) ---------- */
+.coach {
+  position: fixed;
+  inset: 0;
+  z-index: 300;
+}
+
+.coach-blocker {
+  position: absolute;
+  inset: 0;
+  background: transparent;
+}
+
+.coach.no-target .coach-blocker {
+  background: rgba(15, 17, 21, 0.58);
+}
+
+.coach-spot {
+  position: fixed;
+  border-radius: 12px;
+  box-shadow: 0 0 0 200vmax rgba(15, 17, 21, 0.58), 0 0 0 2px rgba(255, 255, 255, 0.9);
+  pointer-events: none;
+  transition: left 0.28s ease, top 0.28s ease, width 0.28s ease, height 0.28s ease;
+}
+
+.coach.no-target .coach-spot {
+  display: none;
+}
+
+.coach-card {
+  position: fixed;
+  width: min(340px, calc(100vw - 24px));
+  background: var(--bg-surface);
+  color: var(--ink);
+  border-radius: 16px;
+  box-shadow: 0 18px 50px rgba(15, 17, 21, 0.28);
+  padding: 16px 16px 14px;
+  outline: none;
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.coach.no-target .coach-card {
+  left: 50% !important;
+  top: 50% !important;
+  transform: translate(-50%, -50%);
+}
+
+.coach-card.is-moving {
+  opacity: 0;
+}
+
+.coach-card.phone {
+  left: 12px;
+  right: 12px;
+  width: auto;
+  bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+}
+
+.coach-card.phone.at-top {
+  bottom: auto;
+  top: calc(12px + env(safe-area-inset-top, 0px));
+}
+
+.coach.no-target .coach-card.phone {
+  right: auto;
+  bottom: auto;
+  width: calc(100vw - 24px);
+}
+
+.coach-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.coach-step {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--brass);
+  text-transform: uppercase;
+}
+
+.coach-x {
+  border: 0;
+  background: none;
+  color: var(--ink-muted);
+  font-size: 14px;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.coach-x:focus-visible {
+  outline: 2px solid var(--brass);
+}
+
+.coach-title {
+  margin: 0 0 6px;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+.coach-body {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: #374151;
+}
+
+.coach-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.coach-dots {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.coach-dots span {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+.coach-dots span.on {
+  width: 16px;
+  background: var(--ink);
+}
+
+.coach-btns {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+body.touring .diary-fab-wrap,
+body.touring .toast-stack {
+  visibility: hidden;
+}
+
+@media (hover: hover) {
+  .coach-x:hover {
+    background: var(--bg-subtle);
+    color: var(--ink);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .coach-spot,
+  .coach-card {
+    transition: none;
   }
 }
