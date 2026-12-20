@@ -1671,7 +1671,8 @@ html, body {
     gap: 8px;
     min-width: 0;
     flex: 1;
-    justify-content: center;
+    justify-content: flex-start;
+    margin-left: 2px;
   }
 
   .mobile-brand-icon {
