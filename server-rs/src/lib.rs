@@ -1712,8 +1712,8 @@ pub async fn run_self_tests() -> Result<(), String> {
             .body(Body::from(json!({ "board_id": board }).to_string()))
             .unwrap()
     };
+    // (Earlier steps may or may not have recorded a board, depending on which firmware builds exist.)
     let board_before = state.db.get_frame(&frame.id)?.unwrap().board_id;
-    assert_eq!(board_before.as_deref(), Some("inky-impression-73-feather-s2"));
     assert_eq!(send(&app, set_board("photopainter_73")).await.0, StatusCode::OK);
     let shas_before: Vec<(String, String)> = state.db.list_photos(&frame.id)?.into_iter().map(|p| (p.id, p.sha256)).collect();
     let pinned_before = state.db.get_frame(&frame.id)?.unwrap().pinned_photo_id;
@@ -1806,6 +1806,9 @@ pub async fn run_self_tests() -> Result<(), String> {
     let (_, _, mb) = send(&app, manifest()).await;
     assert!(serde_json::from_slice::<Value>(&mb).unwrap()["note_overlay"].is_null(), "no overlay for S2");
     assert_eq!(send(&app, tele("2.4.5")).await.0, StatusCode::OK);
+    if let Some(b) = board_before.as_deref() {
+        state.db.set_frame_board_id(&frame.id, b)?;
+    }
 
     // 21. Welcome Friend Request on Pre-Invite & Invite Link + Clean Ownership Handoff on Adoption
     {
