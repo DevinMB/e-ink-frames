@@ -2260,8 +2260,12 @@ pub async fn api_list_frame_notes(
     if state.db.get_frame(&frame_id).map_err(db_err)?.is_none() {
         return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
     }
-    auth::require_social_or_frame_access(&user, &frame_id, &state.db).map_err(from_auth_err)?;
-    let notes = state.db.list_frame_notes(&frame_id).map_err(db_err)?;
+    let role = auth::require_social_or_frame_access(&user, &frame_id, &state.db).map_err(from_auth_err)?;
+    let notes = if role == "friend" {
+        state.db.list_frame_notes_for_friend(&frame_id, &user.id).map_err(db_err)?
+    } else {
+        state.db.list_frame_notes(&frame_id).map_err(db_err)?
+    };
     Ok(Json(json!({ "notes": notes })))
 }
 
@@ -2420,7 +2424,11 @@ pub async fn api_add_note_comment(
         .get_frame_note(&note_id)
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Note not found"))?;
-    auth::require_social_or_frame_access(&user, &note.frame_id, &state.db).map_err(from_auth_err)?;
+    let role = auth::require_social_or_frame_access(&user, &note.frame_id, &state.db).map_err(from_auth_err)?;
+    // A friend can't reply to (and so confirm the existence of) a note they can't see.
+    if role == "friend" && !state.db.note_visible_to_friend(&note, &user.id) {
+        return Err(err(StatusCode::NOT_FOUND, "Note not found"));
+    }
     if body.body.trim().is_empty() || body.body.chars().count() > 280 {
         return Err(err(StatusCode::BAD_REQUEST, "Comment must be 1..280 characters"));
     }
