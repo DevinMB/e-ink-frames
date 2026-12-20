@@ -21,7 +21,6 @@
   --shadow-md: 0 12px 32px rgba(17, 24, 39, 0.08);
   --shadow-lg: 0 24px 64px rgba(17, 24, 39, 0.16);
   --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-serif: "Instrument Serif", Georgia, serif;
 }
 
 * {
@@ -226,41 +225,6 @@ html, body {
   color: #fff;
 }
 
-.storage-card {
-  background: var(--bg-paper);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 12px;
-}
-
-.storage-row {
-  display: flex;
-  justify-content: space-between;
-  font-size: 12px;
-  font-weight: 600;
-  margin-bottom: 8px;
-}
-
-.storage-bar {
-  height: 6px;
-  background: var(--border);
-  border-radius: 999px;
-  overflow: hidden;
-}
-
-.storage-fill {
-  height: 100%;
-  background: linear-gradient(90deg, var(--brass), #c99642);
-  border-radius: 999px;
-  transition: width 0.25s ease;
-}
-
-.storage-hint {
-  font-size: 11px;
-  color: var(--ink-muted);
-  margin: 7px 0 0;
-}
-
 /* ---------- Buttons ---------- */
 .btn-primary-pill {
   display: inline-flex;
@@ -432,12 +396,12 @@ html, body {
 }
 
 .stage-title {
-  font-family: var(--font-serif);
-  font-size: clamp(32px, 4vw, 44px);
-  font-weight: 400;
-  line-height: 1.05;
+  font-family: var(--font-sans);
+  font-size: clamp(26px, 3.2vw, 34px);
+  font-weight: 700;
+  line-height: 1.1;
   margin: 0;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.025em;
   cursor: pointer;
 }
 
@@ -475,8 +439,10 @@ html, body {
 }
 
 .inline-rename-form input {
-  font-family: var(--font-serif);
-  font-size: clamp(26px, 3.5vw, 36px);
+  font-family: var(--font-sans);
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  font-size: clamp(22px, 3vw, 30px);
   line-height: 1.1;
   padding: 4px 12px;
   border: 1.5px solid var(--brass);
@@ -622,9 +588,10 @@ html, body {
 }
 
 .empty-heading {
-  font-family: var(--font-serif);
-  font-size: 32px;
-  font-weight: 400;
+  font-family: var(--font-sans);
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
   margin: 0 0 10px;
 }
 
@@ -4050,9 +4017,10 @@ body.diary-active .admin-body {
 
 .gs-title {
   margin: 0;
-  font-family: var(--font-serif);
-  font-size: 23px;
-  font-weight: 400;
+  font-family: var(--font-sans);
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
   line-height: 1.15;
   color: var(--ink);
 }
@@ -4145,9 +4113,10 @@ body.diary-active .admin-body {
 
 .tour-title {
   margin: 0 0 6px;
-  font-family: var(--font-serif);
-  font-size: 27px;
-  font-weight: 400;
+  font-family: var(--font-sans);
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
   line-height: 1.15;
   color: var(--ink);
 }

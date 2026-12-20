@@ -366,9 +366,8 @@ function openHomeView(skipRefresh = false) {
   $("#homeView").classList.remove("hidden");
   $("#frameView").classList.add("hidden");
   $("#mobileFrameTitle").textContent = "FrameHub";
-  const canUp = hasAnyEditableFrame();
-  $("#openUploadBtn").classList.toggle("hidden", !canUp);
-  $("#mobileUploadBtn").classList.toggle("hidden", !canUp);
+  $("#openUploadBtn").classList.add("hidden");
+  $("#mobileUploadBtn").classList.add("hidden");
   renderSidebar();
   renderHomeView();
   diaryTrackScreenChange();
@@ -818,18 +817,6 @@ function renderSidebar() {
     nav.appendChild(btn);
   }
 
-  const cur = activeFrame();
-  if (cur) {
-    const used = cur.total_gz_bytes || 0;
-    const budget = cur.flash_budget_bytes || 11_500_000;
-    const pct = Math.min(100, Math.round((used / budget) * 100));
-    $("#sidebarFlashText").textContent = `${pct}%`;
-    $("#sidebarFlashFill").style.width = `${pct}%`;
-    const over = used > budget;
-    $("#sidebarFlashHint").textContent = over
-      ? `${fmtBytes(used)} in album · frame caches newest ${fmtBytes(budget)} (${cur.board_name || "board"})`
-      : `${fmtBytes(used)} of ${fmtBytes(budget)} used (${cur.photo_count || 0} photos · ${cur.board_name || "board"})`;
-  }
 }
 
 function renderEmptyApp() {
@@ -971,7 +958,9 @@ function renderFrameStatus(frame, approvedPhotos) {
     const freeKb = Math.max(0, frame.storage_total_kb - (frame.storage_used_kb || 0));
     const room = Math.floor(freeKb / EINK_BIN_KB);
     const where = frame.storage_kind === "sdcard" ? "SD card" : "built-in memory";
-    parts.push({ t: `Room for ${room.toLocaleString()} more photos (${where})` });
+    parts.push(room < 10
+      ? { warn: true, t: room === 0 ? `Frame storage is full (${where}): older photos rotate out` : `Almost full: room for ${room} more photos (${where})` }
+      : { t: `Room for ${room.toLocaleString()} more photos (${where})` });
   }
   if (frame.firmware_version) {
     const latest = frame.latest_firmware_version;
