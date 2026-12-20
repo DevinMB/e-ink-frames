@@ -247,3 +247,64 @@ pub async fn security_middleware(
     }
     resp
 }
+
+/// Headers that mean the request came through Cloudflare or another proxy rather than
+/// straight from a device on the home network.
+const PROXY_HEADERS: [&str; 6] = ["cf-connecting-ip", "cf-ray", "cf-visitor", "x-forwarded-for", "x-real-ip", "forwarded"];
+
+/// True for private, loopback, and link-local addresses (IPv4, IPv6, and IPv4-mapped IPv6).
+pub fn is_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local(),
+        std::net::IpAddr::V6(v) => {
+            if let Some(m) = v.to_ipv4_mapped() {
+                return m.is_private() || m.is_loopback() || m.is_link_local();
+            }
+            let first = v.segments()[0];
+            v.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// A direct connection from the home network: the TCP peer (not a header) is a private
+/// address, and nothing says it was relayed through the Cloudflare tunnel or a proxy.
+/// The tunnel itself connects from a private Docker address, which is why the header
+/// check matters. Set PASSWORD_LOGIN_ANYWHERE=1 to turn this restriction off.
+pub fn is_home_network(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> bool {
+    if std::env::var("PASSWORD_LOGIN_ANYWHERE").map(|v| v == "1").unwrap_or(false) {
+        return true;
+    }
+    if PROXY_HEADERS.iter().any(|h| headers.contains_key(*h)) {
+        return false;
+    }
+    peer.map(|p| is_private_ip(p.ip())).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod home_network_tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use std::net::SocketAddr;
+
+    fn peer(s: &str) -> Option<SocketAddr> {
+        Some(s.parse().unwrap())
+    }
+
+    #[test]
+    fn only_direct_private_connections_count() {
+        let none = HeaderMap::new();
+        assert!(is_home_network(&none, peer("10.0.0.20:5000")));
+        assert!(is_home_network(&none, peer("172.20.0.5:5000")));
+        assert!(is_home_network(&none, peer("127.0.0.1:5000")));
+        assert!(is_home_network(&none, peer("[fd00::12]:5000")));
+        assert!(is_home_network(&none, peer("[::ffff:10.0.0.9]:5000")));
+        assert!(!is_home_network(&none, peer("203.0.113.9:5000")), "public address");
+        assert!(!is_home_network(&none, peer("[2001:db8::1]:5000")), "public IPv6");
+        assert!(!is_home_network(&none, None), "unknown peer");
+        for h in PROXY_HEADERS {
+            let mut hm = HeaderMap::new();
+            hm.insert(h, HeaderValue::from_static("203.0.113.9"));
+            assert!(!is_home_network(&hm, peer("172.20.0.5:5000")), "relayed via {h}");
+        }
+    }
+}

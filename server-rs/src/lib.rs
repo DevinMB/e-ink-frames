@@ -293,19 +293,41 @@ pub async fn run_self_tests() -> Result<(), String> {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN, "Sec-Fetch-Site cross-site must be rejected");
 
-    // 3. Login with valid password -> HttpOnly session cookie
-    let (st, hdrs, _) = send(
-        &app,
-        Request::builder()
+    // 3a. The admin password only works from the home network.
+    let login = |peer: Option<&str>, via_tunnel: bool| {
+        let mut b = Request::builder()
             .method(Method::POST)
             .uri("/api/auth/login")
             .header(header::HOST, "frames.example.com")
             .header(header::ORIGIN, "https://frames.example.com")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(r#"{"password":"SuperSecretAdmin!99"}"#))
-            .unwrap(),
-    )
-    .await;
+            .header(header::CONTENT_TYPE, "application/json");
+        if via_tunnel {
+            b = b.header("cf-connecting-ip", "203.0.113.50");
+        }
+        if let Some(p) = peer {
+            b = b.extension(axum::extract::ConnectInfo(p.parse::<std::net::SocketAddr>().unwrap()));
+        }
+        b.body(Body::from(r#"{"password":"SuperSecretAdmin!99"}"#)).unwrap()
+    };
+    assert_eq!(send(&app, login(Some("203.0.113.9:40000"), false)).await.0, StatusCode::FORBIDDEN, "public internet");
+    assert_eq!(send(&app, login(Some("172.20.0.5:40000"), true)).await.0, StatusCode::FORBIDDEN, "through the Cloudflare tunnel");
+    assert_eq!(send(&app, login(None, false)).await.0, StatusCode::FORBIDDEN, "unknown peer");
+    let status_for = |peer: &str, via_tunnel: bool| {
+        let mut b = Request::builder().uri("/api/auth/status");
+        if via_tunnel {
+            b = b.header("cf-connecting-ip", "203.0.113.50");
+        }
+        b.extension(axum::extract::ConnectInfo(peer.parse::<std::net::SocketAddr>().unwrap()))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (_, _, sb) = send(&app, status_for("172.20.0.5:40000", true)).await;
+    assert_eq!(serde_json::from_slice::<Value>(&sb).unwrap()["password_enabled"], false, "public sign-in hides the password");
+    let (_, _, sb) = send(&app, status_for("10.0.0.20:40000", false)).await;
+    assert_eq!(serde_json::from_slice::<Value>(&sb).unwrap()["password_enabled"], true, "home network offers it");
+
+    // 3b. Login with valid password from the home network -> HttpOnly session cookie
+    let (st, hdrs, _) = send(&app, login(Some("10.0.0.20:40000"), false)).await;
     assert_eq!(st, StatusCode::OK);
     let admin_cookie = hdrs
         .get(header::SET_COOKIE)

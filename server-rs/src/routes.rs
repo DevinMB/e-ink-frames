@@ -480,12 +480,15 @@ pub fn site_credit() -> Value {
 pub async fn auth_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
 ) -> Json<Value> {
     let user = auth::resolve_user(&headers, &state.cfg, &state.db);
+    let home = security::is_home_network(&headers, peer.map(|c| c.0));
     Json(json!({
         "auth_required": state.cfg.auth_required(),
         "google_enabled": state.cfg.google_enabled(),
-        "password_enabled": !state.cfg.admin_password().is_empty(),
+        // The admin password only works from the home network, so only offer it there.
+        "password_enabled": !state.cfg.admin_password().is_empty() && home,
         "authenticated": user.is_some(),
         "user": user,
         "credit": site_credit(),
@@ -686,9 +689,16 @@ pub struct LoginIn {
 pub async fn auth_login(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     Json(body): Json<LoginIn>,
 ) -> Result<Response, ApiError> {
     let expected = state.cfg.admin_password();
+    if !expected.is_empty() && !security::is_home_network(&headers, peer.map(|c| c.0)) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "The admin password only works on the home network. Use Continue with Google.",
+        ));
+    }
     if expected.is_empty() {
         if state.cfg.google_enabled() {
             return Err(err(
