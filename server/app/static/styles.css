@@ -5892,3 +5892,26 @@ button.pa-row {
 .pending-drop-thumb.is-shielded img { filter: blur(14px) saturate(0.6); transform: scale(1.1); }
 
 .obs-adoption-card .obs-golden-grid { margin-bottom: 0; }
+
+/* Battery slider in Frame setup: calm, grey, with a tick per stop. */
+.power-group { margin-top: 4px; }
+.power-group input[type="range"] {
+  -webkit-appearance: none; appearance: none; width: 100%; height: 18px; margin: 6px 0 0;
+  background: transparent; cursor: pointer;
+}
+.power-group input[type="range"]::-webkit-slider-runnable-track { height: 4px; border-radius: 999px; background: var(--border, #e5e7eb); }
+.power-group input[type="range"]::-moz-range-track { height: 4px; border-radius: 999px; background: var(--border, #e5e7eb); }
+.power-group input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none; width: 18px; height: 18px; margin-top: -7px; border-radius: 50%;
+  background: #fff; border: 2px solid var(--ink-muted, #6b7280); box-shadow: 0 1px 2px rgba(0,0,0,.12);
+}
+.power-group input[type="range"]::-moz-range-thumb {
+  width: 14px; height: 14px; border-radius: 50%; background: #fff; border: 2px solid var(--ink-muted, #6b7280);
+}
+.power-group input[type="range"]:focus-visible { outline: 2px solid var(--ink-muted, #6b7280); outline-offset: 3px; border-radius: 4px; }
+/* Ticks sit under the thumb's centre at each stop (thumb is 18px wide). */
+.power-ticks { display: flex; justify-content: space-between; padding: 0 8px; margin-top: -7px; }
+.power-ticks span { width: 2px; height: 7px; border-radius: 1px; background: #9ca3af; }
+.power-ends { display: flex; justify-content: space-between; font-size: 12px; color: var(--ink-muted); margin-top: 2px; }
+.power-says { margin: 6px 0 0; font-size: 13px; line-height: 1.45; color: var(--ink); }
+.power-note { margin: 4px 0 0; font-size: 12.5px; color: var(--ink-muted); }

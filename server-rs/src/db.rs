@@ -138,6 +138,10 @@ pub struct FrameRow {
     pub pinned_photo_id: Option<String>,
     /// When pinned_photo_id was last set, so re-pinning the same photo still counts.
     pub pinned_at: Option<String>,
+    /// Battery "anything new?" check-ins between photo changes, in minutes (0 = off).
+    pub checkin_minutes: i64,
+    /// Whether the frame said it was on USB power at its last check-in.
+    pub usb_power: Option<bool>,
     pub last_seen_at: Option<String>,
     pub battery_pct: Option<i64>,
     pub battery_mv: Option<i64>,
@@ -442,6 +446,8 @@ fn map_frame_row(row: &Row<'_>, with_stats: bool) -> rusqlite::Result<FrameRow> 
         shuffle: row.get::<_, Option<i64>>("shuffle")?.unwrap_or(1) != 0,
         pinned_photo_id: row.get("pinned_photo_id")?,
         pinned_at: row.get::<_, Option<String>>("pinned_at").ok().flatten(),
+        checkin_minutes: row.get::<_, Option<i64>>("checkin_minutes").ok().flatten().unwrap_or(0),
+        usb_power: row.get::<_, Option<i64>>("usb_power").ok().flatten().map(|v| v != 0),
         last_seen_at: row.get("last_seen_at")?,
         battery_pct: row.get("battery_pct")?,
         battery_mv: row.get("battery_mv")?,
@@ -840,6 +846,8 @@ impl Database {
             ("board_wifi_ssids", "ALTER TABLE frames ADD COLUMN board_wifi_ssids TEXT"),
             ("board_wifi_reported_at", "ALTER TABLE frames ADD COLUMN board_wifi_reported_at TEXT"),
             ("pinned_at", "ALTER TABLE frames ADD COLUMN pinned_at TEXT"),
+            ("checkin_minutes", "ALTER TABLE frames ADD COLUMN checkin_minutes INTEGER NOT NULL DEFAULT 0"),
+            ("usb_power", "ALTER TABLE frames ADD COLUMN usb_power INTEGER"),
         ];
         for (col, ddl) in migrations {
             if !frame_cols.contains(col) {
@@ -4605,7 +4613,21 @@ impl Database {
             params![frame_id, usb_power.map(|b| b as i64), wake_reason, ms(awake_ms), ms(wifi_ms), ms(refresh_ms), reset_reason],
         )
         .map_err(|e| e.to_string())?;
+        if let Some(usb) = usb_power {
+            conn.execute("UPDATE frames SET usb_power = ?1 WHERE id = ?2", params![usb as i64, frame_id])
+                .map_err(|e| e.to_string())?;
+        }
         Ok(())
+    }
+
+    /// Battery check-in interval (the app's battery slider). Only the offered steps.
+    pub fn set_frame_checkin_minutes(&self, frame_id: &str, minutes: i64) -> Result<Option<FrameRow>, String> {
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute("UPDATE frames SET checkin_minutes = ?1 WHERE id = ?2", params![minutes, frame_id])
+                .map_err(|e| e.to_string())?;
+        }
+        self.get_frame(frame_id)
     }
 
     fn battery_samples_conn(conn: &Connection, frame_id: &str, days: i64) -> Vec<crate::battery::BatSample> {

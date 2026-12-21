@@ -637,6 +637,14 @@
             </select>
           </div>
         </div>
+        <div class="form-group power-group">
+          <label for="setPower">Checking for new photos</label>
+          <input type="range" id="setPower" min="0" max="4" step="1" value="0" aria-describedby="powerSays" />
+          <div class="power-ticks" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+          <div class="power-ends" aria-hidden="true"><span>Longest battery</span><span>Most responsive</span></div>
+          <p class="power-says" id="powerSays"></p>
+          <p class="power-note">When it’s plugged in, it checks every 5 minutes anyway.</p>
+        </div>
 
         <label class="checkbox-inline">
           <input type="checkbox" id="setShuffle" />

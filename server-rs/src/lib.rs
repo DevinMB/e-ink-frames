@@ -2773,8 +2773,50 @@ pub async fn run_self_tests() -> Result<(), String> {
         assert!(serde_json::from_slice::<Value>(&nb).map(|v| v.get("engagement").is_none()).unwrap_or(true), "non-admins can't read it");
     }
 
+    // 32. Power modes: the manifest carries the battery and plugged-in check-in intervals,
+    //     only the slider's steps are accepted, and "plugged in" follows fresh telemetry.
+    {
+        let ow = state.db.create_invited_user("rev32-owner@example.com", "Rev Owner", "user")?;
+        let fr = state.db.create_frame("Rev Power Frame", "", "landscape", 24, true, false, "spectra6_73", false)?;
+        state.db.grant_frame_owner(&fr.id, &ow.id, "test")?;
+        let oc = cookie_for(&ow.id);
+        let manifest = || Request::builder().uri(format!("/api/device/{}/manifest", fr.slug))
+            .header(header::AUTHORIZATION, format!("Bearer {}", fr.token)).body(Body::empty()).unwrap();
+        let (st, _, mb) = send(&app, manifest()).await;
+        assert_eq!(st, StatusCode::OK);
+        let m = serde_json::from_slice::<Value>(&mb).unwrap();
+        assert_eq!(m["frame"]["checkin_minutes"], 0);
+        assert_eq!(m["frame"]["usb_checkin_minutes"], routes::USB_CHECKIN_MINUTES);
+        let patch = |body: &'static str| Request::builder().method(Method::PATCH).uri(format!("/api/frames/{}", fr.id))
+            .header(header::COOKIE, &oc).header(header::CONTENT_TYPE, "application/json").body(Body::from(body)).unwrap();
+        assert_eq!(send(&app, patch(r#"{"checkin_minutes":7}"#)).await.0, StatusCode::BAD_REQUEST);
+        let (st, _, ub) = send(&app, patch(r#"{"checkin_minutes":60}"#)).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&ub));
+        let (_, _, mb) = send(&app, manifest()).await;
+        assert_eq!(serde_json::from_slice::<Value>(&mb).unwrap()["frame"]["checkin_minutes"], 60);
+
+        let tele = |usb: bool| Request::builder().method(Method::POST).uri(format!("/api/device/{}/telemetry", fr.slug))
+            .header(header::AUTHORIZATION, format!("Bearer {}", fr.token)).header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(r#"{{"battery_pct":80,"battery_mv":4050,"usb_power":{usb},"wake_reason":"checkin"}}"#))).unwrap();
+        let plugged = |app: Router| { let oc = oc.clone(); let id = fr.id.clone(); async move {
+            let (_, _, lb) = send(&app, Request::builder().uri("/api/frames").header(header::COOKIE, oc).body(Body::empty()).unwrap()).await;
+            let v = serde_json::from_slice::<Value>(&lb).unwrap();
+            let list = v.as_array().cloned().or_else(|| v["frames"].as_array().cloned()).unwrap_or_default();
+            list.iter().find(|f| f["id"] == id.as_str()).map(|f| f["plugged_in"].clone()).unwrap_or(Value::Null)
+        }};
+        assert_eq!(send(&app, tele(true)).await.0, StatusCode::OK);
+        assert_eq!(plugged(app.clone()).await, true);
+        let f = state.db.get_frame(&fr.id)?.unwrap();
+        assert!(routes::frame_plugged_in(&f));
+        let mut old = f.clone();
+        old.last_seen_at = Some((chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339());
+        assert!(!routes::frame_plugged_in(&old), "a stale USB flag isn't 'plugged in'");
+        assert_eq!(send(&app, tele(false)).await.0, StatusCode::OK);
+        assert_eq!(plugged(app.clone()).await, false);
+    }
+
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 31 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 32 SUITES PASSED");
     Ok(())
 }
 
