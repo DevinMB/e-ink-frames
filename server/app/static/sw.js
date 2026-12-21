@@ -1,5 +1,5 @@
 /* FrameHub PWA Service Worker — app-shell cache, Web Share Target handoff, push notifications */
-const CACHE_NAME = "framehub-shell-v61";
+const CACHE_NAME = "framehub-shell-v62";
 const SHELL_URLS = [
   "/manifest.webmanifest",
   "/static/icons/icon.svg",
