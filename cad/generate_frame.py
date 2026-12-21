@@ -356,10 +356,10 @@ class BoardParams:
     usb_x: float = 39.8             # USB-C centre from left edge (at the USB end)
     fpc_x: float = 42.9             # ribbon centreline from left edge
     btn_height: float = 9.92        # tactile cap tip above the component face
-    usb_h: float = 3.5              # USB-C receptacle height on the component face
+    usb_from_top: float = 16.4      # USB-C port centre below the plate's top edge (calipers)
     # placement in the frame (front view)
     # First print (left_x = -41.6) held the glass 5 mm off its seat: board, bosses,
-    # buttons and USB tunnel all move 5 mm left. The battery bay stays put.
+    # buttons and USB all move 5 mm left. The battery bay stays put.
     left_x: float = -46.6           # board left edge x  -> ribbon centre at x = -3.7
     notch_end_y: float = -67.5      # folded notch end y (glass bottom edge is at -57.35)
 
@@ -431,7 +431,7 @@ def build_photopainter_backplate(p: FrameParams) -> m3d.Manifold:
       the floor; the ribbon folds around the glass bottom edge.
     - KEY1 ("next photo") gets a flexure push-button in the floor; PWR (reset) and BOOT
       get paperclip pinholes. Buttons sit in a recessed floor pocket.
-    - USB-C exits through a lead-in tunnel in the TOP edge.
+    - USB-C (faces out the back) is reached through a chamfered window in the floor.
     - Battery bay to the right of the board; panel support ribs; 4 corner bezel screws.
     """
     outer_poly = rounded_rect(p.outer_w, p.outer_h, 9.5)
@@ -494,17 +494,15 @@ def build_photopainter_backplate(p: FrameParams) -> m3d.Manifold:
     for hx, hy in ((px, py), (ox, oy)):
         back = back - m3d.Manifold.cylinder(Z_FLOOR + 1.0, 1.75, 1.75, 16).translate((hx, hy, -0.5))
 
-    # USB-C tunnel through the top edge, sized for a cable overmold, with a lead-in.
+    # USB-C window through the floor. The receptacle faces the backplate (out the back),
+    # not the top edge: first print needed a drilled hole. Calipers on that print: port
+    # centre 16.4 mm below the plate's top edge, ~98 mm from the edge on the front-left
+    # side (matches usb_x). Sized for a cable overmold, with a rear chamfer as a lead-in.
     ux, _ = board_xy(B.usb_x, 0.0)
-    uz = Z_COMP_FACE - B.usb_h / 2.0
-    tunnel = rounded_rect(13.0, 7.6, 2.4)
-    tunnel_cs = _poly_to_cross_section(tunnel)
-    t_len = p.outer_h / 2.0 - (by1 + 1.0) + 2.0
-    tun = m3d.Manifold.extrude(tunnel_cs, t_len).rotate([-90.0, 0.0, 0.0]).translate((ux, by1 + 1.0, uz))
-    back = back - tun
-    lead = m3d.Manifold.extrude(_poly_to_cross_section(rounded_rect(15.0, 9.6, 3.4)), 1.2).rotate(
-        [-90.0, 0.0, 0.0]).translate((ux, p.outer_h / 2.0 - 1.2, uz))
-    back = back - lead
+    uy = p.outer_h / 2.0 - B.usb_from_top
+    win_w, win_h = 13.6, 8.0
+    back = back - extrude_geom(rounded_rect(win_w, win_h, 3.0, cx=ux, cy=uy), Z_FLOOR + 1.0, z0=-0.5)
+    back = back - extrude_geom(rounded_rect(win_w + 2.0, win_h + 2.0, 4.0, cx=ux, cy=uy), 0.8, z0=-0.2)
 
     # Magnets + silicone grips (rear face).
     mag_holes = [sg.Point(mx, my).buffer(p.mag_dia / 2.0, resolution=24) for mx, my in magnet_positions()]
