@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=56" />
+  <link rel="stylesheet" href="/static/styles.css?v=57" />
   <script type="module" src="/static/vendor/esp-web-tools-10.5.2/install-button.js"></script>
 </head>
 <body>
@@ -233,8 +233,8 @@
 
         <div class="stage-actions">
           <div class="segmented" id="galleryViewToggle" role="group" aria-label="Gallery preview mode">
-            <button class="seg-btn active" data-view="eink" type="button">E-Ink</button>
-            <button class="seg-btn" data-view="original" type="button">Original</button>
+            <button class="seg-btn active" data-view="eink" type="button" title="How photos look on the frame&#39;s e-ink screen">On frame</button>
+            <button class="seg-btn" data-view="original" type="button" title="The photo as you uploaded it">Original</button>
           </div>
           <button class="btn-secondary hidden" id="toggleGuestModeBtn" type="button">
             Guest Mode
@@ -505,7 +505,7 @@
       </div>
       <div class="modal-footer lightbox-footer">
         <div class="segmented" role="group">
-          <button class="seg-btn active" id="lbEinkBtn" type="button">E-Ink Pigment</button>
+          <button class="seg-btn active" id="lbEinkBtn" type="button" title="How this photo looks on the frame&#39;s e-ink screen">On frame</button>
           <button class="seg-btn" id="lbOrigBtn" type="button">Original</button>
         </div>
         <div class="lightbox-actions">
@@ -1446,6 +1446,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=56"></script>
+  <script src="/static/app.js?v=57"></script>
 </body>
 </html>
