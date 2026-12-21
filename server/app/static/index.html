@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=62" />
+  <link rel="stylesheet" href="/static/styles.css?v=63" />
   <script type="module" src="/static/vendor/esp-web-tools-10.5.2/install-button.js"></script>
 </head>
 <body>
@@ -241,7 +241,7 @@
             Guest Mode
           </button>
           <button class="btn-secondary hidden" id="toggleNsfwRevealBtn" type="button">
-            Reveal NSFW
+            Show hidden
           </button>
           <button class="btn-secondary" id="openNotesBtn" type="button">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
@@ -682,7 +682,7 @@
         </div>
         <label class="checkbox-inline owner-only">
           <input type="checkbox" id="setIsNsfw" />
-          <span>Tag frame as NSFW (18+) — blurs previews until revealed &amp; hides from friend lists</span>
+          <span id="setIsNsfwText">Hide this whole frame — previews stay blurred until revealed, and it’s left out of friend lists</span>
         </label>
 
         <div class="pairing-box owner-only" id="frameMembersBox" style="margin-top:14px;">
@@ -833,7 +833,7 @@
         </label>
         <label class="checkbox-inline" style="margin-bottom:14px;">
           <input type="checkbox" id="newFrameNsfw" />
-          <span>Tag as NSFW (18+ blurred previews by default)</span>
+          <span id="newFrameNsfwText">Hide this frame (previews blurred by default)</span>
         </label>
         <div class="modal-footer">
           <button class="btn-ghost" data-close="newFrameModal" type="button">Cancel</button>
@@ -1457,6 +1457,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=62"></script>
+  <script src="/static/app.js?v=63"></script>
 </body>
 </html>
