@@ -2617,6 +2617,7 @@ async function readUntilJsonOrReady(reader, decoder, stateRef, { stopOnReady = f
   const deadline = Date.now() + waitMs;
   let sawReady = false;
   let sawDownload = false;
+  let sawBoot = false;
   let jsonReply = null;
   while (Date.now() < deadline) {
     const res = await readChunk(reader, 220);
@@ -2629,6 +2630,7 @@ async function readUntilJsonOrReady(reader, decoder, stateRef, { stopOnReady = f
       const line = rawLine.trim();
       if (!line) continue;
       logSerial(line);
+      if (line.startsWith("ESP-ROM") || line.startsWith("rst:") || line.startsWith("[pmu]") || line.startsWith("[fs]")) sawBoot = true;
       if (line.includes("waiting for download") || line.includes("DOWNLOAD(USB")) {
         sawDownload = true;
       }
@@ -2637,18 +2639,18 @@ async function readUntilJsonOrReady(reader, decoder, stateRef, { stopOnReady = f
           const parsed = JSON.parse(line);
           if (parsed.event === "ready") {
             sawReady = true;
-            if (stopOnReady) return { sawReady, sawDownload, jsonReply };
+            if (stopOnReady) return { sawReady, sawDownload, sawBoot, jsonReply };
           }
           if ("ok" in parsed) {
             jsonReply = parsed;
-            return { sawReady, sawDownload, jsonReply };
+            return { sawReady, sawDownload, sawBoot, jsonReply };
           }
         } catch (_) {}
       }
     }
-    if (sawDownload && stopOnReady) return { sawReady, sawDownload, jsonReply };
+    if (sawDownload && stopOnReady) return { sawReady, sawDownload, sawBoot, jsonReply };
   }
-  return { sawReady, sawDownload, jsonReply };
+  return { sawReady, sawDownload, sawBoot, jsonReply };
 }
 
 async function closeSerialSession(session) {
@@ -2677,11 +2679,20 @@ async function openFrameSerialSession(boardKey, { allowRebootRecovery = true } =
     rebootedFromRom: false,
   };
 
-  // Opening native USB-Serial/JTAG on Linux/macOS resets ESP32-S3 (~600ms to reach ready)
-  const boot = await readUntilJsonOrReady(session.reader, decoder, session.bufState, {
+  // Opening native USB-Serial/JTAG on Linux/macOS resets the ESP32-S3 (~600ms to ready).
+  let boot = await readUntilJsonOrReady(session.reader, decoder, session.bufState, {
     stopOnReady: true,
     waitMs: 1300,
   });
+  // Some boards take ~5 s to say "ready" after a reset, and a command sent before then is
+  // answered too late. If it's visibly booting, wait for it (returns as soon as it's ready).
+  if (boot.sawBoot && !boot.sawReady && !boot.sawDownload) {
+    setUsbLiveStatus("working", "Frame is starting up…", "This can take a few seconds.");
+    boot = await readUntilJsonOrReady(session.reader, decoder, session.bufState, {
+      stopOnReady: true,
+      waitMs: 6500,
+    });
+  }
 
   if (boot.sawDownload && allowRebootRecovery) {
     setUsbLiveStatus("working", "Exiting flash mode automatically...", "Your board was still in flash bootloader mode — rebooting it into FrameHub now.");
@@ -2994,6 +3005,59 @@ function applyUsbSavedWifi(ssids) {
   box.classList.remove("hidden");
 }
 
+// Admins: offer the shared saved networks (Admin -> Wi-Fi) so nobody retypes passwords.
+async function renderUsbPresetChips() {
+  const wrap = $("#usbPresets");
+  const chips = $("#usbPresetChips");
+  if (!wrap || !chips) return;
+  chips.textContent = "";
+  wrap.classList.add("hidden");
+  if (!isAdminUser()) return;
+  let presets = [];
+  try {
+    presets = (await api("/api/wifi/presets")).presets || [];
+  } catch (_) {
+    return;
+  }
+  if (!presets.length) return;
+  for (const p of presets) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "nearby-chip";
+    btn.dataset.ssid = p.ssid;
+    btn.title = p.label && p.label !== p.ssid ? `${p.label} (${p.ssid})` : p.ssid;
+    btn.appendChild(wifiIcon(3));
+    const name = document.createElement("span");
+    name.className = "nearby-name";
+    name.textContent = p.label || p.ssid;
+    btn.appendChild(name);
+    if (p.has_password) btn.appendChild(lockIcon());
+    btn.addEventListener("click", () => pickUsbPreset(p, btn));
+    chips.appendChild(btn);
+  }
+  wrap.classList.remove("hidden");
+}
+
+async function pickUsbPreset(preset, btn) {
+  let secret;
+  try {
+    secret = await api(`/api/wifi/presets/${encodeURIComponent(preset.id)}/secret`);
+  } catch (err) {
+    toast(err.message || "Couldn't load that network");
+    return;
+  }
+  const el = $(`#${state.usbLastSsidInput || "wifiSsid1"}`) || $("#wifiSsid1");
+  if (!el) return;
+  if (el.id !== "wifiSsid1" && $("#usbMoreOptionsDetails")) $("#usbMoreOptionsDetails").open = true;
+  el.value = secret.ssid;
+  el.dataset.userEdited = "1";
+  const pass = $(`#${el.id.replace("Ssid", "Pass")}`);
+  if (pass) pass.value = secret.password || "";
+  refreshUsbPassPlaceholders();
+  $$("#usbPresetChips .nearby-chip").forEach((c) => c.classList.toggle("selected", c === btn));
+  toast(`Using saved network "${preset.label || secret.ssid}"`);
+}
+
 function resetUsbWifiHelpers() {
   state.usbSavedSsids = [];
   state.usbLastSsidInput = "wifiSsid1";
@@ -3165,6 +3229,7 @@ async function openFlashModal() {
   $("#serialConsole").textContent = `Ready to set up "${f.name}" (${f.slug}). Plug in your frame via USB-C.`;
   renderUsbHealth(null);
   resetUsbWifiHelpers();
+  renderUsbPresetChips();
   if ($("#usbScanWifiBtn")) $("#usbScanWifiBtn").disabled = !hasSerial;
   $("#flashModal").classList.remove("hidden");
   await refreshFlashBoardStatus();
@@ -3235,7 +3300,17 @@ async function writeConfigViaUsb() {
       return;
     }
 
-    const reply = cfgOutcome.reply;
+    let reply = cfgOutcome.reply;
+    if (!reply?.ok && session) {
+      // The save can land even when its reply is missed; check before calling it a failure.
+      const check = await sendOnSession(session, { cmd: "ping" }, 6000, { boardKey, allowRebootRecovery: false });
+      session = check.session || session;
+      const r = check.reply;
+      if (r?.ok && r.configured && r.slug === f.slug) {
+        logSerial("Settings were saved (confirmed by ping).");
+        reply = r;
+      }
+    }
     if (!reply?.ok) {
       setUsbLiveStatus(
         "error",

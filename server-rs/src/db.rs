@@ -2777,6 +2777,25 @@ impl Database {
         })
     }
 
+    /// SSID + plain password of one saved network, for writing to a board over USB.
+    pub fn wifi_preset_secret(&self, preset_id: &str) -> Result<Option<(String, String)>, String> {
+        let row: Option<(String, String)> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.query_row(
+                "SELECT ssid, password_enc FROM wifi_presets WHERE id = ?1",
+                params![preset_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        };
+        match row {
+            None => Ok(None),
+            Some((ssid, enc)) if enc.is_empty() => Ok(Some((ssid, String::new()))),
+            Some((ssid, enc)) => Ok(Some((ssid, crypto::decrypt_secret(&enc, &self.cfg)?))),
+        }
+    }
+
     pub fn delete_wifi_preset(&self, preset_id: &str) -> Result<bool, String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let n = conn

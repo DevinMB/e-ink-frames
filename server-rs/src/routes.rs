@@ -1701,6 +1701,24 @@ pub async fn api_create_wifi_preset(
     Ok((StatusCode::CREATED, Json(json!({ "preset": preset }))))
 }
 
+/// Admin-only: a saved network's password, so USB setup can write it to a new board
+/// (the board can't fetch it from the server until it's online).
+pub async fn api_wifi_preset_secret(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(preset_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let Some((ssid, password)) = state.db.wifi_preset_secret(&preset_id).map_err(db_err)? else {
+        return Err(err(StatusCode::NOT_FOUND, "Wi-Fi preset not found"));
+    };
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "ssid": ssid, "password": password })),
+    )
+        .into_response())
+}
+
 pub async fn api_delete_wifi_preset(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
