@@ -1110,7 +1110,12 @@ function renderSidebar() {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = `frame-nav-item ${state.activeView === "frame" && frame.id === state.activeFrameId ? "active" : ""}`;
-    const battText = frame.battery_pct != null ? `${frame.battery_pct}% bat` : frame.adoptable ? "Adoptable" : "Unpaired";
+    // No battery reading doesn't mean unpaired: a frame can check in without one
+    // (no fuel gauge, or its status report hasn't landed yet).
+    const seenAgo = frame.last_seen_at ? (Date.now() - new Date(frame.last_seen_at).getTime()) / 1000 : NaN;
+    const battText = frame.battery_pct != null ? `${frame.battery_pct}% bat`
+      : Number.isFinite(seenAgo) ? `Seen ${fmtSpan(seenAgo)} ago`
+      : frame.adoptable ? "Adoptable" : "Unpaired";
 
     btn.innerHTML = `
       <div class="frame-thumb ${frame.is_nsfw ? "nsfw-blur" : ""}">
