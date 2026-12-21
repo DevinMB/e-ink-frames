@@ -353,10 +353,10 @@ class BoardParams:
     btn_pwr: tuple = (52.2, 64.9)
     btn_boot: tuple = (52.2, 74.6)
     btn_key1: tuple = (52.2, 85.4)
-    usb_x: float = 39.8             # USB-C centre from left edge (at the USB end)
+    usb_x: float = 36.3             # USB-C centre from left edge (v2 print: 3.5 mm too far right)
     fpc_x: float = 42.9             # ribbon centreline from left edge
     btn_height: float = 9.92        # tactile cap tip above the component face
-    usb_from_top: float = 16.4      # USB-C port centre below the plate's top edge (calipers)
+    usb_from_top: float = 19.9      # USB-C port centre below the plate's top edge (v2 print: +3.5 mm)
     # placement in the frame (front view)
     # First print (left_x = -41.6) held the glass 5 mm off its seat: board, bosses,
     # buttons and USB all move 5 mm left. The battery bay stays put.
