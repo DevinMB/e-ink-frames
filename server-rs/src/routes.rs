@@ -702,7 +702,7 @@ pub async fn auth_google_callback(
 
     // Apply Circle, optional Frame, and Social policy from the invite link (and burn 1 use)
     if let Some(inv) = valid_invite {
-        let _ = state.db.consume_invite_for_user(&inv.id, &user.id);
+        let _ = state.db.consume_invite_for_user(&inv.id, &user.id, existing_user.is_none());
     }
 
     let sess = auth::create_session_cookie(&state.cfg, &user.id);
@@ -1701,7 +1701,7 @@ pub async fn api_put_frame_wifi(
         .collect();
     let (updated, nets) = state
         .db
-        .set_frame_wifi(&frame_id, &items, body.allow_open_wifi)
+        .set_frame_wifi(&frame_id, &items, body.allow_open_wifi, user.is_admin())
         .map_err(db_err)?;
     Ok(Json(json!({
         "frame": serialize_frame(&updated, user.is_admin(), true, Some(&eff_role)),
@@ -2326,11 +2326,23 @@ pub async fn api_admin_create_user(
     if !body.email.contains('@') {
         return Err(err(StatusCode::BAD_REQUEST, "Valid email required"));
     }
-    let user = state
+    let (user, existed) = state
         .db
-        .create_invited_user(&body.email, &body.name, &body.role)
+        .create_or_find_invited_user(&body.email, &body.name, &body.role)
         .map_err(db_err)?;
-    if !body.frame_ids.is_empty() {
+    if existed {
+        // Already has an account: only add the chosen frames and circles, never replace or
+        // lower what they have.
+        for fid in &body.frame_ids {
+            let _ = state.db.add_frame_membership_keep_higher(fid, &user.id, "editor", &admin.email);
+        }
+        for cid in &body.circle_ids {
+            let _ = state.db.ensure_user_in_circle(&user.id, cid);
+            if admin.id != "local-admin" && admin.social_enabled {
+                let _ = state.db.ensure_user_in_circle(&admin.id, cid);
+            }
+        }
+    } else if !body.frame_ids.is_empty() {
         let mems: Vec<_> = body
             .frame_ids
             .into_iter()
@@ -2340,7 +2352,7 @@ pub async fn api_admin_create_user(
             .db
             .set_user_frame_memberships(&user.id, &mems, &admin.email);
     }
-    if !body.circle_ids.is_empty() {
+    if !existed && !body.circle_ids.is_empty() {
         let _ = state.db.set_user_circles(&user.id, &body.circle_ids);
         if admin.id != "local-admin" && admin.social_enabled {
             for cid in &body.circle_ids {

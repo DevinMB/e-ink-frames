@@ -1009,7 +1009,12 @@ impl Database {
 
         // One-time owner bootstrap: any legacy unowned non-adoptable frames (created before Owner role)
         // grant 'owner' membership to existing active Admin users so their personal frames never disappear.
-        {
+        // Recorded in app_settings so it never runs again (an ownerless frame later is deliberate).
+        let bootstrapped: Option<String> = conn
+            .query_row("SELECT value FROM app_settings WHERE key = 'migr_owner_bootstrap'", [], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if bootstrapped.is_none() {
             let now = utc_now_iso();
             let mut admin_ids = Vec::new();
             {
@@ -1045,7 +1050,20 @@ impl Database {
                     }
                 }
             }
+            conn.execute("INSERT INTO app_settings (key, value) VALUES ('migr_owner_bootstrap', '1')", [])
+                .map_err(|e| e.to_string())?;
         }
+
+        // Old slugs of frames renamed before their first check-in: a board set up over USB
+        // still asks for the slug it was given.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS frame_slug_aliases (
+                slug TEXT PRIMARY KEY,
+                frame_id TEXT NOT NULL REFERENCES frames(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL
+            );",
+        )
+        .map_err(|e| e.to_string())?;
 
         // Seed Family & Friends circles on first boot
         let c_count: i64 = conn
@@ -1163,9 +1181,9 @@ impl Database {
         conn.query_row(
             r#"
             SELECT f.*,
-                   COALESCE((SELECT COUNT(*) FROM photos p WHERE p.frame_id = f.id), 0) AS photo_count,
-                   COALESCE((SELECT SUM(p.bytes_gz) FROM photos p WHERE p.frame_id = f.id), 0) AS total_gz_bytes,
-                   (SELECT p.preview_rel FROM photos p WHERE p.frame_id = f.id ORDER BY p.created_at DESC LIMIT 1) AS cover_preview_rel,
+                   COALESCE((SELECT COUNT(*) FROM photos p WHERE p.frame_id = f.id AND p.approval_status = 'approved'), 0) AS photo_count,
+                   COALESCE((SELECT SUM(p.bytes_gz) FROM photos p WHERE p.frame_id = f.id AND p.approval_status = 'approved'), 0) AS total_gz_bytes,
+                   (SELECT p.preview_rel FROM photos p WHERE p.frame_id = f.id AND p.approval_status = 'approved' AND p.is_sensitive = 0 ORDER BY (p.id = (SELECT fx.current_photo_id FROM frames fx WHERE fx.id = p.frame_id)) DESC, p.created_at DESC LIMIT 1) AS cover_preview_rel,
                    (SELECT COUNT(*) FROM frame_memberships fm WHERE fm.frame_id = f.id) AS member_count,
                    NULL AS user_role
             FROM frames f WHERE f.id = ?1
@@ -1179,8 +1197,15 @@ impl Database {
 
     pub fn get_frame_by_slug(&self, slug: &str) -> Result<Option<FrameRow>, String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let direct = conn
+            .query_row("SELECT * FROM frames WHERE slug = ?1", params![slug], |r| map_frame_row(r, false))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if direct.is_some() {
+            return Ok(direct);
+        }
         conn.query_row(
-            "SELECT * FROM frames WHERE slug = ?1",
+            "SELECT f.* FROM frames f INNER JOIN frame_slug_aliases a ON a.frame_id = f.id WHERE a.slug = ?1",
             params![slug],
             |r| map_frame_row(r, false),
         )
@@ -1239,7 +1264,7 @@ impl Database {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let mut suffix = 2u32;
             while conn
-                .query_row("SELECT 1 FROM frames WHERE slug = ?1", params![slug], |r| {
+                .query_row("SELECT 1 FROM frames WHERE slug = ?1 UNION SELECT 1 FROM frame_slug_aliases WHERE slug = ?1", params![slug], |r| {
                     r.get::<_, i64>(0)
                 })
                 .optional()
@@ -1436,7 +1461,8 @@ impl Database {
                         let mut suffix = 2u32;
                         while conn
                             .query_row(
-                                "SELECT 1 FROM frames WHERE slug = ?1 AND id != ?2",
+                                "SELECT 1 FROM frames WHERE slug = ?1 AND id != ?2
+                                 UNION SELECT 1 FROM frame_slug_aliases WHERE slug = ?1 AND frame_id != ?2",
                                 params![cand, frame_id],
                                 |r| r.get::<_, i64>(0),
                             )
@@ -1460,6 +1486,15 @@ impl Database {
                                 let new_pref = format!("{cand}/");
                                 let _ = conn.execute(
                                     "UPDATE frames SET slug = ?1 WHERE id = ?2",
+                                    params![cand, frame_id],
+                                );
+                                // Keep answering to the old slug in case a board was already given it.
+                                let _ = conn.execute(
+                                    "INSERT OR IGNORE INTO frame_slug_aliases (slug, frame_id, created_at) VALUES (?1, ?2, ?3)",
+                                    params![old_slug, frame_id, utc_now_iso()],
+                                );
+                                let _ = conn.execute(
+                                    "DELETE FROM frame_slug_aliases WHERE slug = ?1 AND frame_id = ?2",
                                     params![cand, frame_id],
                                 );
                                 let _ = conn.execute(
@@ -2077,9 +2112,16 @@ impl Database {
     }
 
     pub fn create_invited_user(&self, email: &str, name: &str, role: &str) -> Result<UserRow, String> {
+        self.create_or_find_invited_user(email, name, role).map(|(u, _)| u)
+    }
+
+    /// Returns (user, already_existed). An existing account keeps its role (it can be raised to
+    /// admin, never lowered) and is re-activated.
+    pub fn create_or_find_invited_user(&self, email: &str, name: &str, role: &str) -> Result<(UserRow, bool), String> {
         let norm_email = email.trim().to_lowercase();
         let now = utc_now_iso();
         let clean_role = if role == "admin" { "admin" } else { "user" };
+        let mut existed = false;
         let uid: String = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let existing: Option<String> = conn
@@ -2092,10 +2134,14 @@ impl Database {
                 .map_err(|e| e.to_string())?;
             if let Some(eid) = existing {
                 conn.execute(
-                    "UPDATE users SET name = CASE WHEN ?1 != '' THEN ?1 ELSE name END, role = ?2, is_active = 1 WHERE id = ?3",
+                    "UPDATE users SET name = CASE WHEN name = '' AND ?1 != '' THEN ?1 ELSE name END,
+                                      role = CASE WHEN ?2 = 'admin' THEN 'admin' ELSE role END,
+                                      is_active = 1
+                     WHERE id = ?3",
                     params![name.trim(), clean_role, eid],
                 )
                 .map_err(|e| e.to_string())?;
+                existed = true;
                 eid
             } else {
                 let nid = Uuid::new_v4().to_string();
@@ -2113,8 +2159,29 @@ impl Database {
                 nid
             }
         };
-        self.get_user(&uid)?
-            .ok_or_else(|| "Invited user missing".to_string())
+        let user = self.get_user(&uid)?.ok_or_else(|| "Invited user missing".to_string())?;
+        Ok((user, existed))
+    }
+
+    /// Add one frame membership without lowering a role the person already has there.
+    pub fn add_frame_membership_keep_higher(&self, frame_id: &str, user_id: &str, role: &str, granted_by: &str) -> Result<(), String> {
+        let r = match role {
+            "owner" => "owner",
+            "viewer" => "viewer",
+            _ => "editor",
+        };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO frame_memberships (frame_id, user_id, role, granted_by, created_at)
+             SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM frames WHERE id = ?1)
+             ON CONFLICT(frame_id, user_id) DO UPDATE SET role = CASE
+                 WHEN frame_memberships.role = 'owner' OR excluded.role = 'owner' THEN 'owner'
+                 WHEN frame_memberships.role = 'editor' OR excluded.role = 'editor' THEN 'editor'
+                 ELSE 'viewer' END",
+            params![frame_id, user_id, r, granted_by, utc_now_iso()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn update_user(
@@ -2274,11 +2341,9 @@ impl Database {
                     valid.insert(id);
                 }
             }
-            conn.execute(
-                "DELETE FROM frame_memberships WHERE user_id = ?1",
-                params![user_id],
-            )
-            .map_err(|e| e.to_string())?;
+            // Update in place (keeps can_view_sensitive and who granted it), remove only the
+            // frames that left the list, all or nothing.
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
             let mut seen = HashSet::new();
             for (fid, role) in memberships {
                 if !valid.contains(fid) || !seen.insert(fid.clone()) {
@@ -2289,13 +2354,31 @@ impl Database {
                     "viewer" => "viewer",
                     _ => "editor",
                 };
-                conn.execute(
+                tx.execute(
                     "INSERT INTO frame_memberships (frame_id, user_id, role, granted_by, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(frame_id, user_id) DO UPDATE SET role = excluded.role",
                     params![fid, user_id, r, granted_by, now],
                 )
                 .map_err(|e| e.to_string())?;
             }
+            let mut stmt = tx
+                .prepare("SELECT frame_id FROM frame_memberships WHERE user_id = ?1")
+                .map_err(|e| e.to_string())?;
+            let current: Vec<String> = stmt
+                .query_map(params![user_id], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+            drop(stmt);
+            for fid in current.iter().filter(|f| !seen.contains(*f)) {
+                tx.execute(
+                    "DELETE FROM frame_memberships WHERE user_id = ?1 AND frame_id = ?2",
+                    params![user_id, fid],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
         }
         let all = self.list_users_with_memberships()?;
         Ok(all
@@ -2613,15 +2696,19 @@ impl Database {
         frame_id: &str,
         networks: &[(Option<String>, Option<String>, String, Option<String>)],
         allow_open_wifi: Option<bool>,
+        // Admins may attach any saved network. Others may only keep the ones already on this
+        // frame: attaching a preset copies its password, which the frame owner can then read.
+        allow_any_preset: bool,
     ) -> Result<(FrameRow, Vec<WifiNetworkRow>), String> {
         let now = utc_now_iso();
         {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let mut existing_by_id: HashMap<String, String> = HashMap::new();
             let mut existing_by_ssid: HashMap<String, String> = HashMap::new();
+            let mut existing_presets: HashSet<String> = HashSet::new();
             {
                 let mut stmt = conn
-                    .prepare("SELECT id, ssid, password_enc FROM frame_wifi_networks WHERE frame_id = ?1")
+                    .prepare("SELECT id, ssid, password_enc, preset_id FROM frame_wifi_networks WHERE frame_id = ?1")
                     .map_err(|e| e.to_string())?;
                 for row in stmt
                     .query_map(params![frame_id], |r| {
@@ -2629,6 +2716,7 @@ impl Database {
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
                         ))
                     })
                     .map_err(|e| e.to_string())?
@@ -2636,6 +2724,9 @@ impl Database {
                 {
                     existing_by_id.insert(row.0, row.2.clone());
                     existing_by_ssid.insert(row.1, row.2);
+                    if let Some(pid) = row.3 {
+                        existing_presets.insert(pid);
+                    }
                 }
             }
 
@@ -2659,19 +2750,28 @@ impl Database {
                 }
             }
 
-            conn.execute(
+            // All or nothing: a failed insert must not leave the frame with its networks wiped.
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            tx.execute(
                 "DELETE FROM frame_wifi_networks WHERE frame_id = ?1",
                 params![frame_id],
             )
             .map_err(|e| e.to_string())?;
 
             let mut seen_ssids = HashSet::new();
+            let mut used_ids: HashSet<String> = HashSet::new();
             let mut priority = 0i64;
             for (opt_id, opt_preset, raw_ssid, opt_pass) in networks.iter().take(MAX_WIFI_NETWORKS) {
                 let mut ssid = raw_ssid.trim().chars().take(64).collect::<String>();
                 let mut pwd_enc = String::new();
 
-                if let Some(pid) = opt_preset {
+                // Unknown, deleted or not-allowed presets are dropped (kept as a plain network).
+                let opt_preset: Option<String> = opt_preset
+                    .as_ref()
+                    .filter(|pid| presets.contains_key(*pid))
+                    .filter(|pid| allow_any_preset || existing_presets.contains(*pid))
+                    .cloned();
+                if let Some(pid) = opt_preset.as_ref() {
                     if let Some((pssid, ppwd)) = presets.get(pid) {
                         if ssid.is_empty() {
                             ssid = pssid.clone();
@@ -2702,13 +2802,14 @@ impl Database {
                     }
                 }
 
+                // Reuse a row id only if it was this frame's own (ids are a global primary key).
                 let row_id = opt_id
                     .as_ref()
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| existing_by_id.contains_key(*s) && used_ids.insert((*s).clone()))
                     .cloned()
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-                conn.execute(
+                tx.execute(
                     "INSERT INTO frame_wifi_networks (id, frame_id, ssid, password_enc, priority, preset_id, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![row_id, frame_id, ssid, pwd_enc, priority, opt_preset, now],
@@ -2718,18 +2819,19 @@ impl Database {
             }
 
             if let Some(open_wifi) = allow_open_wifi {
-                conn.execute(
+                tx.execute(
                     "UPDATE frames SET allow_open_wifi = ?1, wifi_version = COALESCE(wifi_version, 0) + 1 WHERE id = ?2",
                     params![if open_wifi { 1 } else { 0 }, frame_id],
                 )
                 .map_err(|e| e.to_string())?;
             } else {
-                conn.execute(
+                tx.execute(
                     "UPDATE frames SET wifi_version = COALESCE(wifi_version, 0) + 1 WHERE id = ?1",
                     params![frame_id],
                 )
                 .map_err(|e| e.to_string())?;
             }
+            tx.commit().map_err(|e| e.to_string())?;
         }
 
         let frame = self
@@ -3359,7 +3461,7 @@ impl Database {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let allow: Option<i64> = conn
             .query_row(
-                "SELECT allow_friend_notes FROM frames WHERE id = ?1",
+                "SELECT CASE WHEN COALESCE(is_nsfw, 0) = 1 THEN 0 ELSE allow_friend_notes END FROM frames WHERE id = ?1",
                 params![frame_id],
                 |r| r.get(0),
             )
@@ -3995,7 +4097,7 @@ impl Database {
     }
 
     /// Atomically consume 1 use of an invite link and apply its Circle, Frame, and Social policy to the user.
-    pub fn consume_invite_for_user(&self, invite_id: &str, user_id: &str) -> Result<bool, String> {
+    pub fn consume_invite_for_user(&self, invite_id: &str, user_id: &str, is_new_user: bool) -> Result<bool, String> {
         let now = utc_now_iso();
         let (circle_id_out, social_on, inviter_id_opt): (Option<String>, bool, Option<String>) = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -4028,11 +4130,14 @@ impl Database {
                 return Ok(false);
             }
 
-            conn.execute(
-                "UPDATE users SET social_enabled = ?1 WHERE id = ?2",
-                params![social_enabled, user_id],
-            )
-            .map_err(|e| e.to_string())?;
+            // An existing account keeps the social setting an admin may have chosen for it.
+            if is_new_user {
+                conn.execute(
+                    "UPDATE users SET social_enabled = ?1 WHERE id = ?2",
+                    params![social_enabled, user_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
 
             if let Some(ref cid) = circle_id {
                 let _ = conn.execute(
@@ -4045,7 +4150,9 @@ impl Database {
                 let _ = conn.execute(
                     "INSERT INTO frame_memberships (frame_id, user_id, role, granted_by, created_at)
                      VALUES (?1, ?2, ?3, 'invite-link', ?4)
-                     ON CONFLICT(frame_id, user_id) DO UPDATE SET role = excluded.role",
+                     ON CONFLICT(frame_id, user_id) DO UPDATE SET role = CASE
+                         WHEN frame_memberships.role IN ('owner', 'editor') THEN frame_memberships.role
+                         ELSE excluded.role END",
                     params![fid, user_id, r, now],
                 );
             }
