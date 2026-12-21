@@ -398,6 +398,8 @@ Z_BTN_FLOOR = 2.0                   # floor top inside the button recess
 Z_COMP_FACE = Z_BTN_FLOOR + 0.4 + B.btn_height   # board component face (caps 0.4 above recess floor)
 Z_PANEL = Z_COMP_FACE + B.pcb_t + 3.1            # glass back: clears M2.5 pan/socket heads on the bare face
 Z_TOP = Z_PANEL + P.panel_seat_depth
+KICK_SLOT_Y = -30.0                 # backplate kickstand slot centre (front-view y)
+KICK_SLOT_W, KICK_SLOT_H = 24.4, 4.4
 
 
 def corner_screw_positions(p: FrameParams) -> list[tuple[float, float]]:
@@ -520,7 +522,7 @@ def build_photopainter_backplate(p: FrameParams) -> m3d.Manifold:
 
     # Wall keyholes + kickstand slot (moved clear of the button recess).
     back = back - extrude_geom(so.unary_union([_keyhole(x, y) for x, y in keyhole_positions()]), Z_FLOOR + 1.0, z0=-0.5)
-    back = back - extrude_geom(rounded_rect(24.4, 4.4, 1.0, cx=0.0, cy=-30.0), Z_FLOOR + 1.0, z0=-0.5)
+    back = back - extrude_geom(rounded_rect(KICK_SLOT_W, KICK_SLOT_H, 1.0, cx=0.0, cy=KICK_SLOT_Y), Z_FLOOR + 1.0, z0=-0.5)
     return back
 
 
@@ -623,14 +625,27 @@ def build_inky_impression_backplate(p: FrameParams) -> m3d.Manifold:
 # ---------- Part 3: Optional Snap-In Tabletop Kickstand ----------
 
 
-def build_kickstand() -> m3d.Manifold:
-    """15-degree angled snap-in tabletop stand (print FLAT on side, zero supports)."""
+def build_kickstand(p: FrameParams, tilt_deg: float = 20.0, reach: float = 62.0) -> m3d.Manifold:
+    """Tabletop stand: leans the frame back tilt_deg, tab drops into the rear slot.
+
+    Profile coordinates: v = distance behind the rear face, u = distance up the plate from
+    its bottom edge. Leaning back, the frame rests on its rear-bottom edge, so the table is
+    the line u = v * tan(tilt). 20 deg puts the frame's balance point ~12 mm behind that
+    edge (15 deg leaves under 5 mm on this 29 mm-deep frame). Print FLAT ON ITS SIDE.
+    """
+    t = math.tan(math.radians(tilt_deg))
+    slot_u = p.outer_h / 2.0 + KICK_SLOT_Y   # slot centre up from the bottom edge
+    top_u = slot_u + 14.0
+    table = lambda v: v * t
     profile = sg.Polygon([
-        (0.0, 0.0), (54.0, 0.0), (54.0, 7.0),
-        (16.0, 12.0), (10.0, 38.0), (0.0, 38.0),
+        (0.0, 0.6),                          # just above the plate's rear-bottom edge
+        (reach, table(reach)),               # foot tip on the table
+        (reach - 3.0, table(reach) + 5.0),
+        (5.0, top_u), (0.0, top_u),
     ])
-    tongue = sg.box(-6.2, 28.0, 1.0, 32.0)
-    return extrude_geom(so.unary_union([profile, tongue]), 23.6, z0=0.0)
+    tab_h = KICK_SLOT_H - 0.5
+    tab = sg.box(-(Z_FLOOR - 0.4), slot_u - tab_h / 2.0, 0.01, slot_u + tab_h / 2.0)
+    return extrude_geom(so.unary_union([profile, tab]), KICK_SLOT_W - 0.8, z0=0.0)
 
 
 # ---------- Part 4: Bonus Slim Magnetic Adapter Plate for Stock Wood Frame ----------
@@ -755,7 +770,7 @@ def main() -> None:
         ("photopainter_magnetic_backplate.stl", build_photopainter_backplate(P), "PhotoPainter Backplate v2 (Interior)", 58, -55, "#464440", False),
         ("board_fit_template.stl", build_board_fit_template(), "Board Hole-Pattern Check (10-min)", 55, -60, "#c59c54", False),
         ("inky_impression_magnetic_backplate.stl", build_inky_impression_backplate(P), "Inky Impression 7.3\" + ESP32-S2 Feather Backplate (Interior)", 58, -55, "#3d4652", False),
-        ("tabletop_kickstand.stl", build_kickstand(), "Snap-In Tabletop Kickstand", 35, -50, "#66625c", False),
+        ("tabletop_kickstand.stl", build_kickstand(P), "Snap-In Tabletop Kickstand", 35, -50, "#66625c", False),
         ("van_magnet_mount_plate.stl", build_van_magnet_mount_plate(P), "Optional Stock-Wood-Frame Magnetic Van Plate", 60, -65, "#464440", True),
         ("tolerance_test_coupon.stl", build_tolerance_test_coupon(P), "15-Min Hardware Tolerance Test Coupon", 52, -55, "#c59c54", False),
     ]

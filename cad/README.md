@@ -23,10 +23,10 @@ Parametric, watertight, zero-support STLs sized for off-the-shelf hardware:
    - Print **BACK-DOWN**, zero supports, 0.20 mm layers.
    - The board screws to 4 bosses with its components facing the backplate; the display ribbon folds 180° around the glass bottom edge.
    - **KEY1 "next photo"** flexure button in the back, plus paperclip pinholes for **PWR (reset)** and **BOOT**.
-   - **USB-C** exits the top edge through a lead-in tunnel sized for a cable overmold (≤ 12.5 × 7 mm).
+   - **USB-C** faces out the back through a window near the top edge, with a chamfered lead-in sized for a cable overmold.
    - Battery bay (63 × 41 × 4.3 mm cell), panel support ribs, 6 magnets + 6 silicone grips, 2 level keyholes, kickstand slot, and 4 corner bezel screws (the bezel's two centre inserts go unused).
-4. **[`stl/tabletop_kickstand.stl`](stl/tabletop_kickstand.stl)** (`60.2 × 38.0 × 23.6 mm`) *(optional)*
-   - Print **FLAT ON ITS SIDE** (zero supports) — snaps into the rear slot for dresser/shelf display.
+4. **[`stl/tabletop_kickstand.stl`](stl/tabletop_kickstand.stl)** (`66.0 × 55.6 × 23.6 mm`) *(optional)*
+   - Print **FLAT ON ITS SIDE** (zero supports). Its tab drops into the rear slot and leans the frame back 20° for a shelf or desk.
 
 ### Bonus Fast-Backup STL (If Keeping Any Stock Solid Wood Frame)
 4. **[`stl/van_magnet_mount_plate.stl`](stl/van_magnet_mount_plate.stl)** (`166.0 × 106.0 × 4.4 mm`)
