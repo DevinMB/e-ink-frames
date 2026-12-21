@@ -54,12 +54,19 @@ fn get_wifi_key(cfg: &AppConfig) -> Result<[u8; 32], String> {
         if trimmed.len() >= 32 {
             return Ok(derive_key(trimmed));
         }
+        // Older files hold 32 raw random bytes; one that starts or ends with a whitespace
+        // byte must be used as-is, not trimmed (and replaced) on every read.
+        if raw.len() >= 32 {
+            return Ok(derive_key(&raw));
+        }
     }
 
+    // New key files are hex text, so trimming can never change them.
     let mut fresh = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut fresh);
-    write_secret_file(&key_file, &fresh)?;
-    Ok(derive_key(&fresh))
+    let hex: String = fresh.iter().map(|b| format!("{b:02x}")).collect();
+    write_secret_file(&key_file, hex.as_bytes())?;
+    Ok(derive_key(hex.as_bytes()))
 }
 
 fn trim_ascii_whitespace(mut slice: &[u8]) -> &[u8] {

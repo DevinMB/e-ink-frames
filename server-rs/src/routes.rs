@@ -2970,17 +2970,19 @@ pub async fn api_upload_photo(
     if raw.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "Image file is required"));
     }
-    let target_ids: Vec<String> = fields
-        .get("frame_ids")
-        .map(|s| {
-            s.split(',')
-                .map(|x| x.trim().to_string())
-                .filter(|x| !x.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    // Each frame at most once (a repeated id used to add one photo per repeat, past the cap).
+    let mut target_ids: Vec<String> = Vec::new();
+    for x in fields.get("frame_ids").map(|s| s.split(',').collect::<Vec<_>>()).unwrap_or_default() {
+        let x = x.trim();
+        if !x.is_empty() && !target_ids.iter().any(|t| t == x) {
+            target_ids.push(x.to_string());
+        }
+    }
     if target_ids.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "Select at least one frame album"));
+    }
+    if target_ids.len() > 50 {
+        return Err(err(StatusCode::BAD_REQUEST, "Too many frames in one upload"));
     }
 
     let mut frames = Vec::new();

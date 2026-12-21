@@ -410,7 +410,10 @@ async function refreshPushStatus() {
   else if (Notification.permission === "denied") pushUi.status = "blocked";
   else {
     try {
-      const sub = Notification.permission === "granted" ? await currentPushSubscription() : null;
+      let sub = Notification.permission === "granted" ? await currentPushSubscription() : null;
+      // If the server's push key changed, this subscription can't receive anything:
+      // quietly re-subscribe with the new key (permission is already granted).
+      if (sub) sub = await resubscribeIfKeyChanged(sub).catch(() => sub);
       pushUi.status = sub ? "on" : "off";
       // Keep the server's copy fresh (browsers rotate subscriptions now and then).
       if (sub) await sendSubscription(sub).catch(() => {});
@@ -419,6 +422,16 @@ async function refreshPushStatus() {
     }
   }
   renderNotifyUi();
+}
+
+async function resubscribeIfKeyChanged(sub) {
+  const cfg = await api("/api/push/config");
+  const want = b64urlToBytes(cfg.public_key);
+  const have = sub.options?.applicationServerKey ? new Uint8Array(sub.options.applicationServerKey) : null;
+  if (!have || (have.length === want.length && have.every((b, i) => b === want[i]))) return sub;
+  await sub.unsubscribe().catch(() => {});
+  const reg = await navigator.serviceWorker.ready;
+  return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: want });
 }
 
 async function sendSubscription(sub) {

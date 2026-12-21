@@ -24,6 +24,9 @@ const VAPID_SETTING: &str = "push_vapid_private";
 /// so a signed-in user can't make the server POST to arbitrary URLs.
 const ALLOWED_HOST_SUFFIXES: &[&str] = &[
     "fcm.googleapis.com",
+    "android.googleapis.com",
+    // Chrome has also issued subscriptions on other Google push hosts (e.g. jmt17.google.com).
+    "google.com",
     "push.services.mozilla.com",
     "push.apple.com",
     "notify.windows.com",
@@ -50,9 +53,18 @@ pub fn keys_valid(p256dh: &str, auth: &str) -> bool {
 
 fn load_or_create_key(db: &Database, cfg: &AppConfig) -> Result<SecretKey, String> {
     if let Some(enc) = db.setting_get(VAPID_SETTING) {
-        let b64 = crate::crypto::decrypt_secret(&enc, cfg)?;
-        let raw = B64.decode(b64).map_err(|_| "bad VAPID key".to_string())?;
-        return SecretKey::from_slice(&raw).map_err(|_| "bad VAPID key".to_string());
+        let stored = crate::crypto::decrypt_secret(&enc, cfg)
+            .ok()
+            .and_then(|b64| B64.decode(b64).ok())
+            .and_then(|raw| SecretKey::from_slice(&raw).ok());
+        if let Some(sk) = stored {
+            return Ok(sk);
+        }
+        // The server's encryption secret changed, so the old key is unreadable. Start over
+        // with a new key; existing subscriptions were made for the old one, so drop them
+        // (each phone re-subscribes the next time the app opens).
+        tracing::warn!("push: stored VAPID key unreadable (secret changed?); generating a new one");
+        let _ = db.delete_all_push_subscriptions();
     }
     let sk = SecretKey::random(&mut rand::rngs::OsRng);
     let enc = crate::crypto::encrypt_secret(&B64.encode(sk.to_bytes()), cfg)?;
