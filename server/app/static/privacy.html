@@ -3,7 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Privacy Policy — FrameHub</title>
+  <title>Privacy &amp; Security — FrameHub</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icons/icon.svg?v=22" />
   <style>
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -18,11 +19,31 @@
     h2 { font-size: 17px; margin-top: 28px; }
     .muted { color: #6b7280; font-size: 14px; margin-bottom: 28px; }
     a { color: #1d4ed8; }
+    .glance { background: #f8f7f4; border: 1px solid #e7e5df; border-radius: 14px; padding: 6px 22px 10px; margin: 8px 0 36px; }
+    .glance ul { list-style: none; padding: 0; margin: 0; }
+    .glance li { padding: 12px 0; border-top: 1px solid #e7e5df; }
+    .glance li:first-child { border-top: 0; }
+    .glance strong { display: block; font-size: 15px; }
+    .glance span { color: #374151; font-size: 15px; }
   </style>
 </head>
 <body>
-  <h1>FrameHub Privacy Policy</h1>
-  <p class="muted">Self-hosted E-Ink Photo Frame Studio</p>
+  <h1>Privacy &amp; Security</h1>
+  <p class="muted">How FrameHub keeps your photos and account safe.</p>
+
+  <section class="glance" aria-label="At a glance">
+    <ul>
+      <li><strong>Private by default</strong><span>Only people you give access to a frame can see its photos. Friends can send you a photo but can never see your album, and their photos wait for your OK.</span></li>
+      <li><strong>Delete means delete</strong><span>Deleting a photo removes its files from the server, not just from view.</span></li>
+      <li><strong>No passwords stored</strong><span>You sign in with Google (OpenID Connect with PKCE). FrameHub never sees or stores your password and receives only your name, email, and profile picture. You keep Google&rsquo;s 2-step verification and can revoke access anytime.</span></li>
+      <li><strong>Encrypted connections</strong><span>All traffic, from your phone and from the frames, uses HTTPS (TLS).</span></li>
+      <li><strong>Encrypted secrets</strong><span>Saved Wi-Fi passwords are stored with AES-256-GCM encryption.</span></li>
+      <li><strong>Encrypted notifications</strong><span>Phone alerts are encrypted end to end using the Web Push standard (aes128gcm).</span></li>
+      <li><strong>Tamper-proof sign-ins</strong><span>Sessions are signed with HMAC-SHA256 and expire after 30 days.</span></li>
+    </ul>
+  </section>
+
+  <h1 style="font-size:22px;">Privacy Policy</h1>
 
   <h2>Information We Collect</h2>
   <p>When you sign in with Google, FrameHub receives only your verified Google email address, display name, and profile picture URL (the standard <code>openid</code>, <code>email</code>, and <code>profile</code> scopes) solely to authenticate your account and associate you with your assigned e-ink photo frames.</p>
