@@ -879,6 +879,7 @@ bool downloadPhotoBin(const String &photoId, const String &sha) {
 RTC_DATA_ATTR static uint32_t g_prevAwakeMs = 0;
 RTC_DATA_ATTR static uint32_t g_prevRefreshMs = 0;
 static uint32_t g_refreshMsThisWake = 0;
+static bool g_usbThisWake = false;  // spent time in the USB charging monitor this wake
 static uint32_t g_wifiMsThisWake = 0;
 static const char *g_wakeReason = "boot";  // "timer" | "key" | "usb" | "boot"
 static bool g_resetReasonSent = false;
@@ -1512,8 +1513,9 @@ void runUsbConfigWindow(uint32_t durationMs) {
 
 void goToDeepSleepFor(uint64_t seconds) {
   uint64_t sleepUs = seconds * 1000000ULL;
-  // Battery wakes only: a plugged-in stretch can last hours and would skew the baseline.
-  if (!readBattery().usbCharging) {
+  // Battery wakes only: a plugged-in stretch can last hours and would skew the baseline,
+  // including the stretch that just ended with the cable being pulled.
+  if (!g_usbThisWake && !readBattery().usbCharging) {
     g_prevAwakeMs = millis();
     g_prevRefreshMs = g_refreshMsThisWake;
   } else {
@@ -1589,6 +1591,7 @@ void goToDeepSleep(bool rotatedNow = true, bool lowBattery = false) {
 //   - Both LEDs OFF immediately when USB-C is unplugged -> enters deep sleep
 void monitorUsbCharging() {
   Serial.println("[usb] Entering charging monitor (RED=charging, GREEN=full, OFF=unplugged).");
+  g_usbThisWake = true;
   uint32_t lastRefreshMs = millis();
   uint32_t lastCheckinMs = millis();
   const uint32_t refreshIntervalMs = static_cast<uint32_t>(max(1, cfg.refreshHours)) * 3600000UL;
