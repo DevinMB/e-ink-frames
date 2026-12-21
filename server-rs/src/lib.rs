@@ -765,7 +765,7 @@ pub async fn run_self_tests() -> Result<(), String> {
 
     // Consuming the single-use invite assigns Family circle + social_enabled=false + frame access, then burns it!
     let mom = state.db.upsert_google_user("mom@example.com", "Mom", "", "sub-mom", false)?;
-    assert!(state.db.consume_invite_for_user(&inv_id, &mom.id)?);
+    assert!(state.db.consume_invite_for_user(&inv_id, &mom.id, true)?);
     let mom_refreshed = state.db.list_users_with_memberships()?.into_iter().find(|u| u.id == mom.id).unwrap();
     assert!(!mom_refreshed.social_enabled);
     assert!(mom_refreshed.circles.iter().any(|c| c.name == "Family"));
@@ -1974,7 +1974,7 @@ pub async fn run_self_tests() -> Result<(), String> {
         let link_user = state
             .db
             .upsert_google_user("linkfriend@example.com", "Link Friend", "", "sub-linkfr", false)?;
-        assert!(state.db.consume_invite_for_user(&link_id, &link_user.id)?);
+        assert!(state.db.consume_invite_for_user(&link_id, &link_user.id, true)?);
         let link_inc = state.db.list_friendships_for_user(&link_user.id)?.incoming;
         assert_eq!(link_inc.len(), 1, "Invite-link user should get a welcome friend request from inviter");
         assert_eq!(link_inc[0].email, "ops-admin@example.com");
@@ -2610,8 +2610,75 @@ pub async fn run_self_tests() -> Result<(), String> {
         assert!(!state.metrics.snapshot().recent_events.iter().any(|e| e.origin.as_ref().is_some_and(|o| o.path.starts_with("/api/device/"))));
     }
 
+    // 29. Review fixes: presets stay admin-only, invites never demote, per-frame grants survive
+    //     admin edits, Wi-Fi saves are all-or-nothing, renamed frames keep their old slug.
+    {
+        let adm = state.db.create_invited_user("rev29-admin@example.com", "Rev Admin", "admin")?;
+        let own = state.db.create_invited_user("rev29-owner@example.com", "Rev Owner", "user")?;
+        let fa = state.db.create_frame("Rev Admin Frame", "", "landscape", 24, true, false, "spectra6_73", false)?;
+        let fb = state.db.create_frame("Rev Owner Frame", "", "landscape", 24, true, false, "spectra6_73", false)?;
+        state.db.grant_frame_owner(&fa.id, &adm.id, "test")?;
+        state.db.grant_frame_owner(&fb.id, &own.id, "test")?;
+        let preset = state.db.create_wifi_preset("Grandma", "GrandmaNet", "grandma-secret")?;
+
+        // (a) A non-admin can't attach a preset they weren't given; an admin can.
+        let nets = vec![(None, Some(preset.id.clone()), String::new(), None)];
+        let (_, got) = state.db.set_frame_wifi(&fb.id, &nets, None, false)?;
+        assert!(got.iter().all(|n| n.preset_id.is_none()), "owner attached an admin preset");
+        let manifest_pw = state.db.list_frame_wifi(&fb.id, true)?;
+        assert!(manifest_pw.iter().all(|n| n.pass.as_deref().unwrap_or("") != "grandma-secret"));
+        let (_, got) = state.db.set_frame_wifi(&fa.id, &nets, None, true)?;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].preset_id.as_deref(), Some(preset.id.as_str()));
+        // ...and a non-admin re-saving a frame that already has it keeps it.
+        let keep = vec![(Some(got[0].id.clone()), Some(preset.id.clone()), String::new(), None)];
+        let (_, got2) = state.db.set_frame_wifi(&fa.id, &keep, None, false)?;
+        assert_eq!(got2[0].preset_id.as_deref(), Some(preset.id.as_str()));
+
+        // (b) A save that can't finish leaves the old networks in place: borrowing another
+        //     frame's row id no longer collides, and the frame still has its network.
+        let (_, home) = state.db.set_frame_wifi(&fb.id, &[(None, None, "HomeNet".into(), Some("pw-home".into()))], None, false)?;
+        let steal = vec![(Some(got2[0].id.clone()), None, "Other".into(), Some("x".into()))];
+        state.db.set_frame_wifi(&fb.id, &steal, None, false)?;
+        assert_eq!(state.db.list_frame_wifi(&fa.id, false)?.len(), 1, "other frame's row untouched");
+        assert!(!home.is_empty());
+
+        // (c) Admin edits of someone's frame list keep "can see sensitive" on frames that stay.
+        state.db.owner_update_frame_member(&fb.id, &adm.id, None, None).ok();
+        state.db.set_user_frame_memberships(&own.id, &[(fb.id.clone(), "owner".into())], "test")?;
+        let viewer = state.db.create_invited_user("rev29-viewer@example.com", "Rev Viewer", "user")?;
+        state.db.set_user_frame_memberships(&viewer.id, &[(fb.id.clone(), "viewer".into())], "test")?;
+        assert!(state.db.owner_update_frame_member(&fb.id, &viewer.id, None, Some(true))?);
+        assert!(state.db.can_user_view_sensitive(&fb.id, &viewer.id)?);
+        state.db.set_user_frame_memberships(&viewer.id, &[(fb.id.clone(), "viewer".into()), (fa.id.clone(), "editor".into())], "admin")?;
+        assert!(state.db.can_user_view_sensitive(&fb.id, &viewer.id)?, "grant survived the admin save");
+
+        // (d) Inviting an existing account (or re-using an invite link) never demotes.
+        let (same, existed) = state.db.create_or_find_invited_user("rev29-admin@example.com", "", "user")?;
+        assert!(existed);
+        assert_eq!(same.role, "admin");
+        state.db.add_frame_membership_keep_higher(&fb.id, &own.id, "editor", "test")?;
+        assert_eq!(state.db.get_membership_role(&fb.id, &own.id)?.as_deref(), Some("owner"));
+        let link = state.db.create_invite_link("rev29", None, Some(&fb.id), "viewer", false, 5, None, "rev29-admin@example.com")?;
+        assert!(state.db.consume_invite_for_user(&link.id, &own.id, false)?);
+        assert_eq!(state.db.get_membership_role(&fb.id, &own.id)?.as_deref(), Some("owner"));
+        assert!(state.db.get_user(&own.id)?.unwrap().social_enabled, "existing account keeps its social flag");
+
+        // (e) Friend notes are off on 18+ frames.
+        state.db.update_frame(&fb.id, None, None, None, None, None, None, None, None, None, None, Some(true), Some(true))?;
+        assert!(!state.db.is_friend_of_frame_editor(&fb.id, &adm.id)?);
+
+        // (f) Renaming a frame before its first check-in keeps the old slug working.
+        let old_slug = fb.slug.clone();
+        let renamed = state.db.update_frame(&fb.id, Some("Rev Owner Kitchen"), None, None, None, None, None, None, None, None, None, None, None)?.unwrap();
+        assert_ne!(renamed.slug, old_slug);
+        assert_eq!(state.db.get_frame_by_slug(&old_slug)?.map(|f| f.id), Some(fb.id.clone()));
+        let clash = state.db.create_frame("Rev Owner Frame", "", "landscape", 24, true, false, "spectra6_73", false)?;
+        assert_ne!(clash.slug, old_slug, "a new frame can't take a slug a board may still use");
+    }
+
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 28 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 29 SUITES PASSED");
     Ok(())
 }
 
