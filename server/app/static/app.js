@@ -818,8 +818,10 @@ function renderHomeView() {
   const frSec = $("#homeFriendsSection");
   // Without a frame of your own, friends' frames are the main thing you use: put them first.
   const framesSec = grid.closest(".home-section");
-  if (!fCount && !isAdminUser()) framesSec.before(frSec);
+  const friendsFirst = !fCount && !isAdminUser();
+  if (friendsFirst) framesSec.before(frSec);
   else framesSec.after(frSec);
+  frSec.classList.toggle("friends-first", friendsFirst); // no divider when nothing sits above it
   // Discovery comes after the things you already use (your frames, friends' frames).
   const circleSec = $("#homeCircleSection");
   if (circleSec) (fCount || isAdminUser() ? frSec : framesSec).after(circleSec);
@@ -981,6 +983,14 @@ function ownerNames(owners) {
   return `${first.slice(0, -1).join(", ")} & ${first[first.length - 1]}`;
 }
 
+// "Den" owned by Lou -> "Lou's Den"; names that already say whose they are stay as-is.
+function friendFrameLabel(frameName, owners) {
+  if (owners.length !== 1) return frameName;
+  const first = (owners[0].name || owners[0].email || "").split(" ")[0];
+  if (!first || /['’]s\b/i.test(frameName) || frameName.toLowerCase().includes(first.toLowerCase())) return frameName;
+  return `${first}'s ${frameName}`;
+}
+
 function friendFrameCard({ frame, owners }) {
   const card = document.createElement("article");
   card.className = "friend-frame-card";
@@ -992,13 +1002,14 @@ function friendFrameCard({ frame, owners }) {
   owners.slice(0, 3).forEach((o) => faces.appendChild(makeAvatarEl(o.name, o.email, o.avatar_url)));
   const titles = document.createElement("div");
   titles.className = "friend-frame-titles";
-  const nm = document.createElement("div");
-  nm.className = "friend-frame-name";
-  nm.textContent = frame.name;
+  // Person first, then their frame ("Lou" / "Lou's Den"), so it reads as someone else's.
   const who = document.createElement("div");
   who.className = "friend-frame-owners";
   who.textContent = ownerNames(owners);
-  titles.append(nm, who);
+  const nm = document.createElement("div");
+  nm.className = "friend-frame-name";
+  nm.textContent = friendFrameLabel(frame.name, owners);
+  titles.append(who, nm);
   head.append(faces, titles);
 
   const note = document.createElement("button");
@@ -1014,8 +1025,8 @@ function friendFrameCard({ frame, owners }) {
   if (frame.friend_photo_mode && frame.friend_photo_mode !== "off") {
     const drop = document.createElement("button");
     drop.type = "button";
-    drop.className = "btn-primary-pill btn-sm";
-    drop.textContent = "Send a photo";
+    drop.className = "btn-secondary btn-sm";
+    drop.textContent = `Send ${ownerNames(owners)} a photo`;
     drop.addEventListener("click", () => openFriendDropModal(frame, { name: ownerNames(owners) }));
     acts.appendChild(drop);
   }
