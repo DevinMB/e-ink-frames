@@ -525,12 +525,32 @@ pub fn site_credit() -> Value {
     json!({ "name": name, "url": url })
 }
 
+/// Facebook, Messenger, Instagram and similar apps open links in their own browser,
+/// where phone notifications and "Add to Home Screen" don't work.
+pub fn is_inapp_browser(ua: &str) -> bool {
+    ["FBAN/", "FBAV/", "FB_IAB", "Instagram", "musical_ly", "BytedanceWebview", "Snapchat", " Line/"]
+        .iter()
+        .any(|m| ua.contains(m))
+}
+
+#[derive(Deserialize, Default)]
+pub struct AuthStatusQuery {
+    /// "1" when the page runs as the installed home-screen app.
+    pub app: Option<String>,
+}
+
 pub async fn auth_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    q: Option<Query<AuthStatusQuery>>,
 ) -> Json<Value> {
     let user = auth::resolve_user(&headers, &state.cfg, &state.db);
+    if let Some(u) = user.as_ref().filter(|u| u.id != "local-admin") {
+        let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let homescreen = q.as_ref().and_then(|q| q.app.as_deref()) == Some("1");
+        let _ = state.db.note_client_kind(&u.id, is_inapp_browser(ua), homescreen);
+    }
     let home = security::is_home_network(&headers, peer.map(|c| c.0));
     Json(json!({
         "auth_required": state.cfg.auth_required(),
@@ -1861,9 +1881,11 @@ pub async fn api_admin_metrics(
     let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
     let live = state.metrics.snapshot();
     let db_stats = state.db.collect_observability_stats().map_err(db_err)?;
+    let engagement = state.db.engagement_stats().map_err(db_err)?;
     let base = auth::request_base_url(&headers, &state.cfg);
     Ok(Json(json!({
         "generated_at": crate::db::utc_now_iso(),
+        "engagement": engagement,
         "version": {
             "commit": state.cfg.app_commit,
             "latest_firmware": FIRMWARE_VERSION,

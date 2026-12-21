@@ -960,6 +960,16 @@ impl Database {
             )
             .map_err(|e| e.to_string())?;
         }
+        // Adoption signals (dates only, never browser details): last time someone opened
+        // FrameHub inside an app's built-in browser, and last time from the home-screen app.
+        for (col, ddl) in [
+            ("last_inapp_at", "ALTER TABLE users ADD COLUMN last_inapp_at TEXT"),
+            ("last_homescreen_at", "ALTER TABLE users ADD COLUMN last_homescreen_at TEXT"),
+        ] {
+            if !user_cols.contains(col) {
+                conn.execute(ddl, []).map_err(|e| e.to_string())?;
+            }
+        }
         if !user_cols.contains("circle_hidden") {
             conn.execute(
                 "ALTER TABLE users ADD COLUMN circle_hidden INTEGER NOT NULL DEFAULT 0",
@@ -4198,6 +4208,56 @@ impl Database {
             .execute("DELETE FROM invite_links WHERE id = ?1", params![invite_id])
             .map_err(|e| e.to_string())?;
         Ok(n > 0)
+    }
+
+    /// Remember (at most once a day) that this person opened FrameHub from an app's
+    /// built-in browser and/or the home-screen app. Only dates are stored.
+    pub fn note_client_kind(&self, user_id: &str, inapp: bool, homescreen: bool) -> Result<(), String> {
+        if !inapp && !homescreen {
+            return Ok(());
+        }
+        let now = utc_now_iso();
+        let day_ago = (Utc::now() - chrono::Duration::hours(20)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        for (on, col) in [(inapp, "last_inapp_at"), (homescreen, "last_homescreen_at")] {
+            if on {
+                conn.execute(
+                    &format!("UPDATE users SET {col} = ?1 WHERE id = ?2 AND ({col} IS NULL OR {col} < ?3)"),
+                    params![now, user_id, day_ago],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adoption numbers for the admin Health page: active people, how many have phone
+    /// notifications on, and who used an in-app browser / the home-screen app (30 days).
+    pub fn engagement_stats(&self) -> Result<serde_json::Value, String> {
+        let since = (Utc::now() - chrono::Duration::days(30)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let one = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<i64, String> {
+            conn.query_row(sql, p, |r| r.get(0)).map_err(|e| e.to_string())
+        };
+        let people = one("SELECT COUNT(*) FROM users WHERE is_active = 1", &[])?;
+        let notify = one(
+            "SELECT COUNT(DISTINCT ps.user_id) FROM push_subscriptions ps JOIN users u ON u.id = ps.user_id WHERE u.is_active = 1",
+            &[],
+        )?;
+        let inapp = one("SELECT COUNT(*) FROM users WHERE is_active = 1 AND last_inapp_at >= ?1", &[&since])?;
+        let inapp_no_notify = one(
+            "SELECT COUNT(*) FROM users u WHERE u.is_active = 1 AND u.last_inapp_at >= ?1
+               AND NOT EXISTS (SELECT 1 FROM push_subscriptions ps WHERE ps.user_id = u.id)",
+            &[&since],
+        )?;
+        let homescreen = one("SELECT COUNT(*) FROM users WHERE is_active = 1 AND last_homescreen_at >= ?1", &[&since])?;
+        Ok(serde_json::json!({
+            "people": people,
+            "notifications_on": notify,
+            "inapp_30d": inapp,
+            "inapp_without_notifications_30d": inapp_no_notify,
+            "homescreen_30d": homescreen,
+        }))
     }
 
     pub fn collect_observability_stats(&self) -> Result<ObservabilityDbStats, String> {

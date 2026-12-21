@@ -581,7 +581,8 @@ function renderSigninCredit(credit) {
 async function initAuthAndLoad() {
   registerPwaServiceWorker();
   try {
-    const status = await api("/api/auth/status");
+    // "?app=1" lets the admin Health page count how many people use the home-screen app.
+    const status = await api(`/api/auth/status${isStandaloneApp() ? "?app=1" : ""}`);
     state.authRequired = Boolean(status.auth_required);
     state.user = status.user || null;
 
@@ -4895,6 +4896,53 @@ function renderClientErrors(ce) {
   }
 }
 
+// How people use FrameHub: notifications on, in-app browsers, home-screen app.
+// Helps decide whether nudges (like an "Open in Safari" tip) are worth adding.
+function renderAdoptionKpis(e) {
+  const wrap = $("#obsAdoptionKpis");
+  if (!wrap) return;
+  wrap.textContent = "";
+  if (!e) return;
+  const people = e.people || 0;
+  const pct = (n) => (people ? `${Math.round((n / people) * 100)}%` : "—");
+  const tiles = [
+    {
+      label: "Notifications on",
+      val: `${e.notifications_on || 0} of ${people}`,
+      sub: `${pct(e.notifications_on || 0)} of people get a phone alert when a friend's photo waits`,
+      title: "People with phone notifications turned on, on at least one device.",
+    },
+    {
+      label: "Home-screen app",
+      val: `${e.homescreen_30d || 0} of ${people}`,
+      sub: `${pct(e.homescreen_30d || 0)} opened FrameHub from their home screen in the last 30 days`,
+      title: "People who opened FrameHub as an installed app (Add to Home Screen) at least once in 30 days.",
+    },
+    {
+      label: "In-app browsers",
+      val: `${e.inapp_30d || 0} of ${people}`,
+      sub: `${e.inapp_without_notifications_30d || 0} of them have no notifications · last 30 days`,
+      title: "People who opened FrameHub inside Messenger, Facebook, Instagram or similar, where notifications and Add to Home Screen don't work.",
+    },
+  ];
+  for (const c of tiles) {
+    const div = document.createElement("div");
+    div.className = "obs-kpi";
+    div.title = c.title;
+    const lbl = document.createElement("div");
+    lbl.className = "obs-kpi-label";
+    lbl.textContent = c.label;
+    const val = document.createElement("div");
+    val.className = "obs-kpi-val";
+    val.textContent = c.val;
+    const sub = document.createElement("div");
+    sub.className = "obs-kpi-sub";
+    sub.textContent = c.sub;
+    div.append(lbl, val, sub);
+    wrap.appendChild(div);
+  }
+}
+
 function renderObservabilityDashboard(data) {
   const live = data.live || {};
   const db = data.db || {};
@@ -4976,6 +5024,7 @@ function renderObservabilityDashboard(data) {
     kpiWrap.appendChild(div);
   }
 
+  renderAdoptionKpis(data.engagement);
   renderTrafficChart(live.timeline_60m || []);
   renderActivityChart(db.daily_activity_7d || []);
 
