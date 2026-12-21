@@ -358,7 +358,9 @@ class BoardParams:
     btn_height: float = 9.92        # tactile cap tip above the component face
     usb_h: float = 3.5              # USB-C receptacle height on the component face
     # placement in the frame (front view)
-    left_x: float = -41.6           # board left edge x  -> ribbon centre at x = +1.3
+    # First print (left_x = -41.6) held the glass 5 mm off its seat: board, bosses,
+    # buttons and USB tunnel all move 5 mm left. The battery bay stays put.
+    left_x: float = -46.6           # board left edge x  -> ribbon centre at x = -3.7
     notch_end_y: float = -67.5      # folded notch end y (glass bottom edge is at -57.35)
 
 
@@ -465,7 +467,7 @@ def build_photopainter_backplate(p: FrameParams) -> m3d.Manifold:
         back = back - m3d.Manifold.cylinder(boss_h + 0.2, 1.1, 1.1, 20).translate((hx, hy, Z_COMP_FACE - 7.0))
 
     # Battery bay (63.2 x 41.2 x 4.3 cell) with 3 mm retaining lips.
-    bat_cx = bx1 + 3.0 + 41.7 / 2.0
+    bat_cx = 23.36 + 3.0 + 41.7 / 2.0   # fixed where the first print had it
     bat_in = rounded_rect(41.7, 64.2, 1.5, cx=bat_cx, cy=0.0)
     bat_wall = bat_in.buffer(1.6, resolution=8).difference(bat_in).difference(
         sg.box(bat_cx - 41.7 / 2 - 2.0, 24.0, bat_cx - 41.7 / 2 + 0.1, 33.0))  # wire exit toward BAT
