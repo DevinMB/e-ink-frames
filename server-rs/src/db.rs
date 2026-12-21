@@ -278,6 +278,9 @@ pub struct FriendFrameBrief {
     pub latest_note_body: Option<String>,
     pub latest_note_author: Option<String>,
     pub friend_photo_mode: String,
+    /// So a friend's photo is framed for this frame's shape, not the sender's.
+    pub orientation: String,
+    pub display_profile: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -3392,7 +3395,9 @@ impl Database {
                                   WHEN rl.rule = 'block' THEN 'off'
                                   WHEN rl.rule = 'auto' THEN 'auto'
                                   ELSE fr.friend_photo_mode
-                                END AS friend_photo_mode
+                                END AS friend_photo_mode,
+                                COALESCE(fr.orientation, 'landscape'),
+                                COALESCE(fr.display_profile, 'spectra6_73')
                          FROM frame_memberships fm
                          INNER JOIN frames fr ON fr.id = fm.frame_id
                          LEFT JOIN frame_friend_rules rl ON rl.frame_id = fr.id AND rl.user_id = ?2
@@ -3415,6 +3420,8 @@ impl Database {
                             friend_photo_mode: r
                                 .get::<_, Option<String>>(6)?
                                 .unwrap_or_else(|| "off".to_string()),
+                            orientation: r.get(7)?,
+                            display_profile: r.get(8)?,
                         })
                     })
                     .map_err(|e| e.to_string())?

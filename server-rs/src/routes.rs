@@ -3598,6 +3598,30 @@ pub async fn api_pin_photo(
     })))
 }
 
+/// The settings a photo was last rendered with (crop, rotation, tone), so the editor opens
+/// where the person left it instead of from defaults.
+pub async fn api_get_photo_render_opts(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((frame_id, photo_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let frame = state
+        .db
+        .get_frame(&frame_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    auth::require_frame_access(&user, &frame_id, "editor", &state.db).map_err(from_auth_err)?;
+    let photo = state
+        .db
+        .get_photo(&frame_id, &photo_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Photo not found"))?;
+    let saved = state.db.get_photo_render_opts(&photo.id).map_err(db_err)?.is_some();
+    let opts = stored_render_opts(&state, &frame, &photo);
+    Ok(Json(json!({ "saved": saved, "render_opts": opts })))
+}
+
 pub async fn api_delete_photo(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
