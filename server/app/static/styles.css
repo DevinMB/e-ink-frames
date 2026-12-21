@@ -3946,9 +3946,8 @@ body.diary-active .admin-body {
 /* ---------- Getting Started Banner & Responsive Guided Tour ---------- */
 
 .sidebar-footer-links {
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
   gap: 2px;
   margin-top: 6px;
 }
@@ -5337,6 +5336,29 @@ body.admin-open .diary-fab-wrap {
   .signin-credit:hover {
     color: var(--ink);
   }
+}
+
+.signin-privacy {
+  display: block;
+  margin-top: 14px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--ink-soft);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+@media (hover: hover) {
+  .signin-privacy:hover {
+    color: var(--ink);
+  }
+}
+
+a.sidebar-util-btn {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+  color: var(--ink-muted);
 }
 
 /* ---------- Admin: People ---------- */

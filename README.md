@@ -21,6 +21,17 @@ Three battery-powered **7.3" E Ink Spectra 6** full-color photo frames — inclu
   - Snap-in desk kickstand, optional stock wood-frame magnet adapter plate, and 15-minute tolerance test coupon
 - **CI/CD & Security:** Automated GitHub Actions (`.github/workflows/ci.yml`: build → `pytest` inside image → `HEALTHCHECK` smoke test → Trivy CVE scan → GHCR push) + Dependabot updates.
 
+## Privacy & Security
+- **Private by default:** only people you give access to a frame can see its photos. Friends can send a photo but never see your album, and their photos wait for your OK.
+- **Delete means delete:** deleting a photo removes its files from the server, not just from view.
+- **No passwords stored:** sign-in is Google (OpenID Connect with PKCE). FrameHub never sees your password and receives only name, email, and profile picture.
+- **Encrypted connections:** all traffic, from phones and from the frames, uses HTTPS (TLS).
+- **Encrypted secrets:** saved Wi-Fi passwords are stored with AES-256-GCM.
+- **Encrypted notifications:** phone alerts are end-to-end encrypted with the Web Push standard (aes128gcm).
+- **Tamper-proof sign-ins:** sessions are signed with HMAC-SHA256 and expire after 30 days.
+
+The same list is in the app at `/privacy`.
+
 ## Quick Start (Local)
 ```bash
 docker compose -f server/docker-compose.yml up -d --build
