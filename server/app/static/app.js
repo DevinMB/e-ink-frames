@@ -41,6 +41,8 @@ function getDisplayProfile(profileId) {
 }
 
 function activeDisplayProfile() {
+  // Sending to a friend's frame: frame the photo for their screen.
+  if (crop.friendDropTarget?.displayProfile) return getDisplayProfile(crop.friendDropTarget.displayProfile);
   const f = activeFrame();
   return getDisplayProfile(f?.display_profile || "spectra6_73");
 }
@@ -196,7 +198,10 @@ async function api(url, opts = {}) {
     if (diary.on && !url.startsWith("/api/usage")) {
       diaryRecord("error", { name: `${fetchOpts.method || "GET"} ${url.split("?")[0]}`, outcome: String(res.status), detail: msg });
     }
-    throw new Error(msg);
+    const e = new Error(msg);
+    e.status = res.status;
+    e.retryAfter = Number(res.headers.get("Retry-After")) || 0;
+    throw e;
   }
   return res.json();
 }
@@ -1189,14 +1194,29 @@ function renderFrameStatus(frame, approvedPhotos) {
   const thumb = $("#fsThumb");
   const img = $("#fsThumbImg");
   const cur = approvedPhotos.find((p) => p.id === frame.current_photo_id);
-  const isPrivate = Boolean(cur && cur.is_sensitive && (frame.guest_mode || !state.revealedSensitivePhotos.has(cur.id)));
+  // Same shields as the photo grid: 18+ frames stay blurred until revealed, and sensitive
+  // photos until revealed (always in Guest Mode). A tap reveals; it never skips the shield.
+  const nsfwShield = Boolean(cur && frame.is_nsfw && !state.revealedNsfwFrames.has(frame.id));
+  const sensShield = Boolean(cur && cur.is_sensitive && (frame.guest_mode || !state.revealedSensitivePhotos.has(cur.id)));
+  const isPrivate = nsfwShield || sensShield;
   thumb.classList.toggle("is-empty", !cur);
   thumb.classList.toggle("is-private", isPrivate);
   $("#fsThumbPrivate").classList.toggle("hidden", !isPrivate);
   if (cur) {
     img.src = cur.preview_url;
     img.classList.remove("hidden");
-    thumb.onclick = () => openLightbox(cur);
+    thumb.onclick = () => {
+      if (nsfwShield) {
+        state.revealedNsfwFrames.add(frame.id);
+        renderStage();
+      } else if (sensShield) {
+        if (frame.guest_mode) return;
+        state.revealedSensitivePhotos.add(cur.id);
+        renderStage();
+      } else {
+        openLightbox(cur);
+      }
+    };
     $("#fsTitle").textContent = cur.caption || "Untitled photo";
   } else {
     img.removeAttribute("src");
@@ -1344,6 +1364,16 @@ function renderStage() {
         img.src = p.preview_url + bust;
         img.alt = "";
         thumb.appendChild(img);
+        const pendShield = (isNsfw && !nsfwRevealed) || (p.is_sensitive && !state.revealedSensitivePhotos.has(p.id));
+        if (pendShield) {
+          thumb.classList.add("is-shielded");
+          thumb.title = "Tap to reveal";
+          thumb.addEventListener("click", () => {
+            if (isNsfw && !nsfwRevealed) state.revealedNsfwFrames.add(frame.id);
+            else state.revealedSensitivePhotos.add(p.id);
+            renderStage();
+          });
+        }
 
         const body = document.createElement("div");
         body.className = "pending-drop-body";
@@ -1570,7 +1600,10 @@ function openFriendDropModal(frame, friend) {
     frameName: frame.name,
     friendName: friend.name || friend.email,
     mode: frame.friend_photo_mode || "approve",
+    displayProfile: frame.display_profile || "spectra6_73",
   };
+  // The server renders for the friend's frame shape, so crop for it too.
+  setOrientation(frame.orientation === "portrait" ? "portrait" : "landscape");
   $("#uploadModalTitle").textContent = `Send photo to ${frame.name}`;
   $("#uploadTargetsGroup")?.classList.add("hidden");
   $("#pinImmediateLabel")?.classList.add("hidden");
@@ -1722,6 +1755,42 @@ function applySmartDefaultFit() {
   updateFitPillsUi();
 }
 
+function applySavedRenderOpts(o) {
+  crop.rotateDeg = [0, 90, 180, 270].includes(Number(o.rotate_deg)) ? Number(o.rotate_deg) : 0;
+  rebuildRotatedSource();
+  if (o.fit_mode === "fill" || o.fit_mode === "contain") {
+    crop.fitMode = o.fit_mode;
+    crop.matteColor = o.matte_color === "black" ? "black" : "white";
+    updateFitPillsUi();
+  } else {
+    applySmartDefaultFit();
+  }
+  const setSlider = (key, id, valId, v) => {
+    if (!Number.isFinite(v)) return;
+    crop[key] = v;
+    $(id).value = String(v);
+    $(valId).textContent = v.toFixed(2);
+  };
+  setSlider("brightness", "#brightnessSlider", "#valBrightness", Number(o.brightness));
+  setSlider("contrast", "#contrastSlider", "#valContrast", Number(o.contrast));
+  setSlider("saturation", "#saturationSlider", "#valSaturation", Number(o.saturation));
+  // Turn the saved crop rectangle back into zoom + pan (the inverse of computeCropRect).
+  crop.zoom = 1.0;
+  crop.offsetX = 0;
+  crop.offsetY = 0;
+  const base = computeCropRect();
+  const cw = Number(o.crop_w);
+  if (Number.isFinite(cw) && cw > 0) {
+    crop.zoom = Math.min(3, Math.max(1, base.w / cw));
+    const w = base.w / crop.zoom;
+    const h = base.h / crop.zoom;
+    crop.offsetX = Number(o.crop_x) - (1 - w) / 2 || 0;
+    crop.offsetY = Number(o.crop_y) - (1 - h) / 2 || 0;
+    computeCropRect(); // clamps the pan to what's valid
+  }
+  $("#zoomSlider").value = String(crop.zoom);
+}
+
 function openEditPhotoModal(photo) {
   if (!photo || !canEditActiveFrame()) return;
   resetCropStudio();
@@ -1741,17 +1810,27 @@ function openEditPhotoModal(photo) {
   $("#submitUploadBtn").textContent = "Loading photo...";
   $("#uploadModal").classList.remove("hidden");
 
+  // Start from how this photo was last framed (crop, rotation, tone), not from defaults.
+  const savedOpts = api(`/api/frames/${photo.frame_id}/photos/${photo.id}/render-opts`)
+    .then((r) => (r && r.saved ? r.render_opts : null))
+    .catch(() => null);
+
   const img = new Image();
   img.crossOrigin = "same-origin";
-  img.onload = () => {
+  img.onload = async () => {
     crop.img = img;
     crop.rotateDeg = 0;
     crop.zoom = 1.0;
     crop.offsetX = 0;
     crop.offsetY = 0;
     $("#zoomSlider").value = "1";
-    rebuildRotatedSource();
-    applySmartDefaultFit();
+    const o = await savedOpts;
+    if (crop.editingPhoto !== photo) return;
+    if (o) applySavedRenderOpts(o);
+    else {
+      rebuildRotatedSource();
+      applySmartDefaultFit();
+    }
     $("#submitUploadBtn").disabled = false;
     $("#submitUploadBtn").textContent = "Save changes";
     drawCropCanvas();
@@ -2086,10 +2165,13 @@ async function submitBatchUpload() {
   $("#batchProgressWrap").classList.remove("hidden");
 
   let done = 0;
+  const total = files.length;
   try {
-    for (const file of files) {
-      $("#batchProgressLabel").textContent = `Dithering & uploading ${done + 1} of ${files.length}...`;
-      const pct = Math.round((done / files.length) * 100);
+    // Work through a copy; each photo that uploads leaves the queue, so pressing Upload
+    // again after a failure only sends the ones that haven't gone yet (no duplicates).
+    for (const file of [...files]) {
+      $("#batchProgressLabel").textContent = `Dithering & uploading ${done + 1} of ${total}...`;
+      const pct = Math.round((done / total) * 100);
       $("#batchProgressPct").textContent = `${pct}%`;
       $("#batchProgressFill").style.width = `${pct}%`;
 
@@ -2110,8 +2192,23 @@ async function submitBatchUpload() {
       form.append("saturation", String(DEFAULT_SATURATION));
       form.append("pin_immediately", "false");
       form.append("is_sensitive", $("#batchSensitiveCheckbox")?.checked ? "true" : "false");
-      await api("/api/photos/upload", { method: "POST", body: form });
+      // The server allows about 30 uploads a minute; on "too many", wait and carry on.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await api("/api/photos/upload", { method: "POST", body: form });
+          break;
+        } catch (err) {
+          if (err.status !== 429 || attempt >= 3) throw err;
+          const waitS = Math.min(90, err.retryAfter || 60);
+          for (let left = waitS; left > 0; left--) {
+            $("#batchProgressLabel").textContent = `Pausing for the server — continuing in ${left}s (${done} of ${total} done)`;
+            await new Promise((r) => setTimeout(r, 1000));
+          }
+        }
+      }
       done++;
+      const idx = state.batchFiles.indexOf(file);
+      if (idx >= 0) state.batchFiles.splice(idx, 1);
     }
     $("#batchProgressPct").textContent = "100%";
     $("#batchProgressFill").style.width = "100%";
@@ -2119,7 +2216,7 @@ async function submitBatchUpload() {
     toast(`Uploaded ${done} photos to ${selectedIds.length} frame${selectedIds.length > 1 ? "s" : ""}`);
     await loadFrames(true);
   } catch (err) {
-    toast(`Stopped at ${done}/${files.length}: ${err.message}`);
+    toast(`Stopped at ${done}/${total}: ${err.message}. Press Upload again to send the rest.`);
   } finally {
     btn.disabled = false;
     btn.textContent = "Upload to frames";
@@ -2207,7 +2304,8 @@ async function submitUpload() {
     return;
   }
 
-  if (state.batchFiles.length > 1) return submitBatchUpload();
+  // Batch mode stays batch mode even when a retry has only one photo left to send.
+  if (state.batchFiles.length > 0 && !$("#batchStudio").classList.contains("hidden")) return submitBatchUpload();
   if (!crop.file || !crop.img) return;
   const selectedIds = $$("#frameCheckboxes input:checked").map((el) => el.value);
   if (!selectedIds.length) {
@@ -4989,7 +5087,8 @@ function diaryRecord(kind, fields = {}) {
     ms: fields.ms != null ? Math.max(0, Math.round(fields.ms)) : null,
     detail: String(fields.detail || "").slice(0, 2000),
   });
-  if (diary.queue.length >= 25 || kind === "note") {
+  // Notes are flushed by their submit handler, which waits for the result.
+  if (diary.queue.length >= 25 && kind !== "note") {
     diaryFlush(false);
   } else if (!diary.flushTimer) {
     diary.flushTimer = setTimeout(() => diaryFlush(false), 5000);
@@ -4999,14 +5098,22 @@ function diaryRecord(kind, fields = {}) {
 function diaryFlush(leaving = false) {
   clearTimeout(diary.flushTimer);
   diary.flushTimer = null;
-  if (!diary.on || !isAdminUser() || !diary.queue.length) return Promise.resolve();
+  if (!diary.on || !isAdminUser() || !diary.queue.length) return Promise.resolve(true);
   const batch = diary.queue.splice(0, 50);
+  // Resolves true when saved. On failure the batch goes back in the queue (bounded).
+  const requeue = () => {
+    diary.queue.unshift(...batch);
+    if (diary.queue.length > 200) diary.queue.length = 200;
+    return false;
+  };
   return fetch("/api/usage/events", {
     method: "POST",
     keepalive: leaving,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ events: batch }),
-  }).catch(() => {});
+  })
+    .then((res) => (res.ok ? true : requeue()))
+    .catch(requeue);
 }
 
 function diaryTrackScreenChange() {
@@ -5021,7 +5128,9 @@ function diaryTrackScreenChange() {
   diary.currentPage = next;
   diary.pageSince = document.visibilityState === "visible" ? Date.now() : null;
   if (!$("#diaryNoteForm")?.classList.contains("hidden")) {
-    $("#diaryNoteCtx").textContent = `${next} · ${diaryViewport()}`;
+    // Only write when it changes: the page watcher sees every write and would loop.
+    const ctx = `${next} · ${diaryViewport()}`;
+    if ($("#diaryNoteCtx").textContent !== ctx) $("#diaryNoteCtx").textContent = ctx;
   }
 }
 
@@ -6284,7 +6393,12 @@ function bindEvents() {
     const txt = $("#diaryNoteText").value.trim();
     if (!txt) return;
     diaryRecord("note", { page: diaryCurrentPage(), name: diaryViewport(), detail: txt });
-    await diaryFlush(false);
+    if (!(await diaryFlush(false))) {
+      // The text stays in the box for a retry, so don't also keep a queued copy.
+      diary.queue = diary.queue.filter((ev) => !(ev.kind === "note" && ev.detail === txt.slice(0, 2000)));
+      toast("Couldn't save the note. It's kept here; try again.");
+      return;
+    }
     $("#diaryNoteText").value = "";
     $("#diaryNoteForm").classList.add("hidden");
     const lbl = $("#diaryNoteBtnLabel");
@@ -6554,8 +6668,8 @@ function bindEvents() {
       }
       closeModal("loginModal");
       $("#logoutBtn").classList.remove("hidden");
-      await loadFrames(false);
-      renderGettingStartedBanners();
+      // Run the full signed-in start-up (user, displays, shared photo, deep link, push).
+      await initAuthAndLoad();
     } catch (err) {
       toast(err.message);
     } finally {
@@ -6590,7 +6704,14 @@ function bindEvents() {
 
   // Orientation toggles, rotate, fit-mode pills & sliders
   $$(".pill-btn").forEach((btn) => {
-    btn.addEventListener("click", () => setOrientation(btn.dataset.orient));
+    btn.addEventListener("click", () => {
+      // A friend's frame has a fixed shape; the server would ignore any other choice.
+      if (crop.friendDropTarget) {
+        toast("Photos for a friend's frame match its shape");
+        return;
+      }
+      setOrientation(btn.dataset.orient);
+    });
   });
   $("#rotateLeftBtn")?.addEventListener("click", () => rotateCrop(-90));
   $("#rotateRightBtn")?.addEventListener("click", () => rotateCrop(90));

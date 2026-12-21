@@ -5847,3 +5847,7 @@ button.pa-row {
   background: #f3f4f6;
   color: #4b5563;
 }
+
+/* Pending friend photos follow the same blur shields as the grid */
+.pending-drop-thumb.is-shielded { cursor: pointer; overflow: hidden; }
+.pending-drop-thumb.is-shielded img { filter: blur(14px) saturate(0.6); transform: scale(1.1); }

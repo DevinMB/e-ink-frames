@@ -1,5 +1,5 @@
 /* FrameHub PWA Service Worker — app-shell cache, Web Share Target handoff, push notifications */
-const CACHE_NAME = "framehub-shell-v54";
+const CACHE_NAME = "framehub-shell-v55";
 const SHELL_URLS = [
   "/manifest.webmanifest",
   "/static/icons/icon.svg",
@@ -17,7 +17,8 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      // Keep the shared-photo hand-off cache: a photo shared just before an update must survive.
+      Promise.all(keys.filter((k) => k !== CACHE_NAME && k !== "framehub-shared-photo").map((k) => caches.delete(k)))
     )
   );
   self.clients.claim();

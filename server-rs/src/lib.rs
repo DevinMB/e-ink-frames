@@ -193,6 +193,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/frames/:frame_id/photos/:photo_id",
             put(routes::api_edit_photo).delete(routes::api_delete_photo),
         )
+        .route(
+            "/api/frames/:frame_id/photos/:photo_id/render-opts",
+            get(routes::api_get_photo_render_opts),
+        )
         // ESP32 Device Sync API
         .route("/api/device/:slug/manifest", get(routes::device_manifest))
         .route("/api/device/:slug/photos/:file_name", get(routes::device_photo_file))
