@@ -667,7 +667,8 @@ static constexpr int WIFI_VER_FROM_USB = -1;
 // Arduino marks a freshly installed update as good before setup() unless we say otherwise.
 // We confirm it ourselves only after it has fetched a valid manifest, so an update that
 // can't reach Wi-Fi or the server rolls back to the previous firmware on the next reset.
-bool verifyRollbackLater() { return true; }
+// Must be extern "C": it overrides a weak C function in esp32-hal-misc.c.
+extern "C" bool verifyRollbackLater() { return true; }
 
 void confirmRunningOtaIfPending() {
   const esp_partition_t *running = esp_ota_get_running_partition();
