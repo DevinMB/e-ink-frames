@@ -2844,14 +2844,14 @@ html, body {
   }
 
   .stage-actions .segmented {
-    flex: 1 1 auto;
+    flex: 0 0 auto;
     display: inline-flex;
+    padding: 2px;
   }
 
   .stage-actions .seg-btn {
-    flex: 1;
     text-align: center;
-    padding: 6px 10px;
+    padding: 5px 10px;
     font-size: 12px;
   }
 

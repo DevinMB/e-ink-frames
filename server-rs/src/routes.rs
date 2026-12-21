@@ -553,6 +553,11 @@ pub async fn auth_invite_landing(
         .get_valid_invite_by_token(&token)
         .map_err(db_err)?;
     let Some(inv) = valid else {
+        // Someone already signed in (often the person who used this invite) just goes
+        // to the app: no scary "expired" error for re-opening an old link.
+        if auth::require_user(&headers, &state.cfg, &state.db).is_ok() {
+            return Ok(Redirect::temporary("/").into_response());
+        }
         return Ok(Redirect::temporary("/?auth_error=invite_invalid").into_response());
     };
     let signed = auth::sign_payload(

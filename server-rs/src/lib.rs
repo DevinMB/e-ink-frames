@@ -786,6 +786,18 @@ pub async fn run_self_tests() -> Result<(), String> {
     .await;
     assert_eq!(st, StatusCode::TEMPORARY_REDIRECT);
     assert_eq!(hdrs.get(header::LOCATION).unwrap(), "/?auth_error=invite_invalid");
+    // ...but the person already signed in who re-opens their old link just lands in the app.
+    let (st, mom_hdrs, _) = send(
+        &app,
+        Request::builder()
+            .uri(format!("/invite/{inv_tok}"))
+            .header(header::COOKIE, format!("{}={}", auth::SESSION_COOKIE, auth::create_session_cookie(&cfg, &mom.id)))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(mom_hdrs.get(header::LOCATION).unwrap(), "/");
 
     // 12. Red-Team Regression Checks: shared /invite/* rate-limit bucket, strict telemetry sanitization, tight CSP img-src
     let csp = hdrs
