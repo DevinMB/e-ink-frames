@@ -2677,8 +2677,55 @@ pub async fn run_self_tests() -> Result<(), String> {
         assert_ne!(clash.slug, old_slug, "a new frame can't take a slug a board may still use");
     }
 
+    // 30. Server review fixes: repeated frame ids, wild crop values, push key recovery,
+    //     push hosts, bounded route stats.
+    {
+        let up = state.db.create_invited_user("rev30-up@example.com", "Rev Uploader", "user")?;
+        let uf = state.db.create_frame("Rev Upload Frame", "", "landscape", 24, true, false, "spectra6_73", false)?;
+        state.db.grant_frame_owner(&uf.id, &up.id, "test")?;
+        let up_cookie = cookie_for(&up.id);
+        let bnd = "rev30bnd";
+        let mut body = Vec::new();
+        let ids = std::iter::repeat_n(uf.id.as_str(), 6).collect::<Vec<_>>().join(",");
+        for (k, v) in [("frame_ids", ids.as_str()), ("crop_x", "0.99"), ("crop_y", "5"), ("crop_w", "1"), ("crop_h", "1")] {
+            body.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+        }
+        body.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n").as_bytes());
+        body.extend_from_slice(&jpg);
+        body.extend_from_slice(format!("\r\n--{bnd}--\r\n").as_bytes());
+        let (st, _, rb) = send(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/photos/upload")
+                .header(header::COOKIE, &up_cookie)
+                .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={bnd}"))
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{}", String::from_utf8_lossy(&rb));
+        assert_eq!(state.db.list_photos(&uf.id)?.len(), 1, "a repeated frame id adds one photo, and wild crops don't crash");
+
+        // Push key unreadable after a secret change: a fresh key, old subscriptions dropped.
+        state.db.upsert_push_subscription(&up.id, "https://fcm.googleapis.com/fcm/send/rev30", "p", "a")?;
+        state.db.setting_set("push_vapid_private", Some("not-decryptable"))?;
+        let (st, _, cb) = send(&app, Request::builder().uri("/api/push/config").header(header::COOKIE, &up_cookie).body(Body::empty()).unwrap()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(serde_json::from_slice::<Value>(&cb).unwrap()["public_key"].as_str().map(|k| k.len()), Some(87));
+        assert!(state.db.list_push_subscriptions(&up.id)?.is_empty());
+
+        assert!(crate::push::endpoint_allowed("https://jmt17.google.com/fcm/send/abc"));
+        assert!(!crate::push::endpoint_allowed("https://evilgoogle.com/x"));
+        assert!(!crate::push::endpoint_allowed("http://fcm.googleapis.com/x"));
+        use crate::metrics::MetricsCollector as M;
+        assert_eq!(M::normalize_route("/api/auth/zzz-random"), "/api/auth/*");
+        assert_eq!(M::normalize_route("/api/photos/zzz-random"), "/api/photos/*");
+        assert_eq!(M::normalize_route("/api/auth/login"), "/api/auth/login");
+    }
+
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 29 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 30 SUITES PASSED");
     Ok(())
 }
 

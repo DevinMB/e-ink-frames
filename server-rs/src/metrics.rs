@@ -174,7 +174,10 @@ impl MetricsCollector {
                 "/api/device/:slug/photos/*".to_string()
             }
         } else if path.starts_with("/api/photos/") {
-            path.to_string()
+            match path {
+                "/api/photos/upload" | "/api/photos/preview" => path.to_string(),
+                _ => "/api/photos/*".to_string(),
+            }
         } else if path.starts_with("/api/frames/") && path.contains("/photos") {
             "/api/frames/:id/photos".to_string()
         } else if path.starts_with("/api/frames/") && path.contains("/notes") {
@@ -188,7 +191,12 @@ impl MetricsCollector {
         } else if path.starts_with("/api/admin/") {
             "/api/admin/*".to_string()
         } else if path.starts_with("/api/auth/") {
-            path.to_string()
+            // Known auth routes keep their own row; anything else shares one (bounded).
+            match path {
+                "/api/auth/status" | "/api/auth/login" | "/api/auth/logout" | "/api/auth/google/start"
+                | "/api/auth/google/callback" | "/api/auth/tour" | "/api/auth/me" => path.to_string(),
+                _ => "/api/auth/*".to_string(),
+            }
         } else if path.starts_with("/api/friends") || path.starts_with("/api/notes/") {
             "/api/social/*".to_string()
         } else if path.starts_with("/api/firmware/") {

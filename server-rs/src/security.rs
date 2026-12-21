@@ -18,9 +18,14 @@ use crate::AppState;
 
 const CSP_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://*.googleusercontent.com https://*.ggpht.com; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'";
 
+/// Most keys tracked before idle ones are dropped. Brute-force buckets ("sensitive:") are
+/// never evicted early, so flooding the limiter can't reset someone's login lockout.
+const MAX_LIMITER_KEYS: usize = 20_000;
+
 #[derive(Clone)]
 pub struct RateLimiter {
-    buckets: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
+    // key -> (that bucket's own window, request times)
+    buckets: Arc<Mutex<HashMap<String, (Duration, Vec<Instant>)>>>,
 }
 
 impl Default for RateLimiter {
@@ -40,14 +45,28 @@ impl RateLimiter {
     pub fn check(&self, key: &str, max_requests: usize, window: Duration) -> bool {
         let now = Instant::now();
         let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        // Bound total tracked keys against memory exhaustion DoS
-        if map.len() > 20_000 {
-            map.retain(|_, ts| {
-                ts.retain(|&t| now.duration_since(t) < window);
+        if map.len() > MAX_LIMITER_KEYS {
+            // Expire each bucket by its own window (never the caller's).
+            map.retain(|_, (w, ts)| {
+                ts.retain(|&t| now.duration_since(t) < *w);
                 !ts.is_empty()
             });
+            // Still too many live keys: drop the least recently used non-sensitive ones.
+            if map.len() > MAX_LIMITER_KEYS {
+                let mut idle: Vec<(Instant, String)> = map
+                    .iter()
+                    .filter(|(k, _)| !k.starts_with("sensitive:"))
+                    .map(|(k, (_, ts))| (ts.last().copied().unwrap_or(now), k.clone()))
+                    .collect();
+                idle.sort();
+                let excess = map.len() - MAX_LIMITER_KEYS / 2;
+                for (_, k) in idle.into_iter().take(excess) {
+                    map.remove(&k);
+                }
+            }
         }
-        let entries = map.entry(key.to_string()).or_default();
+        let (w, entries) = map.entry(key.to_string()).or_insert_with(|| (window, Vec::new()));
+        *w = window;
         entries.retain(|&t| now.duration_since(t) < window);
         if entries.len() >= max_requests {
             return false;
@@ -57,16 +76,48 @@ impl RateLimiter {
     }
 }
 
-pub fn client_ip(headers: &HeaderMap) -> String {
-    // Only trust Cloudflare's authoritative edge header (cannot be spoofed externally).
-    // Never trust arbitrary client-supplied X-Forwarded-For headers.
-    if let Some(ip) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
-        let t = ip.trim();
-        if !t.is_empty() && t.len() <= 64 {
-            return t.to_string();
+/// Is the TCP peer our own reverse proxy (the Cloudflare tunnel container)? Only then is
+/// its cf-connecting-ip header believable; anyone on the LAN reaching the published port
+/// could otherwise send a made-up one. Default: loopback and Docker's 172.16.0.0/12.
+/// Override with TRUSTED_PROXY_NETS="172.18.0.0/16,127.0.0.0/8". No peer = in-process.
+pub fn is_trusted_proxy(peer: Option<std::net::SocketAddr>) -> bool {
+    let Some(p) = peer else { return true };
+    let ip = match p.ip() {
+        std::net::IpAddr::V6(v) => match v.to_ipv4_mapped() {
+            Some(m) => std::net::IpAddr::V4(m),
+            None => return v.is_loopback(),
+        },
+        v4 => v4,
+    };
+    let std::net::IpAddr::V4(v4) = ip else { return false };
+    if v4.is_loopback() {
+        return true;
+    }
+    let nets = std::env::var("TRUSTED_PROXY_NETS").unwrap_or_else(|_| "172.16.0.0/12".to_string());
+    nets.split(',').any(|cidr| {
+        let mut it = cidr.trim().split('/');
+        let (Some(base), Some(bits)) = (it.next(), it.next()) else { return false };
+        let (Ok(base), Ok(bits)) = (base.parse::<std::net::Ipv4Addr>(), bits.parse::<u32>()) else { return false };
+        if bits > 32 {
+            return false;
+        }
+        let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+        (u32::from(v4) & mask) == (u32::from(base) & mask)
+    })
+}
+
+/// The client's address for rate limits and logs: Cloudflare's header when the request
+/// really came through the tunnel, otherwise the TCP peer itself.
+pub fn client_ip(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> String {
+    if is_trusted_proxy(peer) {
+        if let Some(ip) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
+            let t = ip.trim();
+            if !t.is_empty() && t.len() <= 64 {
+                return t.to_string();
+            }
         }
     }
-    "direct".to_string()
+    peer.map(|p| p.ip().to_string()).unwrap_or_else(|| "direct".to_string())
 }
 
 pub fn is_https(headers: &HeaderMap, public_base: &str) -> bool {
@@ -104,8 +155,7 @@ pub fn event_origin(headers: &HeaderMap, peer: Option<std::net::SocketAddr>, pat
     } else {
         crate::routes::short_agent(&ua)
     };
-    let cf_ip = hv("cf-connecting-ip");
-    let ip = if !cf_ip.is_empty() { cf_ip } else { peer.map(|p| p.ip().to_string()).unwrap_or_default() };
+    let ip = client_ip(headers, peer);
     let country: String = hv("cf-ipcountry").chars().filter(|c| c.is_ascii_alphabetic()).take(2).collect();
     crate::metrics::EventOrigin {
         path: path.chars().filter(|c| !c.is_control()).take(80).collect(),
@@ -129,7 +179,7 @@ pub async fn security_middleware(
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0);
-    let ip = client_ip(&headers);
+    let ip = client_ip(&headers, peer);
     let https = is_https(&headers, &state.cfg.public_base_url());
 
     // 1. CSRF defense on state-changing browser API endpoints (device Bearer endpoints are exempt)
@@ -343,10 +393,35 @@ mod home_network_tests {
         assert!(!is_home_network(&none, peer("203.0.113.9:5000")), "public address");
         assert!(!is_home_network(&none, peer("[2001:db8::1]:5000")), "public IPv6");
         assert!(!is_home_network(&none, None), "unknown peer");
+        // Cloudflare's header is believed only from our own proxy.
+        let mut cf = HeaderMap::new();
+        cf.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.9"));
+        assert_eq!(client_ip(&cf, peer("172.18.0.3:4000")), "203.0.113.9");
+        assert_eq!(client_ip(&cf, peer("10.20.30.50:4000")), "10.20.30.50", "LAN device can't pick its IP");
+        assert_eq!(client_ip(&HeaderMap::new(), peer("10.20.30.51:4000")), "10.20.30.51", "each LAN device its own bucket");
         for h in PROXY_HEADERS {
             let mut hm = HeaderMap::new();
             hm.insert(h, HeaderValue::from_static("203.0.113.9"));
             assert!(!is_home_network(&hm, peer("172.20.0.5:5000")), "relayed via {h}");
         }
+    }
+}
+
+#[cfg(test)]
+mod limiter_tests {
+    use super::*;
+
+    #[test]
+    fn flooding_keeps_login_lockouts() {
+        let rl = RateLimiter::new();
+        let login = "sensitive:/api/auth/login:10.20.30.9";
+        for _ in 0..8 {
+            assert!(rl.check(login, 8, Duration::from_secs(300)));
+        }
+        for i in 0..(MAX_LIMITER_KEYS + 50) {
+            rl.check(&format!("api:filler-{i}"), 240, Duration::from_secs(60));
+        }
+        assert!(!rl.check(login, 8, Duration::from_secs(300)), "still locked out");
+        assert!(rl.buckets.lock().unwrap().len() <= MAX_LIMITER_KEYS + 1);
     }
 }

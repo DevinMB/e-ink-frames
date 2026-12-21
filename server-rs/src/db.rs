@@ -4498,6 +4498,12 @@ impl Database {
         Ok(())
     }
 
+    /// Drops every subscription (they are tied to the server's push key, which was replaced).
+    pub fn delete_all_push_subscriptions(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM push_subscriptions", []).map_err(|e| e.to_string())
+    }
+
     /// Removes a subscription only if it belongs to this user.
     pub fn delete_user_push_subscription(&self, user_id: &str, endpoint: &str) -> Result<(), String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());

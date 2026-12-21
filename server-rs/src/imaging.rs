@@ -113,10 +113,38 @@ fn detect_allowed_format(raw: &[u8]) -> Result<ImageFormat, String> {
     Err("Unsupported image format — upload JPG, PNG, WebP, or GIF".to_string())
 }
 
+/// At most a couple of full-size decodes at once: each holds several copies of a photo of up
+/// to 40 MP, and a burst of uploads must not run a small home server out of memory.
+static DECODE_SLOTS: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> = std::sync::OnceLock::new();
+
+struct DecodeSlot;
+impl DecodeSlot {
+    fn acquire() -> Self {
+        let max = std::thread::available_parallelism().map(|n| n.get().clamp(1, 3)).unwrap_or(2);
+        let (lock, cv) = DECODE_SLOTS.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()));
+        let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy >= max {
+            busy = cv.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        *busy += 1;
+        DecodeSlot
+    }
+}
+impl Drop for DecodeSlot {
+    fn drop(&mut self) {
+        if let Some((lock, cv)) = DECODE_SLOTS.get() {
+            let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *busy = busy.saturating_sub(1);
+            cv.notify_one();
+        }
+    }
+}
+
 pub fn process_photo_bytes(raw_bytes: &[u8], opts: &ProcessOptions) -> Result<ProcessedPhoto, String> {
     if raw_bytes.is_empty() || raw_bytes.len() > MAX_UPLOAD_BYTES {
         return Err("Invalid or oversized image (max 15 MB)".to_string());
     }
+    let _slot = DecodeSlot::acquire();
 
     let fmt = detect_allowed_format(raw_bytes)?;
 
@@ -282,13 +310,14 @@ fn crop_and_resize(
     let iw = img.width() as f64;
     let ih = img.height() as f64;
 
-    let cx = crop_x.clamp(0.0, 0.99);
-    let cy = crop_y.clamp(0.0, 0.99);
+    // Out-of-range or NaN crop values are normalised, never allowed to panic.
+    let cx = crop_x.clamp(0.0, 0.98);
+    let cy = crop_y.clamp(0.0, 0.98);
     let cw = crop_w.clamp(0.02, 1.0 - cx);
     let ch = crop_h.clamp(0.02, 1.0 - cy);
 
-    let left = (cx * iw).round() as u32;
-    let top = (cy * ih).round() as u32;
+    let left = ((cx * iw).round() as u32).min(img.width().saturating_sub(1));
+    let top = ((cy * ih).round() as u32).min(img.height().saturating_sub(1));
     let right = ((cx + cw) * iw).round().clamp((left + 1) as f64, iw) as u32;
     let bottom = ((cy + ch) * ih).round().clamp((top + 1) as f64, ih) as u32;
 
@@ -329,13 +358,14 @@ fn fit_with_matte(
 ) -> RgbImage {
     let iw = img.width() as f64;
     let ih = img.height() as f64;
-    let cx = crop_x.clamp(0.0, 0.99);
-    let cy = crop_y.clamp(0.0, 0.99);
+    // Out-of-range or NaN crop values are normalised, never allowed to panic.
+    let cx = crop_x.clamp(0.0, 0.98);
+    let cy = crop_y.clamp(0.0, 0.98);
     let cw = crop_w.clamp(0.02, 1.0 - cx);
     let ch = crop_h.clamp(0.02, 1.0 - cy);
 
-    let left = (cx * iw).round() as u32;
-    let top = (cy * ih).round() as u32;
+    let left = ((cx * iw).round() as u32).min(img.width().saturating_sub(1));
+    let top = ((cy * ih).round() as u32).min(img.height().saturating_sub(1));
     let right = ((cx + cw) * iw).round().clamp((left + 1) as f64, iw) as u32;
     let bottom = ((cy + ch) * ih).round().clamp((top + 1) as f64, ih) as u32;
     let sub = image::imageops::crop_imm(img, left, top, right - left, bottom - top).to_image();
