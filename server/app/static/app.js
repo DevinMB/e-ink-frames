@@ -1036,7 +1036,8 @@ function friendFrameCard({ frame, owners }) {
     const drop = document.createElement("button");
     drop.type = "button";
     drop.className = "btn-secondary btn-sm";
-    drop.textContent = `Send ${ownerNames(owners)} a photo`;
+    drop.textContent = "Send a photo"; // the card's heading already names who it goes to
+    drop.setAttribute("aria-label", `Send ${ownerNames(owners)} a photo`);
     drop.addEventListener("click", () => openFriendDropModal(frame, { name: ownerNames(owners) }));
     acts.appendChild(drop);
     card.appendChild(acts);
