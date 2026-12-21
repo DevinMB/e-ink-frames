@@ -1835,7 +1835,12 @@ pub async fn run_self_tests() -> Result<(), String> {
     assert_eq!(state.db.get_frame(&frame.id)?.unwrap().pinned_photo_id, pinned_before, "nothing got pinned");
 
     // "Show next" on the same photo twice must still reach the frame: the pin token changes.
-    let pin_pid = state.db.list_photos(&frame.id)?.into_iter().next().unwrap().id;
+    // Pick a photo the frame actually receives (list order can differ between machines).
+    let (_, _, mb) = send(&app, manifest()).await;
+    let pin_pid = serde_json::from_slice::<Value>(&mb).unwrap()["photos"][0]["id"]
+        .as_str()
+        .expect("manifest has a photo")
+        .to_string();
     let pin_once = || {
         state
             .db
