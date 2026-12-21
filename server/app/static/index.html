@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=52" />
+  <link rel="stylesheet" href="/static/styles.css?v=53" />
   <script type="module" src="/static/vendor/esp-web-tools-10.5.2/install-button.js"></script>
 </head>
 <body>
@@ -959,6 +959,10 @@
           </div>
 
           <datalist id="usbNearbySsids"></datalist>
+          <div class="usb-nearby hidden" id="usbPresets">
+            <div class="usb-nearby-head">Saved networks <span class="usb-nearby-hint">Tap one to fill in the name and password</span></div>
+            <div class="usb-nearby-chips" id="usbPresetChips"></div>
+          </div>
           <div class="usb-saved-wifi hidden" id="usbSavedWifi" aria-live="polite"></div>
           <div class="usb-nearby hidden" id="usbNearby" aria-live="polite">
             <div class="usb-nearby-head">Nearby networks <span class="usb-nearby-hint">Tap one to use it</span></div>
@@ -1440,6 +1444,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=52"></script>
+  <script src="/static/app.js?v=53"></script>
 </body>
 </html>

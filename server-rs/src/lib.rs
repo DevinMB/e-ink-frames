@@ -127,6 +127,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(routes::api_list_wifi_presets).post(routes::api_create_wifi_preset),
         )
         .route("/api/wifi/presets/:preset_id", delete(routes::api_delete_wifi_preset))
+        .route("/api/wifi/presets/:preset_id/secret", get(routes::api_wifi_preset_secret))
         // Admin Console & Usage Diary
         .route("/api/admin/overview", get(routes::api_admin_overview))
         .route("/api/admin/metrics", get(routes::api_admin_metrics))
