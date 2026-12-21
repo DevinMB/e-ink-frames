@@ -2740,8 +2740,41 @@ pub async fn run_self_tests() -> Result<(), String> {
         assert_eq!(M::normalize_route("/api/auth/login"), "/api/auth/login");
     }
 
+    // 31. Adoption numbers: in-app browser and home-screen visits are noted (dates only),
+    //     and the admin Health page counts people with notifications on.
+    {
+        let adm = state.db.create_invited_user("rev31-admin@example.com", "Rev Admin", "admin")?;
+        let ia = state.db.create_invited_user("rev31-ia@example.com", "Rev Messenger", "user")?;
+        let hs = state.db.create_invited_user("rev31-hs@example.com", "Rev Homescreen", "user")?;
+        let status = |cookie: String, uri: &str, ua: &str| {
+            Request::builder().uri(uri).header(header::COOKIE, cookie).header(header::USER_AGENT, ua).body(Body::empty()).unwrap()
+        };
+        let messenger = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/22B83 [FBAN/MessengerForiOS;FBAV/480.0]";
+        let safari = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Version/18.1 Mobile Safari/604.1";
+        let (_, _, before) = send(&app, Request::builder().uri("/api/admin/metrics").header(header::COOKIE, cookie_for(&adm.id)).body(Body::empty()).unwrap()).await;
+        let e0 = serde_json::from_slice::<Value>(&before).unwrap()["engagement"].clone();
+        assert_eq!(send(&app, status(cookie_for(&ia.id), "/api/auth/status", messenger)).await.0, StatusCode::OK);
+        assert_eq!(send(&app, status(cookie_for(&hs.id), "/api/auth/status?app=1", safari)).await.0, StatusCode::OK);
+        assert_eq!(send(&app, status(cookie_for(&hs.id), "/api/auth/status", safari)).await.0, StatusCode::OK);
+        state.db.upsert_push_subscription(&hs.id, "https://fcm.googleapis.com/fcm/send/rev31", "p", "a")?;
+        let (st, _, mb) = send(&app, Request::builder().uri("/api/admin/metrics").header(header::COOKIE, cookie_for(&adm.id)).body(Body::empty()).unwrap()).await;
+        assert_eq!(st, StatusCode::OK);
+        let e = serde_json::from_slice::<Value>(&mb).unwrap()["engagement"].clone();
+        let d = |k: &str| e[k].as_i64().unwrap() - e0[k].as_i64().unwrap();
+        assert_eq!(d("people"), 0, "{e}");
+        assert_eq!(d("inapp_30d"), 1, "{e}");
+        assert_eq!(d("inapp_without_notifications_30d"), 1, "{e}");
+        assert_eq!(d("homescreen_30d"), 1, "{e}");
+        assert_eq!(d("notifications_on"), 1, "{e}");
+        assert!(routes::is_inapp_browser("Mozilla/5.0 (Linux; Android 14) [FB_IAB/Orca-Android;FBAV/480.0]"));
+        assert!(routes::is_inapp_browser("Mozilla/5.0 (iPhone) Instagram 350.0"));
+        assert!(!routes::is_inapp_browser(safari));
+        let (_, _, nb) = send(&app, Request::builder().uri("/api/admin/metrics").header(header::COOKIE, cookie_for(&ia.id)).body(Body::empty()).unwrap()).await;
+        assert!(serde_json::from_slice::<Value>(&nb).map(|v| v.get("engagement").is_none()).unwrap_or(true), "non-admins can't read it");
+    }
+
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 30 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 31 SUITES PASSED");
     Ok(())
 }
 
