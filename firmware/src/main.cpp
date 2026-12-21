@@ -37,7 +37,7 @@
 #include "root_cas.h"
 #include "spectra6_epd.h"
 
-static constexpr const char *FW_VERSION = "2.4.6";
+static constexpr const char *FW_VERSION = "2.4.7";
 #ifdef BOARD_INKY_FEATHER_S2
 static constexpr const char *BOARD_ID   = "inky-impression-73-feather-s2";
 static constexpr size_t MAX_PHOTOS_LITTLEFS = 4;  // 4MB flash dual-OTA layout (~896KB LittleFS)
@@ -625,7 +625,8 @@ bool connectWifi(bool usbCharging) {
   }
 
   // 2. Van-life opportunism: try strongest open Wi-Fi networks & skip captive portals via verified HTTPS probe
-  if (cfg.allowOpenWifi) {
+  // Only with an https server: on an open network everything else would travel in the clear.
+  if (cfg.allowOpenWifi && cfg.serverUrl.startsWith("https://")) {
     Serial.printf("[wifi] Trying open Wi-Fi (usbCharging=%s)...\n", usbCharging ? "yes" : "no");
     std::vector<int> openIdx;
     for (int i = 0; i < found; i++) {
@@ -658,7 +659,16 @@ bool connectWifi(bool usbCharging) {
   return false;
 }
 
+// Marks "Wi-Fi was just set over USB" until the next manifest (see syncWithServer).
+static constexpr int WIFI_VER_FROM_USB = -1;
+
 // ---------- FrameHub HTTP/HTTPS Sync & Brick-Proof A/B OTA ----------
+
+// Arduino marks a freshly installed update as good before setup() unless we say otherwise.
+// We confirm it ourselves only after it has fetched a valid manifest, so an update that
+// can't reach Wi-Fi or the server rolls back to the previous firmware on the next reset.
+// Must be extern "C": it overrides a weak C function in esp32-hal-misc.c.
+extern "C" bool verifyRollbackLater() { return true; }
 
 void confirmRunningOtaIfPending() {
   const esp_partition_t *running = esp_ota_get_running_partition();
@@ -818,9 +828,13 @@ bool downloadPhotoBin(const String &photoId, const String &sha) {
     size_t avail = stream->available();
     if (avail > 0) {
       size_t n = stream->readBytes(photoIoBuf, min(avail, sizeof(photoIoBuf)));
-      f.write(photoIoBuf, n);
-      written += n;
+      size_t w = f.write(photoIoBuf, n);
+      written += w;
       lastData = millis();
+      if (w != n) {
+        Serial.println("[sync] Storage full or write error; photo not saved.");
+        break;
+      }
     } else {
       delay(5);
     }
@@ -828,7 +842,13 @@ bool downloadPhotoBin(const String &photoId, const String &sha) {
   f.close();
   http.end();
 
-  if (written == photopainter::E6_BIN_BYTES) {
+  bool complete = written == photopainter::E6_BIN_BYTES;
+  if (complete) {
+    File chk = photoFs->open(tmpPath, FILE_READ);
+    complete = chk && chk.size() == photopainter::E6_BIN_BYTES;
+    if (chk) chk.close();
+  }
+  if (complete) {
     String finalPath = photoPath(photoId);
     if (photoFs->exists(finalPath)) photoFs->remove(finalPath);
     photoFs->rename(tmpPath, finalPath);
@@ -981,9 +1001,10 @@ void syncNoteOverlay(bool present, const String &sha, const String &url) {
     size_t avail = stream->available();
     if (avail > 0) {
       size_t n = stream->readBytes(ovIoBuf, min(avail, sizeof(ovIoBuf)));
-      f.write(ovIoBuf, n);
-      written += n;
+      size_t w = f.write(ovIoBuf, n);
+      written += w;
       lastData = millis();
+      if (w != n) break;
     } else {
       delay(5);
     }
@@ -1046,6 +1067,9 @@ bool syncWithServer(const BatteryReading &bat) {
     return false;
   }
 
+  // Networking, TLS and the server all work on this firmware: keep it.
+  confirmRunningOtaIfPending();
+
   JsonObject frameObj = doc["frame"];
   if (!frameObj.isNull()) {
     cfg.refreshHours = frameObj["refresh_hours"] | cfg.refreshHours;
@@ -1062,7 +1086,11 @@ bool syncWithServer(const BatteryReading &bat) {
 
     // OTA sync of server-managed Wi-Fi credentials + Van-Mode toggle
     int remoteWifiVer = frameObj["wifi_version"] | 0;
-    if (remoteWifiVer > 0 && remoteWifiVer != cfg.wifiVersion) {
+    if (cfg.wifiVersion == WIFI_VER_FROM_USB) {
+      // Just set up over USB: the networks typed there are newer than the server's list.
+      // Adopt the server's version without replacing them; later app edits still apply.
+      cfg.wifiVersion = remoteWifiVer;
+    } else if (remoteWifiVer > 0 && remoteWifiVer != cfg.wifiVersion) {
       cfg.allowOpenWifi = frameObj["allow_open_wifi"] | cfg.allowOpenWifi;
       JsonArray remoteWifi = doc["wifi"].as<JsonArray>();
       if (!remoteWifi.isNull() && remoteWifi.size() > 0) {
@@ -1087,7 +1115,20 @@ bool syncWithServer(const BatteryReading &bat) {
     bool powerOk = bat.usbCharging || bat.pct >= OTA_MIN_BATTERY_PCT;
 
     if (remoteVer.length() > 0 && isSemverNewer(remoteVer, FW_VERSION) && remoteBoard == BOARD_ID) {
-      if (powerOk) {
+      // Each image gets 2 tries. One that keeps failing, rolls back, or is mislabelled
+      // (installs but still reports an older version) is not downloaded again and again.
+      prefs.begin("framehub", true);
+      String triedSha = prefs.getString("ota_sha", "");
+      int tries = prefs.getInt("ota_tries", 0);
+      prefs.end();
+      if (!triedSha.equalsIgnoreCase(remoteSha)) tries = 0;
+      if (tries >= 2) {
+        Serial.printf("[ota] Skipping v%s: this image already failed %d times.\n", remoteVer.c_str(), tries);
+      } else if (powerOk) {
+        prefs.begin("framehub", false);
+        prefs.putString("ota_sha", remoteSha);
+        prefs.putInt("ota_tries", tries + 1);
+        prefs.end();
         performOtaUpdate(remoteUrl, remoteSha, remoteSize, remoteVer);
       } else {
         Serial.printf("[ota] Update v%s deferred (battery %d%% < %d%% and unplugged).\n",
@@ -1105,10 +1146,23 @@ bool syncWithServer(const BatteryReading &bat) {
   std::vector<String> remoteIds;
   std::vector<String> remoteShas;
   JsonArray photos = doc["photos"].as<JsonArray>();
+  // The pinned ("show next") photo goes first, so the storage cap or the per-wake download
+  // limit can never leave it out.
+  if (cfg.pinnedPhotoId.length() > 0) {
+    for (JsonObject p : photos) {
+      const char *id = p["id"];
+      if (id && cfg.pinnedPhotoId == id) {
+        remoteIds.push_back(String(id));
+        remoteShas.push_back(String(p["sha256"] | ""));
+        break;
+      }
+    }
+  }
   for (JsonObject p : photos) {
     if (remoteIds.size() >= maxCachedPhotos) break;
     const char *id = p["id"];
     if (!id) continue;
+    if (cfg.pinnedPhotoId.length() > 0 && cfg.pinnedPhotoId == id) continue;
     remoteIds.push_back(String(id));
     remoteShas.push_back(String(p["sha256"] | ""));
   }
@@ -1129,11 +1183,22 @@ bool syncWithServer(const BatteryReading &bat) {
   }
 
 #ifndef BOARD_INKY_FEATHER_S2
+  if (ovPresent) {
+    // Fetch from the configured server (same scheme and host as the manifest), never a URL
+    // the manifest names: the request carries the frame's token.
+    String base = cfg.serverUrl;
+    while (base.endsWith("/")) base.remove(base.length() - 1);
+    ovUrl = base + "/api/device/" + cfg.slug + "/note-overlay.bin";
+  }
   syncNoteOverlay(ovPresent, ovSha, ovUrl);
 #endif
 
   // Download missing photos (allow full batch while USB charging, up to 12 on battery)
+  // On battery: at most 12 tries and about 90 s of downloading per wake, whether or not
+  // the downloads succeed, so a failing server or full card can't keep the radio on.
   int maxBatch = bat.usbCharging ? static_cast<int>(maxCachedPhotos) : 12;
+  uint32_t dlStart = millis();
+  int attempts = 0;
   int downloaded = 0;
   int refreshed = 0;
   for (size_t i = 0; i < remoteIds.size(); i++) {
@@ -1144,11 +1209,16 @@ bool syncWithServer(const BatteryReading &bat) {
     // Legacy caches without a sidecar count as stale once, so they pick up new renders.
     bool stale = !missing && rsha.length() > 0 && readCachedSha(rid) != rsha;
     if (missing || stale) {
+      attempts++;
       if (downloadPhotoBin(rid, rsha)) {
         downloaded++;
         if (stale) refreshed++;
       }
-      if (downloaded >= maxBatch) break;
+      if (attempts >= maxBatch) break;
+      if (!bat.usbCharging && millis() - dlStart > 90000) {
+        Serial.println("[sync] Download time budget used; the rest next wake.");
+        break;
+      }
     }
   }
   if (refreshed > 0) {
@@ -1177,12 +1247,8 @@ String pickNextPhotoId() {
   prefs.end();
 
   if (cfg.pinnedPhotoId.length() > 0 && cfg.pinToken != lastPinnedShown) {
-    if (photoFs->exists(photoPath(cfg.pinnedPhotoId))) {
-      prefs.begin("framehub", false);
-      prefs.putString("last_pin", cfg.pinToken);
-      prefs.end();
-      return cfg.pinnedPhotoId;
-    }
+    // Marked as shown in renderPhotoById once it's actually on screen.
+    if (photoFs->exists(photoPath(cfg.pinnedPhotoId))) return cfg.pinnedPhotoId;
   }
 
   if (ids.size() == 1) return ids[0];
@@ -1226,6 +1292,7 @@ bool renderPhotoById(const String &photoId, bool showLowBat) {
     prefs.begin("framehub", false);
     prefs.putString("last_id", photoId);
     prefs.putBool("low_bat_shown", showLowBat);
+    if (photoId == cfg.pinnedPhotoId && cfg.pinToken.length() > 0) prefs.putString("last_pin", cfg.pinToken);
     prefs.end();
     Serial.println("[display] Refresh complete!");
   } else {
@@ -1327,6 +1394,7 @@ void handleSerialCommand(const String &line) {
     cfg.allowOpenWifi = doc["allow_open_wifi"] | false;
     cfg.rotate180 = doc["rotate_180"] | false;
     applyWifiList(doc["wifi"].as<JsonArray>());
+    cfg.wifiVersion = WIFI_VER_FROM_USB;
     saveConfig();
 
     JsonDocument resp;
@@ -1544,7 +1612,6 @@ void setup() {
   }
 #endif
   initPhotoStorage();
-  confirmRunningOtaIfPending();
 
   loadConfig();
   auto bat = readBattery();
