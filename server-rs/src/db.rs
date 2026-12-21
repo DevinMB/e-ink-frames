@@ -136,6 +136,8 @@ pub struct FrameRow {
     pub refresh_hours: i64,
     pub shuffle: bool,
     pub pinned_photo_id: Option<String>,
+    /// When pinned_photo_id was last set, so re-pinning the same photo still counts.
+    pub pinned_at: Option<String>,
     pub last_seen_at: Option<String>,
     pub battery_pct: Option<i64>,
     pub battery_mv: Option<i64>,
@@ -436,6 +438,7 @@ fn map_frame_row(row: &Row<'_>, with_stats: bool) -> rusqlite::Result<FrameRow> 
         refresh_hours: row.get::<_, Option<i64>>("refresh_hours")?.unwrap_or(24),
         shuffle: row.get::<_, Option<i64>>("shuffle")?.unwrap_or(1) != 0,
         pinned_photo_id: row.get("pinned_photo_id")?,
+        pinned_at: row.get::<_, Option<String>>("pinned_at").ok().flatten(),
         last_seen_at: row.get("last_seen_at")?,
         battery_pct: row.get("battery_pct")?,
         battery_mv: row.get("battery_mv")?,
@@ -833,12 +836,25 @@ impl Database {
             ("wifi_ssid", "ALTER TABLE frames ADD COLUMN wifi_ssid TEXT"),
             ("board_wifi_ssids", "ALTER TABLE frames ADD COLUMN board_wifi_ssids TEXT"),
             ("board_wifi_reported_at", "ALTER TABLE frames ADD COLUMN board_wifi_reported_at TEXT"),
+            ("pinned_at", "ALTER TABLE frames ADD COLUMN pinned_at TEXT"),
         ];
         for (col, ddl) in migrations {
             if !frame_cols.contains(col) {
                 conn.execute(ddl, []).map_err(|e| e.to_string())?;
             }
         }
+
+        // Every "show next" (even of the same photo again) gets a fresh timestamp, whichever
+        // code path sets it, so frames can tell a new request from one they already honored.
+        conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS trg_frames_pinned_at
+             AFTER UPDATE OF pinned_photo_id ON frames
+             WHEN NEW.pinned_photo_id IS NOT NULL
+             BEGIN
+               UPDATE frames SET pinned_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = NEW.id;
+             END;",
+        )
+        .map_err(|e| e.to_string())?;
 
         // One-time: friend photos default to "ask me first" (was "off"). Owners still approve
         // every photo, so flipping frames that were left at the old default is safe.
@@ -3532,6 +3548,17 @@ impl Database {
             }
         }
         Ok(None)
+    }
+
+    /// A new on-screen note replaces the old one: clear the flag on every other note.
+    pub fn clear_other_onscreen_notes(&self, frame_id: &str, keep_note_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE frame_notes SET show_on_screen = 0 WHERE frame_id = ?1 AND id != ?2 AND show_on_screen = 1",
+            params![frame_id, keep_note_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn create_frame_note(

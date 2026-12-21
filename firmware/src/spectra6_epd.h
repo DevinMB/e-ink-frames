@@ -162,14 +162,19 @@ class Spectra6Display {
     return waitBusy(5000);
   }
 
+  // overlay (optional): a same-size .bin laid over the photo; nibble 0xF = see-through.
+  // Used for the on-screen board note so it stays up whichever photo is showing.
   bool displayBinFile(File &file, bool rotate180 = false, bool showLowBat = false,
-                      bool portrait = false) {
+                      bool portrait = false, File *overlay = nullptr) {
     if (!file || file.size() < E6_BIN_BYTES) return false;
+    if (overlay && (!*overlay || overlay->size() < E6_BIN_BYTES)) overlay = nullptr;
     if (!initPanel()) return false;
 
     sendCmd(0x10);  // Data Start Transmission (DTM)
     uint8_t rowBuf[E6_ROW_BYTES];
     uint8_t txBuf[E6_ROW_BYTES];
+    uint8_t ovBuf[E6_ROW_BYTES];
+    if (overlay) overlay->seek(0);
     digitalWrite(PIN_DC, HIGH);
     digitalWrite(PIN_CS, LOW);
 
@@ -190,6 +195,22 @@ class Spectra6Display {
       if (file.read(rowBuf, E6_ROW_BYTES) != E6_ROW_BYTES) {
         digitalWrite(PIN_CS, HIGH);
         return false;
+      }
+
+      if (overlay) {
+        if (rotate180) overlay->seek(static_cast<size_t>(fy) * E6_ROW_BYTES);
+        if (overlay->read(ovBuf, E6_ROW_BYTES) == E6_ROW_BYTES) {
+          for (size_t i = 0; i < E6_ROW_BYTES; i++) {
+            const uint8_t ob = ovBuf[i];
+            if (ob == 0xFF) continue;
+            uint8_t b = rowBuf[i];
+            if ((ob & 0xF0) != 0xF0) b = static_cast<uint8_t>((ob & 0xF0) | (b & 0x0F));
+            if ((ob & 0x0F) != 0x0F) b = static_cast<uint8_t>((b & 0xF0) | (ob & 0x0F));
+            rowBuf[i] = b;
+          }
+        } else {
+          overlay = nullptr;  // short read: just show the photo
+        }
       }
 
       if (showLowBat && fy >= fyMin && fy <= fyMax) {

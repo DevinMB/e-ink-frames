@@ -37,7 +37,7 @@
 #include "root_cas.h"
 #include "spectra6_epd.h"
 
-static constexpr const char *FW_VERSION = "2.4.5";
+static constexpr const char *FW_VERSION = "2.4.6";
 #ifdef BOARD_INKY_FEATHER_S2
 static constexpr const char *BOARD_ID   = "inky-impression-73-feather-s2";
 static constexpr size_t MAX_PHOTOS_LITTLEFS = 4;  // 4MB flash dual-OTA layout (~896KB LittleFS)
@@ -70,6 +70,7 @@ struct FrameConfig {
   int refreshHours = 24;
   bool shuffle = true;
   String pinnedPhotoId;
+  String pinToken;  // changes on every "show next", even for the same photo
   std::vector<WifiCred> wifiNets;
 };
 
@@ -374,6 +375,7 @@ void loadConfig() {
   cfg.refreshHours = prefs.getInt("refresh_h", 24);
   cfg.shuffle = prefs.getBool("shuffle", true);
   cfg.pinnedPhotoId = prefs.getString("pinned_id", "");
+  cfg.pinToken = prefs.getString("pin_tok", "");
 
   cfg.wifiNets.clear();
   for (int i = 0; i < MAX_WIFI_NETS; i++) {
@@ -400,6 +402,7 @@ void saveConfig() {
   prefs.putInt("refresh_h", cfg.refreshHours);
   prefs.putBool("shuffle", cfg.shuffle);
   prefs.putString("pinned_id", cfg.pinnedPhotoId);
+  prefs.putString("pin_tok", cfg.pinToken);
 
   for (int i = 0; i < MAX_WIFI_NETS; i++) {
     String sKey = "ssid_" + String(i);
@@ -838,6 +841,32 @@ bool downloadPhotoBin(const String &photoId, const String &sha) {
   return false;
 }
 
+// ---------- Power baseline (reported with telemetry, firmware 2.4.6+) ----------
+// The previous battery wake's totals survive deep sleep in RTC memory; this wake's
+// Wi-Fi join time and screen time are measured as they happen.
+RTC_DATA_ATTR static uint32_t g_prevAwakeMs = 0;
+RTC_DATA_ATTR static uint32_t g_prevRefreshMs = 0;
+static uint32_t g_refreshMsThisWake = 0;
+static uint32_t g_wifiMsThisWake = 0;
+static const char *g_wakeReason = "boot";  // "timer" | "key" | "usb" | "boot"
+static bool g_resetReasonSent = false;
+
+// Why the chip last started, in words the server understands. Crashes, brownouts and
+// watchdog resets show up in Admin -> Frames, so a flaky frame is visible remotely.
+const char *resetReasonWord() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_DEEPSLEEP: return "deepsleep";
+    case ESP_RST_POWERON: return "poweron";
+    case ESP_RST_PANIC: return "crash";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_SW: return "software";
+    default: return "other";
+  }
+}
+
 void postTelemetry(const BatteryReading &bat, size_t cachedCount, const String &currentPhotoId) {
   String url = cfg.serverUrl;
   while (url.endsWith("/")) url.remove(url.length() - 1);
@@ -860,6 +889,21 @@ void postTelemetry(const BatteryReading &bat, size_t cachedCount, const String &
   doc["cached_count"] = static_cast<int>(cachedCount);
   doc["firmware_version"] = FW_VERSION;
   doc["board_id"] = BOARD_ID;
+  doc["usb_power"] = bat.usbCharging;
+  doc["wake_reason"] = g_wakeReason;
+  if (!g_resetReasonSent) {
+    // Once per boot, so a crash isn't counted again on every check-in while plugged in.
+    doc["reset_reason"] = resetReasonWord();
+    g_resetReasonSent = true;
+  }
+  if (g_wifiMsThisWake > 0) doc["wifi_ms"] = g_wifiMsThisWake;
+  if (g_prevAwakeMs > 0) {
+    // Report the last battery wake once, then forget it.
+    doc["awake_ms"] = g_prevAwakeMs;
+    doc["refresh_ms"] = g_prevRefreshMs;
+    g_prevAwakeMs = 0;
+    g_prevRefreshMs = 0;
+  }
   // Photo storage so the app can show "room for N more photos".
   uint64_t totalB = 0, usedB = 0;
 #ifndef BOARD_INKY_FEATHER_S2
@@ -891,9 +935,78 @@ void postTelemetry(const BatteryReading &bat, size_t cachedCount, const String &
   http.end();
 }
 
+// ---------- On-screen note overlay ----------
+// The server sends the current board note as a transparent screen-sized .bin; the frame
+// lays it over whichever photo it shows (see Spectra6Display::displayBinFile).
+static const char *NOTE_OVERLAY_PATH = "/note_overlay.bin";
+static const char *NOTE_OVERLAY_TMP = "/note_overlay.tmp";
+
+void syncNoteOverlay(bool present, const String &sha, const String &url) {
+  prefs.begin("framehub", true);
+  String haveSha = prefs.getString("ov_sha", "");
+  prefs.end();
+
+  if (!present || url.isEmpty()) {
+    if (photoFs->exists(NOTE_OVERLAY_PATH)) photoFs->remove(NOTE_OVERLAY_PATH);
+    if (haveSha.length()) {
+      prefs.begin("framehub", false);
+      prefs.remove("ov_sha");
+      prefs.end();
+      Serial.println("[note] Overlay cleared");
+    }
+    return;
+  }
+  if (haveSha == sha && photoFs->exists(NOTE_OVERLAY_PATH)) return;
+
+  WiFiClient plainClient;
+  WiFiClientSecure tlsClient;
+  HTTPClient http;
+  beginHttp(http, plainClient, tlsClient, url);
+  int code = http.GET();
+  if (code != 200) {
+    Serial.printf("[note] Overlay HTTP %d\n", code);
+    http.end();
+    return;
+  }
+  File f = photoFs->open(NOTE_OVERLAY_TMP, FILE_WRITE);
+  if (!f) {
+    http.end();
+    return;
+  }
+  WiFiClient *stream = http.getStreamPtr();
+  static uint8_t ovIoBuf[2048];
+  size_t written = 0;
+  uint32_t lastData = millis();
+  while (http.connected() && written < photopainter::E6_BIN_BYTES && (millis() - lastData) < 15000) {
+    size_t avail = stream->available();
+    if (avail > 0) {
+      size_t n = stream->readBytes(ovIoBuf, min(avail, sizeof(ovIoBuf)));
+      f.write(ovIoBuf, n);
+      written += n;
+      lastData = millis();
+    } else {
+      delay(5);
+    }
+  }
+  f.close();
+  http.end();
+  if (written != photopainter::E6_BIN_BYTES) {
+    photoFs->remove(NOTE_OVERLAY_TMP);
+    return;
+  }
+  if (photoFs->exists(NOTE_OVERLAY_PATH)) photoFs->remove(NOTE_OVERLAY_PATH);
+  photoFs->rename(NOTE_OVERLAY_TMP, NOTE_OVERLAY_PATH);
+  prefs.begin("framehub", false);
+  prefs.putString("ov_sha", sha);
+  prefs.end();
+  Serial.println("[note] Overlay updated");
+}
+
 bool syncWithServer(const BatteryReading &bat) {
   if (!isConfigured()) return false;
+  uint32_t wifiStart = millis();
   if (!connectWifi(bat.usbCharging)) return false;
+  g_wifiMsThisWake = millis() - wifiStart;
 
   setLeds(true, false);
 
@@ -943,6 +1056,9 @@ bool syncWithServer(const BatteryReading &bat) {
     cfg.pinnedPhotoId = frameObj["pinned_photo_id"].isNull()
                             ? ""
                             : String(frameObj["pinned_photo_id"].as<const char *>());
+    // Older servers don't send a token: fall back to the photo id.
+    cfg.pinToken = frameObj["pin_token"].isNull() ? cfg.pinnedPhotoId
+                                                  : String(frameObj["pin_token"].as<const char *>());
 
     // OTA sync of server-managed Wi-Fi credentials + Van-Mode toggle
     int remoteWifiVer = frameObj["wifi_version"] | 0;
@@ -980,6 +1096,12 @@ bool syncWithServer(const BatteryReading &bat) {
     }
   }
 
+  // On-screen note (newer servers only; a missing key means "no note").
+  JsonObject ovObj = doc["note_overlay"];
+  bool ovPresent = !ovObj.isNull();
+  String ovSha = ovPresent ? String(ovObj["sha256"] | "") : String("");
+  String ovUrl = ovPresent ? String(ovObj["url"] | "") : String("");
+
   std::vector<String> remoteIds;
   std::vector<String> remoteShas;
   JsonArray photos = doc["photos"].as<JsonArray>();
@@ -1005,6 +1127,10 @@ bool syncWithServer(const BatteryReading &bat) {
       photoFs->remove(photoShaPath(lid));
     }
   }
+
+#ifndef BOARD_INKY_FEATHER_S2
+  syncNoteOverlay(ovPresent, ovSha, ovUrl);
+#endif
 
   // Download missing photos (allow full batch while USB charging, up to 12 on battery)
   int maxBatch = bat.usbCharging ? static_cast<int>(maxCachedPhotos) : 12;
@@ -1050,10 +1176,10 @@ String pickNextPhotoId() {
   String lastPinnedShown = prefs.getString("last_pin", "");
   prefs.end();
 
-  if (cfg.pinnedPhotoId.length() > 0 && cfg.pinnedPhotoId != lastPinnedShown) {
+  if (cfg.pinnedPhotoId.length() > 0 && cfg.pinToken != lastPinnedShown) {
     if (photoFs->exists(photoPath(cfg.pinnedPhotoId))) {
       prefs.begin("framehub", false);
-      prefs.putString("last_pin", cfg.pinnedPhotoId);
+      prefs.putString("last_pin", cfg.pinToken);
       prefs.end();
       return cfg.pinnedPhotoId;
     }
@@ -1082,12 +1208,19 @@ bool renderPhotoById(const String &photoId, bool showLowBat) {
 
   Serial.printf("[display] Powering EPD_VCC (ALDO4) & rendering %s (rot180=%d, portrait=%d, lowBat=%d)...\n",
                 photoId.c_str(), cfg.rotate180 ? 1 : 0, cfg.portrait ? 1 : 0, showLowBat ? 1 : 0);
+  File ov;
+#ifndef BOARD_INKY_FEATHER_S2
+  if (photoFs->exists(NOTE_OVERLAY_PATH)) ov = photoFs->open(NOTE_OVERLAY_PATH, FILE_READ);
+#endif
+  uint32_t drawStart = millis();
   setEpdPower(true);
   display.begin();
-  bool ok = display.displayBinFile(f, cfg.rotate180, showLowBat, cfg.portrait);
+  bool ok = display.displayBinFile(f, cfg.rotate180, showLowBat, cfg.portrait, ov ? &ov : nullptr);
   f.close();
+  if (ov) ov.close();
   display.endAndLowPowerPins();
   setEpdPower(false);
+  g_refreshMsThisWake += millis() - drawStart;
 
   if (ok) {
     prefs.begin("framehub", false);
@@ -1117,7 +1250,7 @@ bool hasPendingPinnedPhoto() {
   prefs.begin("framehub", true);
   String lastPinnedShown = prefs.getString("last_pin", "");
   prefs.end();
-  return cfg.pinnedPhotoId != lastPinnedShown;
+  return cfg.pinToken != lastPinnedShown;
 }
 
 // ---------- Browser Web-Serial USB Provisioning ----------
@@ -1259,6 +1392,14 @@ void runUsbConfigWindow(uint32_t durationMs) {
 
 void goToDeepSleepFor(uint64_t seconds) {
   uint64_t sleepUs = seconds * 1000000ULL;
+  // Battery wakes only: a plugged-in stretch can last hours and would skew the baseline.
+  if (!readBattery().usbCharging) {
+    g_prevAwakeMs = millis();
+    g_prevRefreshMs = g_refreshMsThisWake;
+  } else {
+    g_prevAwakeMs = 0;
+    g_prevRefreshMs = 0;
+  }
   Serial.printf("[sleep] Entering ultra-low-power deep sleep for %llu s.\n",
                 static_cast<unsigned long long>(seconds));
   Serial.flush();
@@ -1342,10 +1483,14 @@ void monitorUsbCharging() {
       }
     }
 
-    // Allow manual KEY button press to advance photo cleanly while charging
+    // KEY while charging: check in with the server first (new photos, "show next",
+    // the on-screen note), then show the next photo, same as a KEY wake on battery.
     if (digitalRead(photopainter::PIN_BTN_KEY) == LOW) {
       delay(40);
       if (digitalRead(photopainter::PIN_BTN_KEY) == LOW) {
+        bat = readBattery();
+        g_wakeReason = "key";
+        syncWithServer(bat);
         showNextCachedPhoto(false);
         lastRefreshMs = millis();
         while (digitalRead(photopainter::PIN_BTN_KEY) == LOW) delay(20);
@@ -1382,6 +1527,15 @@ void setup() {
 #else
   bool wokeFromPmuIrq = false;
 #endif
+  if (wakeCause == ESP_SLEEP_WAKEUP_TIMER) {
+    g_wakeReason = "timer";
+  } else if (wokeFromPmuIrq) {
+    g_wakeReason = "usb";
+  } else if (wakeCause == ESP_SLEEP_WAKEUP_EXT0 || wakeCause == ESP_SLEEP_WAKEUP_EXT1) {
+    g_wakeReason = "key";
+  } else {
+    g_wakeReason = "boot";
+  }
 
   pmuOk = initPmu();
 #ifndef BOARD_INKY_FEATHER_S2

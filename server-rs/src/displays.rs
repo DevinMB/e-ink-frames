@@ -192,25 +192,30 @@ pub fn pack_indices(
     profile: &DisplayProfile,
     orientation: &str,
 ) -> Vec<u8> {
+    let codes: Vec<u8> = indices
+        .iter()
+        .map(|&idx| *profile.codes.get(idx as usize).unwrap_or(&0))
+        .collect();
+    pack_codes(codes, img_w, img_h, profile, orientation)
+}
+
+/// Pack raw panel codes (one per pixel, row-major) into the device .bin layout,
+/// rotating portrait images 90 degrees CCW into the panel's native orientation.
+pub fn pack_codes(codes: Vec<u8>, img_w: u32, img_h: u32, profile: &DisplayProfile, orientation: &str) -> Vec<u8> {
     let w = img_w as usize;
     let h = img_h as usize;
-
     let codes: Vec<u8> = if orientation == "portrait" && img_w == profile.height && img_h == profile.width {
         // Rotate 90 degrees CCW to match numpy.rot90(indices, k=1)
         let mut rotated = Vec::with_capacity(w * h);
         for new_y in 0..w {
             let old_x = w - 1 - new_y;
             for old_y in 0..h {
-                let idx = indices[old_y * w + old_x] as usize;
-                rotated.push(*profile.codes.get(idx).unwrap_or(&0));
+                rotated.push(codes[old_y * w + old_x]);
             }
         }
         rotated
     } else {
-        indices
-            .iter()
-            .map(|&idx| *profile.codes.get(idx as usize).unwrap_or(&0))
-            .collect()
+        codes
     };
 
     if profile.bpp == 1 {
