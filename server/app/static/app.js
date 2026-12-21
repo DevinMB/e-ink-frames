@@ -51,26 +51,48 @@ function isSocialEnabled() {
   return !state.user || state.user.social_enabled !== false;
 }
 
+// The server picks the word by circle: "Hidden" for anyone in Family (and by default),
+// "NSFW" for friends-only people. Frame-level "18+" wording follows the same choice.
 function sensLabel() {
-  return state.user?.sensitive_label || "Sensitive";
+  return state.user?.sensitive_label || "Hidden";
+}
+
+// The word inside a sentence: "hidden photos", "NSFW photos".
+function sensName() {
+  const l = sensLabel();
+  return l === "NSFW" ? "NSFW" : l.toLowerCase();
+}
+
+function familyWording() {
+  return sensLabel() !== "NSFW";
 }
 
 function applySensitiveLabels() {
-  const lbl = sensLabel();
+  const n = sensName();
   if ($("#sensitivePhotoText")) {
-    $("#sensitivePhotoText").textContent = `Mark as ${lbl} (blurred here, hidden in Guest Mode & hidden from shared viewers unless allowed)`;
+    $("#sensitivePhotoText").textContent = `Mark as ${n} (blurred here, kept off the screen in Guest Mode, and only people you allow can see it)`;
   }
   if ($("#batchSensitiveText")) {
-    $("#batchSensitiveText").textContent = `Mark batch as ${lbl} (blurred here & hidden unless allowed)`;
+    $("#batchSensitiveText").textContent = `Mark these as ${n} (blurred here, and only people you allow can see them)`;
   }
   if ($("#setGuestModeText")) {
-    $("#setGuestModeText").textContent = `Guest Mode — hide ${lbl} photos from the screen when company visits`;
+    $("#setGuestModeText").textContent = `Guest Mode — keep ${n} photos off the screen when company visits`;
   }
   if ($("#frameMembersHint")) {
-    $("#frameMembersHint").textContent = `By default, nobody else can browse your photos. If you share this frame with someone below, your ${lbl} photos still stay completely hidden from them unless you turn that on for them.`;
+    $("#frameMembersHint").textContent = `By default, nobody else can browse your photos. If you share this frame with someone below, they still can’t see your ${n} photos unless you turn that on for them.`;
+  }
+  if ($("#setIsNsfwText")) {
+    $("#setIsNsfwText").textContent = familyWording()
+      ? "Hide this whole frame — previews stay blurred until revealed, and it’s left out of friend lists"
+      : "Tag frame as NSFW (18+) — blurs previews until revealed & hides from friend lists";
+  }
+  if ($("#newFrameNsfwText")) {
+    $("#newFrameNsfwText").textContent = familyWording()
+      ? "Hide this frame (previews blurred by default)"
+      : "Tag as NSFW (18+ blurred previews by default)";
   }
   if ($("#addMemberSensitiveText")) {
-    $("#addMemberSensitiveText").textContent = `Also allow viewing ${lbl} photos (off by default)`;
+    $("#addMemberSensitiveText").textContent = `Also allow viewing ${n} photos (off by default)`;
   }
   updateMemberShareExplain();
 }
@@ -1123,7 +1145,7 @@ function renderSidebar() {
       </div>
       <div class="frame-nav-meta">
         <div class="frame-nav-name"></div>
-        <div class="frame-nav-sub"><span>${battText}</span>${frame.is_nsfw ? `<span class="nsfw-badge" style="padding:1px 6px;font-size:9.5px;">18+</span>` : ""}</div>
+        <div class="frame-nav-sub"><span>${battText}</span>${frame.is_nsfw ? `<span class="nsfw-badge${familyWording() ? " is-family" : ""}" style="padding:1px 6px;font-size:9.5px;">${familyWording() ? "Hidden" : "18+"}</span>` : ""}</div>
       </div>
       <span class="count-pill">${frame.photo_count || 0}</span>
     `;
@@ -1335,6 +1357,8 @@ function renderStage() {
   const hasSensitivePhotos = approvedPhotos.some((p) => p.is_sensitive);
 
   $("#frameNsfwBadge").classList.toggle("hidden", !isNsfw);
+  $("#frameNsfwBadge").textContent = familyWording() ? "Hidden" : "18+ NSFW";
+  $("#frameNsfwBadge").classList.toggle("is-family", familyWording());
   $("#frameGuestBadge")?.classList.toggle("hidden", !guestMode);
   const guestBtn = $("#toggleGuestModeBtn");
   if (guestBtn) {
@@ -1345,7 +1369,9 @@ function renderStage() {
   }
   const revealBtn = $("#toggleNsfwRevealBtn");
   revealBtn.classList.toggle("hidden", !isNsfw);
-  revealBtn.textContent = nsfwRevealed ? "Blur NSFW" : "Reveal NSFW";
+  revealBtn.textContent = familyWording()
+    ? (nsfwRevealed ? "Blur again" : "Show hidden")
+    : (nsfwRevealed ? "Blur NSFW" : "Reveal NSFW");
   $("#emptyDisplaySpec").textContent = `${prof.width} × ${prof.height} · ${prof.short_name}`;
 
   // Hide E-Ink/Original toggle when there are no approved photos yet
@@ -1472,7 +1498,7 @@ function renderStage() {
     const sensShielded = Boolean(photo.is_sensitive) && !state.revealedSensitivePhotos.has(photo.id);
     const nsfwShielded = isNsfw && !nsfwRevealed;
     const shielded = nsfwShielded || sensShielded;
-    const shieldTitle = nsfwShielded ? "18+ NSFW" : sensLabel();
+    const shieldTitle = nsfwShielded ? (familyWording() ? "Hidden" : "18+ NSFW") : sensLabel();
     const dateStr = new Date(photo.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
     const isTemp = Boolean(photo.expires_at);
     const remStr = fmtExpiresRemaining(photo.expires_at);
@@ -3705,7 +3731,7 @@ function updateMemberShareExplain() {
   const sensCb = $("#addMemberSensitive");
   const picked = sharePicked();
   if (!box || !picked) return;
-  const lbl = sensLabel();
+  const lbl = sensName();
   const name = picked.name || picked.email || "This person";
   const canUpload = shareState.role === "editor";
   const allowSens = Boolean(sensCb?.checked);
@@ -3713,7 +3739,7 @@ function updateMemberShareExplain() {
   box.classList.toggle("warn", allowSens);
   box.textContent = allowSens
     ? `Heads up: ${name} will be able to ${actionTxt} AND view your ${lbl} photos on this frame.`
-    : `${name} will be able to ${actionTxt} on this frame. Your ${lbl} photos stay completely hidden.`;
+    : `${name} will be able to ${actionTxt} on this frame. They can’t see your ${lbl} photos.`;
 }
 
 // Per-friend photo rules: "ask" (follow the frame), "auto" (skip approval), "block".
@@ -3891,7 +3917,7 @@ async function loadFrameMembersUi(frameId) {
   list.textContent = "";
   shareState.peers = [];
   setSharePicker(false);
-  const lbl = sensLabel();
+  const lbl = sensName();
   try {
     const data = await api(`/api/frames/${frameId}/members`);
     const members = data.members || [];
@@ -3943,7 +3969,7 @@ async function loadFrameMembersUi(frameId) {
               toast(
                 cb.checked
                   ? `${m.name || m.email} can now view ${lbl} photos on this frame`
-                  : `${lbl} photos hidden from ${m.name || m.email}`
+                  : `${m.name || m.email} can no longer see ${lbl} photos`
               );
             } catch (err) {
               cb.checked = !cb.checked;
@@ -6489,7 +6515,7 @@ function bindEvents() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ guest_mode: next }),
       });
-      toast(next ? "Guest Mode enabled — sensitive photos hidden from display" : "Guest Mode turned off");
+      toast(next ? `Guest Mode on — ${sensName()} photos are off the screen` : "Guest Mode turned off");
       await loadPhotos(f.id);
     } catch (err) {
       toast(err.message);

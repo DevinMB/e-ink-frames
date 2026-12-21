@@ -2114,7 +2114,7 @@ pub async fn run_self_tests() -> Result<(), String> {
         );
 
         // 23. Context-aware NSFW vs Sensitive label + Per-Member can_view_sensitive (OFF by default!)
-        // Buddy2 is in Friends-only -> "NSFW"; Parent is in Family-only -> "Sensitive"
+        // Buddy2 is in Friends-only -> "NSFW"; Parent is in Family -> family-friendly "Hidden"
         let (st, _, b2s) = send(
             &app,
             Request::builder()
@@ -2137,7 +2137,7 @@ pub async fn run_self_tests() -> Result<(), String> {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(serde_json::from_slice::<Value>(&ps).unwrap()["user"]["sensitive_label"], "Sensitive");
+        assert_eq!(serde_json::from_slice::<Value>(&ps).unwrap()["user"]["sensitive_label"], "Hidden");
 
         // Buddy1 shares frame with Buddy2 as Viewer (can_view_sensitive defaults to false!)
         let (st, _, _) = send(

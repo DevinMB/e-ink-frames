@@ -50,7 +50,7 @@ impl SessionUser {
             social_enabled: true,
             tour_completed: false,
             circle_hidden: false,
-            sensitive_label: "Sensitive / NSFW".to_string(),
+            sensitive_label: "Hidden".to_string(),
         }
     }
 

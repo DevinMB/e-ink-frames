@@ -2446,11 +2446,11 @@ impl Database {
         Ok(matches!(row, Some((r, flag)) if r == "owner" || flag != 0))
     }
 
-    /// Context-aware terminology: "NSFW" for Friends-only users, "Sensitive" for Family-only users,
-    /// and "Sensitive / NSFW" when a user belongs to both.
+    /// Context-aware terminology: family-friendly "Hidden" for anyone in a Family circle
+    /// (and by default); "NSFW" only for people who are in Friends and not Family.
     pub fn user_sensitive_label(&self, user_id: &str) -> String {
         if user_id == "local-admin" {
-            return "Sensitive / NSFW".to_string();
+            return "Hidden".to_string();
         }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = match conn.prepare(
@@ -2459,7 +2459,7 @@ impl Database {
              WHERE uc.user_id = ?1",
         ) {
             Ok(s) => s,
-            Err(_) => return "Sensitive".to_string(),
+            Err(_) => return "Hidden".to_string(),
         };
         let names: Vec<String> = stmt
             .query_map(params![user_id], |r| r.get(0))
@@ -2467,11 +2467,10 @@ impl Database {
             .unwrap_or_default();
         let has_friends = names.iter().any(|n| n.contains("friend"));
         let has_family = names.iter().any(|n| n.contains("family"));
-        match (has_friends, has_family) {
-            (true, false) => "NSFW".to_string(),
-            (false, true) => "Sensitive".to_string(),
-            (true, true) => "Sensitive / NSFW".to_string(),
-            (false, false) => "Sensitive".to_string(),
+        if has_friends && !has_family {
+            "NSFW".to_string()
+        } else {
+            "Hidden".to_string()
         }
     }
 

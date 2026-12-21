@@ -1391,7 +1391,7 @@ pub async fn api_update_frame(
     {
         return Err(err(
             StatusCode::FORBIDDEN,
-            "Frame owner privileges required for NSFW, token, or friend photo settings",
+            "Only the frame's owner can change hiding, the frame token, or friend photo settings",
         ));
     }
     if let Some(ref n) = body.name {

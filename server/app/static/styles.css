@@ -2441,6 +2441,13 @@ html, body {
   border-radius: 999px;
 }
 
+/* Family wording ("Hidden") is a quiet grey tag, not a warning. */
+.nsfw-badge.is-family {
+  color: var(--ink-muted);
+  background: transparent;
+  border-color: var(--border, #e5e7eb);
+}
+
 .frame-thumb.nsfw-blur img {
   filter: blur(7px);
   transform: scale(1.12);
