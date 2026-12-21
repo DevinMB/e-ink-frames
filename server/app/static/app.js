@@ -1012,32 +1012,35 @@ function friendFrameCard({ frame, owners }) {
   titles.append(who, nm);
   head.append(faces, titles);
 
+  // One line for notes: the latest note (or "No notes yet.") plus a link that opens them.
   const note = document.createElement("button");
   note.type = "button";
   note.className = `friend-frame-note${frame.latest_note_body ? "" : " empty"}`;
-  note.textContent = frame.latest_note_body
+  const noteText = document.createElement("span");
+  noteText.className = "fn-text";
+  noteText.textContent = frame.latest_note_body
     ? `“${frame.latest_note_body}”${frame.latest_note_author ? ` — ${frame.latest_note_author}` : ""}`
-    : "No notes yet. Say hello!";
+    : "No notes yet.";
+  const noteLink = document.createElement("span");
+  noteLink.className = "fn-link";
+  noteLink.textContent = frame.note_count > 0 ? `Notes (${frame.note_count}) ›` : "Leave a note ›";
+  note.append(noteText, noteLink);
+  note.setAttribute("aria-label", frame.note_count > 0 ? `Notes (${frame.note_count})` : "Leave a note");
   note.addEventListener("click", () => openNotesDrawer(frame.id, frame.name));
 
-  const acts = document.createElement("div");
-  acts.className = "friend-frame-actions";
+  card.append(head, note);
+  // One button per card, so it never wraps and every card lines up.
   if (frame.friend_photo_mode && frame.friend_photo_mode !== "off") {
+    const acts = document.createElement("div");
+    acts.className = "friend-frame-actions";
     const drop = document.createElement("button");
     drop.type = "button";
     drop.className = "btn-secondary btn-sm";
     drop.textContent = `Send ${ownerNames(owners)} a photo`;
     drop.addEventListener("click", () => openFriendDropModal(frame, { name: ownerNames(owners) }));
     acts.appendChild(drop);
+    card.appendChild(acts);
   }
-  const nb = document.createElement("button");
-  nb.type = "button";
-  nb.className = "btn-secondary btn-sm";
-  nb.textContent = frame.note_count > 0 ? `Notes (${frame.note_count})` : "Leave a note";
-  nb.addEventListener("click", () => openNotesDrawer(frame.id, frame.name));
-  acts.appendChild(nb);
-
-  card.append(head, note, acts);
   return card;
 }
 
