@@ -281,10 +281,267 @@ async function consumeSharedPwaPhoto() {
   } catch (_) {}
 }
 
+// ---------- App error reporting (admin sees these in Admin -> Health) ----------
+const clientErrSeen = new Set();
+function reportClientError(message, source, line, col) {
+  try {
+    if (!state.user || clientErrSeen.size >= 5) return;
+    const msg = String(message || "").slice(0, 300);
+    if (!msg || clientErrSeen.has(msg)) return;
+    // Only our own code: browser extensions and in-app browsers inject plenty of noise.
+    if (source && !String(source).startsWith(window.location.origin)) return;
+    clientErrSeen.add(msg);
+    fetch("/api/client-errors", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      keepalive: true,
+      body: JSON.stringify({ message: msg, source: source || "", line: line || null, col: col || null, page: state.activeView || "" }),
+    }).catch(() => {});
+  } catch (_) {}
+}
+window.addEventListener("error", (e) => {
+  if (e.error || e.message) reportClientError(e.message || String(e.error), e.filename, e.lineno, e.colno);
+});
+window.addEventListener("unhandledrejection", (e) => {
+  const r = e.reason;
+  const stackFile = (r && r.stack && (r.stack.match(/https?:\/\/[^\s)]+/) || [])[0]) || "";
+  // Failed API calls already show the person a message; only report real code errors.
+  if (r && r.name && /Error$/.test(r.name) && r.name !== "Error") {
+    reportClientError(`${r.name}: ${r.message}`, stackFile.replace(/:\d+:\d+$/, ""), null, null);
+  }
+});
+
 function registerPwaServiceWorker() {
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
+    // Tapping a notification while the app is already open lands here.
+    navigator.serviceWorker.addEventListener("message", (e) => {
+      if (e.data?.type === "framehub-open" && typeof e.data.url === "string") openDeepLink(e.data.url, false);
+    });
   }
+}
+
+// "/?frame=<id>&review=1" (from a notification) opens that frame at its photos-to-approve list.
+async function openDeepLink(href, cleanUrl) {
+  let u;
+  try {
+    u = new URL(href, window.location.origin);
+  } catch (_) {
+    return;
+  }
+  if (u.origin !== window.location.origin) return;
+  const adminTab = u.searchParams.get("admin");
+  if (adminTab && adminTab !== "frames" && ADMIN_TABS.includes(adminTab) && isAdminUser()) {
+    await openAdminConsole(adminTab);
+    return;
+  }
+  if (adminTab === "frames" && isAdminUser()) {
+    if (cleanUrl) window.history.replaceState({}, "", "/");
+    await openAdminConsole("fleet");
+    await loadFleetHealth();
+    const frames = state.adminData?.frames || [];
+    const attention = FLEET_FILTERS.find(([k]) => k === "attention")[2];
+    fleetUi.filter = frames.some(attention) ? "attention" : "all";
+    renderAdminFleet(frames);
+    return;
+  }
+  const frameId = u.searchParams.get("frame");
+  if (!frameId) return;
+  if (cleanUrl) window.history.replaceState({}, "", "/");
+  if (!state.frames.some((f) => f.id === frameId)) {
+    try {
+      const d = await api("/api/frames");
+      state.frames = d.frames || [];
+    } catch (_) {}
+  }
+  if (!state.frames.some((f) => f.id === frameId)) return;
+  await openFrameView(frameId);
+  if (u.searchParams.get("review") === "1") {
+    const sec = $("#pendingDropsSection");
+    if (sec && !sec.classList.contains("hidden")) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+    else toast("Nothing waiting — it's already been handled");
+  }
+}
+
+// ---------- Phone notifications (Web Push) ----------
+// status: "unsupported" | "needs-install" (iPhone/iPad Safari tab) | "blocked" | "off" | "on"
+const pushUi = { status: "unsupported", deferredInstall: null, busy: false };
+
+window.addEventListener("beforeinstallprompt", (e) => {
+  e.preventDefault();
+  pushUi.deferredInstall = e;
+  renderNotifyUi();
+});
+window.addEventListener("appinstalled", () => {
+  pushUi.deferredInstall = null;
+  renderNotifyUi();
+});
+
+function isAppleMobile() {
+  const ua = navigator.userAgent || "";
+  return /iPhone|iPad|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+
+function isStandaloneApp() {
+  return window.matchMedia?.("(display-mode: standalone)").matches || navigator.standalone === true;
+}
+
+function pushSupported() {
+  return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+}
+
+function b64urlToBytes(s) {
+  const pad = "=".repeat((4 - (s.length % 4)) % 4);
+  const raw = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+}
+
+async function currentPushSubscription() {
+  if (!pushSupported()) return null;
+  const reg = await navigator.serviceWorker.ready;
+  return reg.pushManager.getSubscription();
+}
+
+async function refreshPushStatus() {
+  if (!state.user) return;
+  if (isAppleMobile() && !isStandaloneApp()) pushUi.status = "needs-install";
+  else if (!pushSupported()) pushUi.status = "unsupported";
+  else if (Notification.permission === "denied") pushUi.status = "blocked";
+  else {
+    try {
+      const sub = Notification.permission === "granted" ? await currentPushSubscription() : null;
+      pushUi.status = sub ? "on" : "off";
+      // Keep the server's copy fresh (browsers rotate subscriptions now and then).
+      if (sub) await sendSubscription(sub).catch(() => {});
+    } catch (_) {
+      pushUi.status = "off";
+    }
+  }
+  renderNotifyUi();
+}
+
+async function sendSubscription(sub) {
+  await api("/api/push/subscribe", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(sub.toJSON()),
+  });
+}
+
+async function enablePush() {
+  if (pushUi.busy) return;
+  if (pushUi.status === "needs-install") {
+    $("#installHelpModal").classList.remove("hidden");
+    return;
+  }
+  if (pushUi.status === "blocked") {
+    toast("Notifications are blocked for this site. Allow them in your browser's site settings, then try again.");
+    return;
+  }
+  pushUi.busy = true;
+  try {
+    const perm = await Notification.requestPermission();
+    if (perm !== "granted") {
+      pushUi.status = perm === "denied" ? "blocked" : "off";
+      renderNotifyUi();
+      return;
+    }
+    const cfg = await api("/api/push/config");
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64urlToBytes(cfg.public_key) });
+    }
+    await sendSubscription(sub);
+    pushUi.status = "on";
+    renderNotifyUi();
+    toast("Notifications are on for this device");
+    api("/api/push/test", { method: "POST" }).catch(() => {});
+  } catch (err) {
+    toast(err.message || "Couldn't turn on notifications");
+  } finally {
+    pushUi.busy = false;
+  }
+}
+
+async function disablePush() {
+  try {
+    const sub = await currentPushSubscription();
+    if (sub) {
+      await api("/api/push/unsubscribe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ endpoint: sub.endpoint }),
+      }).catch(() => {});
+      await sub.unsubscribe();
+    }
+    pushUi.status = "off";
+    renderNotifyUi();
+    toast("Notifications are off for this device");
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+const NOTIFY_SNOOZE_KEY = "framehub_notify_snooze_until";
+
+function notifySnoozed() {
+  try {
+    return Number(localStorage.getItem(NOTIFY_SNOOZE_KEY) || 0) > Date.now();
+  } catch (_) {
+    return false;
+  }
+}
+
+// Only people who approve friend photos (frame owners/editors) need the nudge.
+function approvesFriendPhotos() {
+  return state.frames.some((f) => f.user_role === "owner" || f.user_role === "editor");
+}
+
+function renderNotifyUi() {
+  const s = pushUi.status;
+  const toggle = $("#notifyToggleBtn");
+  if (toggle) {
+    toggle.classList.toggle("hidden", !state.user || s === "unsupported");
+    toggle.textContent = "Notifications";
+    toggle.classList.toggle("is-on", s === "on");
+    toggle.setAttribute("aria-pressed", s === "on" ? "true" : "false");
+    toggle.title = s === "on" ? "Notifications are on for this device. Click to turn off." : "Turn on notifications for this device";
+  }
+  renderPendingNotifyHint();
+  const card = $("#homeNotifyCard");
+  if (!card) return;
+  const show =
+    (s === "off" || s === "needs-install") && approvesFriendPhotos() && !notifySnoozed() && isTourCompleted();
+  card.classList.toggle("hidden", !show);
+  if (!show) return;
+  if (s === "needs-install") {
+    $("#homeNotifyTitle").textContent = "Add FrameHub to your Home Screen";
+    $("#homeNotifyCopy").textContent = "Then you'll get a notification when a friend's photo is waiting for your OK.";
+    $("#homeNotifyOnBtn").textContent = "Show me how";
+  } else {
+    $("#homeNotifyTitle").textContent = "Know when a friend sends a photo";
+    $("#homeNotifyCopy").textContent = "Get a notification on this device when a photo is waiting for your OK.";
+    $("#homeNotifyOnBtn").textContent = "Turn on";
+  }
+  $("#homeInstallBtn").classList.toggle("hidden", !(s === "off" && pushUi.deferredInstall));
+}
+
+// Under "Waiting for your approval": the moment a reminder is most obviously useful.
+function renderPendingNotifyHint() {
+  const s = pushUi.status;
+  $("#pendingNotifyHint")?.classList.toggle("hidden", !(s === "off" || s === "needs-install"));
+}
+
+// Once a frame has nothing waiting, clear its notification from this device's tray too.
+async function clearPendingNotifications(frameId) {
+  if (!pushSupported()) return;
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const list = await reg.getNotifications({ tag: `pending-${frameId}` });
+    list.forEach((n) => n.close());
+  } catch (_) {}
 }
 
 // Small "Made by" line under the sign-in card, configured per deployment.
@@ -358,6 +615,8 @@ async function initAuthAndLoad() {
     renderGettingStartedBanners();
     if (isAdminUser()) initAdminUsageDiary();
     await consumeSharedPwaPhoto();
+    await openDeepLink(window.location.href, true);
+    refreshPushStatus();
   } catch (err) {
     toast(err.message);
   }
@@ -1059,6 +1318,7 @@ function renderStage() {
     pendGrid.textContent = "";
     const showPending = canEdit && pendingPhotos.length > 0;
     pendSec.classList.toggle("hidden", !showPending);
+    if (canEdit && !pendingPhotos.length) clearPendingNotifications(frame.id);
     if (showPending) {
       $("#pendingDropsCount").textContent = `${pendingPhotos.length} pending`;
       for (const p of pendingPhotos) {
@@ -3591,7 +3851,9 @@ function closeModal(id) {
   $(`#${id}`).classList.add("hidden");
   if (id === "adminModal") {
     stopMetricsAutoRefresh();
+    stopAdminLive();
     document.body.classList.remove("admin-open");
+    if (new URLSearchParams(window.location.search).has("admin")) window.history.replaceState({}, "", "/");
   }
 }
 
@@ -4089,6 +4351,8 @@ function syncMetricsAutoRefresh() {
   const enabled = Boolean($("#obsAutoRefresh")?.checked);
   if (modalOpen && tabActive && enabled) {
     metricsPollTimer = setInterval(() => {
+      // Don't poll from a tab nobody is looking at.
+      if (document.hidden) return;
       refreshObservabilityMetrics(true);
     }, 10000);
   }
@@ -4127,12 +4391,70 @@ function setAdminTab(tab) {
   }
   diaryTrackScreenChange();
   syncMetricsAutoRefresh();
+  if (!$("#adminModal").classList.contains("hidden")) window.history.replaceState({}, "", `/?admin=${tab}`);
 }
+
+const ADMIN_TABS = ["fleet", "wifi", "users", "invites", "circles", "metrics", "diary"];
+
+// While Admin is open and on screen: refresh every 30s and on returning to the app, so
+// accepted invites, new people and frame check-ins show up without reloading.
+let adminLiveTimer = null;
+let adminLiveBusy = false;
+function adminEditing() {
+  const a = document.activeElement;
+  const typing = a && $("#adminModal").contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && a.type !== "checkbox";
+  const menuOpen = Boolean($("#adminModal .row-menu-list:not(.hidden)"));
+  const inviting = !$("#invitePanel")?.classList.contains("hidden");
+  return typing || menuOpen || inviting;
+}
+
+async function refreshAdminQuietly() {
+  if (adminLiveBusy || document.hidden || $("#adminModal").classList.contains("hidden") || adminEditing()) return;
+  adminLiveBusy = true;
+  try {
+    const before = new Set((state.adminData?.users || []).map((u) => u.id));
+    const data = await api("/api/admin/overview");
+    if ($("#adminModal").classList.contains("hidden") || adminEditing()) return;
+    state.adminData = data;
+    renderAdminKpis(data.stats);
+    renderAdminFleet(data.frames);
+    loadFleetHealth();
+    renderAdminUsers(data.users, data.frames, data.circles || []);
+    renderAdminInvites(data.invites || []);
+    renderAdminCircles(data.circles || []);
+    renderAdminPresets(data.wifi_presets);
+    if (before.size) {
+      for (const u of data.users || []) {
+        if (!before.has(u.id)) toast(`${u.name || u.email} just joined FrameHub`);
+      }
+    }
+  } catch (err) {
+    // Signed out or no longer an admin: stop checking.
+    if (/sign in|admin privileges|401|403/i.test(err.message || "")) stopAdminLive();
+  } finally {
+    adminLiveBusy = false;
+  }
+}
+
+function startAdminLive() {
+  stopAdminLive();
+  adminLiveTimer = setInterval(refreshAdminQuietly, 30000);
+}
+
+function stopAdminLive() {
+  if (adminLiveTimer) clearInterval(adminLiveTimer);
+  adminLiveTimer = null;
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && adminLiveTimer) refreshAdminQuietly();
+});
 
 async function openAdminConsole(initialTab = "fleet") {
   if (!isAdminUser()) return;
   closeMobileSidebar();
   $("#adminModal").classList.remove("hidden");
+  startAdminLive();
   document.body.classList.add("admin-open");
   setAdminTab(initialTab);
   await refreshAdminConsole();
@@ -4155,6 +4477,8 @@ async function refreshObservabilityMetrics(silent = false) {
     latestMetricsData = data;
     renderObservabilityDashboard(data);
   } catch (err) {
+    // Signed out or no longer an admin: stop asking every 10 seconds.
+    if (/sign in|admin privileges|401|403/i.test(err.message || "")) stopMetricsAutoRefresh();
     if (!silent) toast(err.message);
   }
 }
@@ -4329,6 +4653,47 @@ function createBatterySparkline(samples) {
   return svg;
 }
 
+function countryName(code) {
+  try {
+    return new Intl.DisplayNames([navigator.language || "en"], { type: "region" }).of(code) || code;
+  } catch (_) {
+    return code;
+  }
+}
+
+function renderClientErrors(ce) {
+  const box = $("#obsClientErrors");
+  if (!box) return;
+  box.textContent = "";
+  const groups = ce?.groups || [];
+  $("#obsClientErrSub").textContent = groups.length
+    ? `${ce.total_7d} in the last 7 days`
+    : "Last 7 days";
+  if (!groups.length) {
+    const p = document.createElement("p");
+    p.className = "obs-errors-empty";
+    p.textContent = "None. The app is running cleanly on everyone's devices.";
+    box.appendChild(p);
+    return;
+  }
+  for (const g of groups) {
+    const row = document.createElement("div");
+    row.className = "obs-error-row";
+    const msg = document.createElement("div");
+    msg.className = "obs-error-msg";
+    msg.textContent = g.message;
+    const meta = document.createElement("div");
+    meta.className = "obs-error-meta";
+    const where = g.source ? `${g.source}${g.line ? `:${g.line}` : ""}` : "";
+    const who = g.people > 1 ? `${g.people} people` : g.someone || "1 person";
+    meta.textContent = [`${g.count}×`, who, g.agent, where, g.page && `on ${g.page}`, `last ${fleetAgo(g.last_at)}`]
+      .filter(Boolean)
+      .join(" · ");
+    row.append(msg, meta);
+    box.appendChild(row);
+  }
+}
+
 function renderObservabilityDashboard(data) {
   const live = data.live || {};
   const db = data.db || {};
@@ -4413,6 +4778,8 @@ function renderObservabilityDashboard(data) {
   renderTrafficChart(live.timeline_60m || []);
   renderActivityChart(db.daily_activity_7d || []);
 
+  renderClientErrors(data.client_errors);
+
   // Routes performance table
   const rBody = $("#obsRoutesBody");
   rBody.textContent = "";
@@ -4463,8 +4830,16 @@ function renderObservabilityDashboard(data) {
 
       const det = document.createElement("span");
       det.className = "obs-ev-detail";
-      det.title = `${ev.route} — ${ev.detail}`;
-      det.textContent = `${ev.detail} (${ev.route})`;
+      const o = ev.origin;
+      det.title = o ? [o.path, o.ip, o.agent].filter(Boolean).join(" — ") : `${ev.route} — ${ev.detail}`;
+      det.textContent = o ? `${ev.detail} ${o.path}` : `${ev.detail} (${ev.route})`;
+      if (o) {
+        const who = document.createElement("span");
+        who.className = "obs-ev-origin";
+        const where = o.via === "home" ? "Home network" : o.country ? `${countryName(o.country)}` : "Internet";
+        who.textContent = [where, o.agent, o.ip].filter(Boolean).join(" · ");
+        det.appendChild(who);
+      }
 
       const code = document.createElement("span");
       code.className = "obs-ev-status";
@@ -4777,10 +5152,45 @@ function fleetIsOnline(f) {
   return (Date.now() - new Date(f.last_seen_at).getTime()) / 1000 <= maxSecs;
 }
 
+// Battery health from the server: anything here deserves a look.
+const BATTERY_ODD = new Set(["fast_drain", "sudden_drop", "low"]);
+function batteryOdd(f) {
+  return BATTERY_ODD.has(fleetUi.health?.[f.id]?.battery?.status);
+}
+
+// Short line under the battery % ("1%/day · ~3 months left", "Plugged in", "Learning…").
+function batteryLine(b) {
+  if (!b || b.status === "unknown") return "";
+  if (b.status === "learning") return "Learning…";
+  return b.summary || "";
+}
+
+// Hover/long-press detail: the numbers behind the line, in plain words.
+function batteryDetail(b, p) {
+  const out = [];
+  if (b?.pct_per_day != null) out.push(`Drains ${b.pct_per_day}% a day on battery`);
+  if (b?.days_left != null) out.push(`About ${Math.round(b.days_left)} days left`);
+  if (b?.wakes_per_day != null) out.push(`Wakes ${b.wakes_per_day}× a day`);
+  if (b?.last_charged_at) out.push(`Last charged ${fleetAgo(b.last_charged_at)}`);
+  if (b?.sudden_drop_at) out.push(`Sudden drop ${fleetAgo(b.sudden_drop_at)}`);
+  if (p?.samples) {
+    const parts = [];
+    if (p.avg_awake_s != null) parts.push(`awake ${p.avg_awake_s}s`);
+    if (p.avg_wifi_s != null) parts.push(`Wi-Fi ${p.avg_wifi_s}s`);
+    if (p.avg_refresh_s != null) parts.push(`screen ${p.avg_refresh_s}s`);
+    if (parts.length) out.push(`Each wake: ${parts.join(", ")}`);
+    const reasons = Object.entries(p.wake_reasons || {}).map(([k, v]) => `${v} ${k === "key" ? "button" : k}`);
+    if (reasons.length) out.push(`This week: ${reasons.join(", ")}`);
+  }
+  const bad = Object.entries(p?.bad_resets || {}).map(([k, v]) => `${v} ${k}`);
+  if (bad.length) out.push(`Unexpected restarts this week: ${bad.join(", ")}`);
+  return out.join("\n");
+}
+
 const FLEET_FILTERS = [
   ["all", "All", () => true],
   ["online", "Online", (f) => fleetIsOnline(f)],
-  ["attention", "Needs attention", (f) => Boolean(f.last_seen_at) && (!fleetIsOnline(f) || (f.battery_pct != null && f.battery_pct <= 20))],
+  ["attention", "Needs attention", (f) => Boolean(f.last_seen_at) && (!fleetIsOnline(f) || (f.battery_pct != null && f.battery_pct <= 20) || batteryOdd(f))],
   ["unpaired", "Not set up", (f) => !f.last_seen_at],
   ["adoptable", "Claimable", (f) => Boolean(f.adoptable)],
   ["nsfw", "18+", (f) => Boolean(f.is_nsfw)],
@@ -4826,6 +5236,16 @@ async function fleetSetAdoptable(f, on) {
   toast(on ? `${f.name} can be claimed with code ${res.frame.adoption_code}` : `${f.name} can no longer be claimed`);
   await refreshAdminConsole();
   await loadFrames(true);
+}
+
+async function fleetToggleWatch(f, on) {
+  try {
+    await adminApi(`/api/admin/frames/${f.id}/watch`, "PUT", { watch: on });
+    toast(on ? `You'll get a notification if ${f.name} goes quiet` : `No more quiet alerts for ${f.name}`);
+    await loadFleetHealth();
+  } catch (err) {
+    toast(err.message);
+  }
 }
 
 async function fleetToggleNsfw(f) {
@@ -4876,6 +5296,13 @@ function fleetRow(f, latestFw) {
   const sub = document.createElement("div");
   sub.className = "fleet-sub";
   sub.textContent = [f.subtitle, f.board_name || f.display_name].filter(Boolean).join(" · ");
+  if ((fleetUi.health[f.id] || {}).watch_offline) {
+    const w = document.createElement("span");
+    w.className = "fleet-watch";
+    w.textContent = "Alerts on";
+    w.title = "You'll get a notification if this frame stops checking in";
+    nm.appendChild(w);
+  }
   main.append(nm, sub);
 
   const cell = (cls, label, text, extra) => {
@@ -4895,7 +5322,16 @@ function fleetRow(f, latestFw) {
   const seen = cell("c-seen", "Checked in", f.last_seen_at ? fleetAgo(f.last_seen_at) : "Never");
   if (f.last_seen_at && !online) seen.classList.add("warn");
   const batt = cell("c-batt", "Battery", f.battery_pct != null ? `${f.battery_pct}%` : "—", h.history?.length ? createBatterySparkline(h.history) : null);
-  if (lowBatt) batt.classList.add("warn");
+  if (lowBatt || BATTERY_ODD.has(h.battery?.status)) batt.classList.add("warn");
+  const bLine = batteryLine(h.battery);
+  if (bLine) {
+    const sm = document.createElement("span");
+    sm.className = "fleet-cell-sub";
+    sm.textContent = bLine;
+    batt.querySelector(".fleet-cell-v").after(sm);
+  }
+  const bTip = batteryDetail(h.battery, h.power);
+  if (bTip) batt.title = bTip;
   const ww = wifiWord(h.rssi);
   const wifi = cell("c-wifi", "Wi-Fi", ww || "—");
   if (ww === "Weak") wifi.classList.add("warn");
@@ -4915,6 +5351,7 @@ function fleetRow(f, latestFw) {
         : { label: "Make claimable", run: () => fleetSetAdoptable(f, true) },
       ...(f.adoptable ? [{ label: "Stop claim code", run: () => fleetSetAdoptable(f, false) }] : []),
       { label: f.is_nsfw ? "Unmark 18+" : "Mark as 18+", run: () => fleetToggleNsfw(f) },
+      { label: h.watch_offline ? "Stop alerting me if it goes quiet" : "Alert me if it goes quiet", run: () => fleetToggleWatch(f, !h.watch_offline) },
     ],
     `More options for ${f.name}`,
   );
@@ -4922,11 +5359,12 @@ function fleetRow(f, latestFw) {
   const meta = document.createElement("div");
   meta.className = "fleet-meta";
   const bits = [f.last_seen_at ? `Checked in ${fleetAgo(f.last_seen_at)}` : "Not set up yet"];
-  if (f.battery_pct != null) bits.push(`${f.battery_pct}%`);
+  if (f.battery_pct != null) bits.push(BATTERY_ODD.has(h.battery?.status) ? `${f.battery_pct}% · ${batteryLine(h.battery)}` : `${f.battery_pct}%`);
   if (ww) bits.push(`Wi-Fi ${ww.toLowerCase()}`);
   if (f.firmware_version) bits.push(fw.querySelector(".fleet-cell-v").textContent);
   meta.textContent = bits.join(" · ");
-  if ((f.last_seen_at && !online) || lowBatt || ww === "Weak") meta.classList.add("warn");
+  if ((f.last_seen_at && !online) || lowBatt || ww === "Weak" || BATTERY_ODD.has(h.battery?.status)) meta.classList.add("warn");
+  if (bTip) meta.title = bTip;
   row.append(dot, main, seen, batt, wifi, fw, mem, menu, meta);
   return row;
 }
@@ -4946,7 +5384,7 @@ function renderAdminFleet(frames) {
     return true;
   });
   // Problems first, then by name.
-  const rank = (f) => (!f.last_seen_at ? 2 : !fleetIsOnline(f) || (f.battery_pct != null && f.battery_pct <= 20) ? 0 : 1);
+  const rank = (f) => (!f.last_seen_at ? 2 : !fleetIsOnline(f) || (f.battery_pct != null && f.battery_pct <= 20) || batteryOdd(f) ? 0 : 1);
   filtered.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
   const countEl = $("#adminFleetCount");
   if (countEl) countEl.textContent = filtered.length === all.length ? `${all.length} frame${all.length === 1 ? "" : "s"}` : `${filtered.length} of ${all.length}`;
@@ -5964,6 +6402,24 @@ function bindEvents() {
   });
 
   // Guided Tour & Getting Started controls
+  $("#homeNotifyOnBtn")?.addEventListener("click", () => enablePush());
+  $("#pendingNotifyBtn")?.addEventListener("click", () => enablePush());
+  $("#homeNotifyLaterBtn")?.addEventListener("click", () => {
+    try {
+      localStorage.setItem(NOTIFY_SNOOZE_KEY, String(Date.now() + 30 * 86400 * 1000));
+    } catch (_) {}
+    renderNotifyUi();
+    toast("You can turn notifications on anytime from the menu");
+  });
+  $("#homeInstallBtn")?.addEventListener("click", async () => {
+    const p = pushUi.deferredInstall;
+    if (!p) return;
+    pushUi.deferredInstall = null;
+    p.prompt();
+    await p.userChoice.catch(() => {});
+    renderNotifyUi();
+  });
+  $("#notifyToggleBtn")?.addEventListener("click", () => (pushUi.status === "on" ? disablePush() : enablePush()));
   $("#homeStartTourBtn")?.addEventListener("click", () => openGuidedTour(0));
   $("#frameStartTourBtn")?.addEventListener("click", () => openGuidedTour(0));
   $("#homeDismissTourBtn")?.addEventListener("click", () => markTourCompleted(true));
@@ -6343,6 +6799,7 @@ function renderGettingStartedBanners() {
   const show = !isTourCompleted();
   $("#homeGettingStarted")?.classList.toggle("hidden", !show);
   $("#frameGettingStarted")?.classList.toggle("hidden", !show);
+  renderNotifyUi();
 }
 
 async function markTourCompleted(showToast = false) {

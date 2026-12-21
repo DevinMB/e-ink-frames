@@ -67,6 +67,11 @@ fn safe_join(base: &StdPath, rel: &str) -> Result<PathBuf, ApiError> {
     Ok(canon_target)
 }
 
+/// Every segment non-empty and not "." or "..": the one spelling a stored media path has.
+fn is_canonical_media_path(rel: &str) -> bool {
+    !rel.is_empty() && rel.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
 fn safe_unlink(media_dir: &StdPath, rel: &str) {
     if let Ok(path) = safe_join(media_dir, rel) {
         let _ = fs::remove_file(path);
@@ -813,6 +818,310 @@ pub async fn api_update_my_tour(
     Ok(Json(json!({ "tour_completed": body.completed })))
 }
 
+// ---------- Phone notifications (Web Push) ----------
+
+pub async fn api_push_config(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let key = crate::push::public_key(&state.db, &state.cfg)
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Notifications are unavailable"))?;
+    let devices = state.db.list_push_subscriptions(&user.id).map_err(db_err)?.len();
+    Ok(Json(json!({ "public_key": key, "devices": devices })))
+}
+
+#[derive(Deserialize)]
+pub struct PushKeysIn {
+    pub p256dh: String,
+    pub auth: String,
+}
+
+#[derive(Deserialize)]
+pub struct PushSubscribeIn {
+    pub endpoint: String,
+    pub keys: Option<PushKeysIn>,
+}
+
+pub async fn api_push_subscribe(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<PushSubscribeIn>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if user.id == "local-admin" {
+        return Err(err(StatusCode::BAD_REQUEST, "Sign in with Google to get notifications on this device"));
+    }
+    let keys = body
+        .keys
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Subscription keys are missing"))?;
+    if body.endpoint.len() > 1024 || !crate::push::endpoint_allowed(&body.endpoint) {
+        return Err(err(StatusCode::BAD_REQUEST, "This browser's push service isn't supported"));
+    }
+    if !crate::push::keys_valid(&keys.p256dh, &keys.auth) {
+        return Err(err(StatusCode::BAD_REQUEST, "Subscription keys are invalid"));
+    }
+    state
+        .db
+        .upsert_push_subscription(&user.id, &body.endpoint, &keys.p256dh, &keys.auth)
+        .map_err(db_err)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn api_push_unsubscribe(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<PushSubscribeIn>,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    state
+        .db
+        .delete_user_push_subscription(&user.id, &body.endpoint)
+        .map_err(db_err)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// "Send me a test" so people can see what a notification looks like right after turning it on.
+pub async fn api_push_test(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let notice = crate::push::Notice {
+        title: "Notifications are on".into(),
+        body: "You'll hear from FrameHub when a friend's photo is waiting for your OK.".into(),
+        url: "/".into(),
+        tag: "framehub-test".into(),
+    };
+    crate::push::notify_users(&state.db, &state.cfg, std::slice::from_ref(&user.id), &notice).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Admins hear about frames whose battery behaves oddly (fast drain, sudden drop), at most
+/// once every 3 days per frame and kind, so they can go take a look.
+fn alert_on_unusual_battery(state: &Arc<AppState>, frame: &FrameRow) {
+    let health = state.db.battery_health(&frame.id);
+    let (kind, body) = match health.status.as_str() {
+        "fast_drain" => (
+            "fast_drain",
+            format!(
+                "Losing about {}% a day on battery. That's much faster than it should; worth a look.",
+                health.pct_per_day.unwrap_or_default()
+            ),
+        ),
+        "sudden_drop" => (
+            "sudden_drop",
+            "Its battery dropped suddenly while unplugged. Could be a bad battery or a stuck wake-up.".to_string(),
+        ),
+        _ => return,
+    };
+    let key = format!("battery_alert:{}:{kind}", frame.id);
+    let recent = state
+        .db
+        .setting_get(&key)
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
+        .is_some_and(|t| (Utc::now() - t.with_timezone(&Utc)).num_hours() < 72);
+    if recent {
+        return;
+    }
+    let _ = state.db.setting_set(&key, Some(&Utc::now().to_rfc3339()));
+    if state.diary_is_on() {
+        let _ = state.db.diary_record("alert", &format!("device:{}", frame.slug), kind, "triggered", None, &body);
+    }
+    let admins = state.db.admin_user_ids().unwrap_or_default();
+    if admins.is_empty() {
+        return;
+    }
+    let notice = crate::push::Notice {
+        title: format!("{}: battery needs a look", frame.name),
+        body,
+        url: "/?admin=frames".into(),
+        tag: format!("battery-odd-{}", frame.id),
+    };
+    let st = state.clone();
+    tokio::spawn(async move { crate::push::notify_users(&st.db, &st.cfg, &admins, &notice).await });
+}
+
+// ---------- Silent-frame watch (admin opt-in per frame) ----------
+
+#[derive(Deserialize)]
+pub struct WatchIn {
+    pub watch: bool,
+}
+
+pub async fn api_admin_watch_frame(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(frame_id): Path<String>,
+    Json(body): Json<WatchIn>,
+) -> Result<Json<Value>, ApiError> {
+    auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    if state.db.get_frame(&frame_id).map_err(db_err)?.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
+    }
+    let key = format!("offline_watch:{frame_id}");
+    state.db.setting_set(&key, if body.watch { Some("1") } else { None }).map_err(db_err)?;
+    if !body.watch {
+        let _ = state.db.setting_set(&format!("offline_alerted:{frame_id}"), None);
+    }
+    Ok(Json(json!({ "watch_offline": body.watch })))
+}
+
+/// Runs every few minutes: pings admins once when a watched frame goes quiet.
+pub async fn check_silent_frames(state: &Arc<AppState>) {
+    let admins = state.db.admin_user_ids().unwrap_or_default();
+    for (frame, hours) in state.db.silent_watched_frames().unwrap_or_default() {
+        let key = format!("offline_alerted:{}", frame.id);
+        if state.db.setting_get(&key).is_some() {
+            continue;
+        }
+        let _ = state.db.setting_set(&key, frame.last_seen_at.as_deref().or(Some("?")));
+        if state.diary_is_on() {
+            let _ = state.db.diary_record("alert", &format!("device:{}", frame.slug), "silent", "triggered", None,
+                &format!("{} quiet for {hours}h", frame.name));
+        }
+        let notice = crate::push::Notice {
+            title: format!("{} has gone quiet", frame.name),
+            body: format!(
+                "No check-in for {hours} hours (it usually checks in every {}h). Battery, Wi-Fi or power may need a look.",
+                frame.refresh_hours.max(1)
+            ),
+            url: "/?admin=frames".into(),
+            tag: format!("silent-{}", frame.id),
+        };
+        crate::push::notify_users(&state.db, &state.cfg, &admins, &notice).await;
+    }
+}
+
+/// A watched frame that was reported quiet just checked in: say so, and re-arm the alert.
+fn note_frame_back(state: &Arc<AppState>, frame: &FrameRow) {
+    let key = format!("offline_alerted:{}", frame.id);
+    if state.db.setting_get(&key).is_none() {
+        return;
+    }
+    let _ = state.db.setting_set(&key, None);
+    let admins = state.db.admin_user_ids().unwrap_or_default();
+    let notice = crate::push::Notice {
+        title: format!("{} is back", frame.name),
+        body: "It just checked in again.".into(),
+        url: "/?admin=frames".into(),
+        tag: format!("silent-{}", frame.id),
+    };
+    let st = state.clone();
+    tokio::spawn(async move { crate::push::notify_users(&st.db, &st.cfg, &admins, &notice).await });
+}
+
+// ---------- Errors from people's browsers ----------
+
+#[derive(Deserialize)]
+pub struct ClientErrorIn {
+    pub message: String,
+    pub source: Option<String>,
+    pub line: Option<i64>,
+    pub col: Option<i64>,
+    pub page: Option<String>,
+}
+
+pub async fn api_client_error(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<ClientErrorIn>,
+) -> Result<StatusCode, ApiError> {
+    let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let clip = |s: &str, n: usize| -> String { s.chars().filter(|c| !c.is_control()).take(n).collect() };
+    let message = clip(body.message.trim(), 300);
+    if message.is_empty() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    // Keep only our own script's file name (no query strings, no third-party URLs).
+    let source = body
+        .source
+        .as_deref()
+        .and_then(|s| s.rsplit('/').next())
+        .map(|s| clip(s.split(['?', '#']).next().unwrap_or(""), 60))
+        .unwrap_or_default();
+    let page = clip(body.page.as_deref().unwrap_or(""), 60);
+    let agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(short_agent)
+        .unwrap_or_default();
+    let uid = if user.id == "local-admin" { "local-admin".to_string() } else { user.id.clone() };
+    let _ = state.db.record_client_error(&uid, &message, &source, body.line, body.col, &page, &agent);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// "iPhone · Safari", "Android · Chrome", "Mac · Chrome"... enough to reproduce, nothing more.
+pub fn short_agent(ua: &str) -> String {
+    let device = if ua.contains("iPhone") {
+        "iPhone"
+    } else if ua.contains("iPad") {
+        "iPad"
+    } else if ua.contains("Android") {
+        "Android"
+    } else if ua.contains("Mac OS") {
+        "Mac"
+    } else if ua.contains("Windows") {
+        "Windows"
+    } else if ua.contains("Linux") {
+        "Linux"
+    } else {
+        "Other"
+    };
+    let browser = if ua.contains("Edg/") {
+        "Edge"
+    } else if ua.contains("FBAN") || ua.contains("FB_IAB") || ua.contains("Messenger") {
+        "Facebook in-app"
+    } else if ua.contains("Instagram") {
+        "Instagram in-app"
+    } else if ua.contains("CriOS") || ua.contains("Chrome/") {
+        "Chrome"
+    } else if ua.contains("FxiOS") || ua.contains("Firefox/") {
+        "Firefox"
+    } else if ua.contains("Safari/") {
+        "Safari"
+    } else {
+        "Other"
+    };
+    format!("{device} · {browser}")
+}
+
+/// Tells a frame's owners and editors (not the sender) that a friend photo needs their OK.
+fn notify_pending_friend_photo(state: &Arc<AppState>, frame: &FrameRow, sender_id: &str, sender_name: &str) {
+    let recipients: Vec<String> = state
+        .db
+        .frame_approver_ids(&frame.id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| id != sender_id)
+        .collect();
+    if recipients.is_empty() {
+        return;
+    }
+    let pending = state.db.count_pending_friend_photos(&frame.id).unwrap_or(1).max(1);
+    let (title, body) = if pending > 1 {
+        (
+            format!("{pending} photos are waiting for your OK"),
+            format!("Newest from {sender_name}, for {}. Tap to review.", frame.name),
+        )
+    } else {
+        (
+            format!("{sender_name} sent you a photo"),
+            format!("It's waiting for your OK before it shows on {}. Tap to review.", frame.name),
+        )
+    };
+    let notice = crate::push::Notice {
+        title,
+        body,
+        url: format!("/?frame={}&review=1", urlencoding::encode(&frame.id)),
+        tag: format!("pending-{}", frame.id),
+    };
+    let st = state.clone();
+    tokio::spawn(async move {
+        crate::push::notify_users(&st.db, &st.cfg, &recipients, &notice).await;
+    });
+}
+
 // ---------- Protected Media ----------
 
 pub async fn serve_media(
@@ -821,6 +1130,12 @@ pub async fn serve_media(
     Path(rel_path): Path<String>,
 ) -> Result<Response, ApiError> {
     let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    // Only the exact stored form ("slug/file.ext") is served. Variants like "slug//file",
+    // "slug/./file" or a trailing "/" would open the same file but slip past the
+    // sensitive-photo lookup below, which matches the stored path exactly.
+    if !is_canonical_media_path(&rel_path) {
+        return Err(err(StatusCode::NOT_FOUND, "Media not found"));
+    }
     let slug = rel_path.split('/').next().unwrap_or("");
     let frame = state
         .db
@@ -1535,6 +1850,10 @@ pub async fn api_admin_metrics(
         "metrics_token_configured": !state.cfg.metrics_token().is_empty(),
         "live": live,
         "db": db_stats,
+        "client_errors": state.db.client_error_summary().unwrap_or_else(|e| {
+            tracing::warn!("client error summary failed: {e}");
+            json!({ "total_7d": 0, "groups": [] })
+        }),
     })))
 }
 
@@ -2292,8 +2611,12 @@ pub async fn api_list_frame_notes(
     if state.db.get_frame(&frame_id).map_err(db_err)?.is_none() {
         return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
     }
-    auth::require_social_or_frame_access(&user, &frame_id, &state.db).map_err(from_auth_err)?;
-    let notes = state.db.list_frame_notes(&frame_id).map_err(db_err)?;
+    let role = auth::require_social_or_frame_access(&user, &frame_id, &state.db).map_err(from_auth_err)?;
+    let notes = if role == "friend" {
+        state.db.list_frame_notes_for_friend(&frame_id, &user.id).map_err(db_err)?
+    } else {
+        state.db.list_frame_notes(&frame_id).map_err(db_err)?
+    };
     Ok(Json(json!({ "notes": notes })))
 }
 
@@ -2457,7 +2780,11 @@ pub async fn api_add_note_comment(
         .get_frame_note(&note_id)
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Note not found"))?;
-    auth::require_social_or_frame_access(&user, &note.frame_id, &state.db).map_err(from_auth_err)?;
+    let role = auth::require_social_or_frame_access(&user, &note.frame_id, &state.db).map_err(from_auth_err)?;
+    // A friend can't reply to (and so confirm the existence of) a note they can't see.
+    if role == "friend" && !state.db.note_visible_to_friend(&note, &user.id) {
+        return Err(err(StatusCode::NOT_FOUND, "Note not found"));
+    }
     if body.body.trim().is_empty() || body.body.chars().count() > 280 {
         return Err(err(StatusCode::BAD_REQUEST, "Comment must be 1..280 characters"));
     }
@@ -3149,6 +3476,10 @@ pub async fn api_friend_drop_photo(
     state.db.insert_photo(&record).map_err(db_err)?;
     save_render_opts(&state, &record.id, &saved_opts);
 
+    if approval_status == "pending" {
+        notify_pending_friend_photo(&state, &frame, &user.id, &record.sender_name);
+    }
+
     if mode == "auto" {
         let _ = state.db.update_frame(
             &frame.id,
@@ -3472,6 +3803,17 @@ pub struct TelemetryIn {
     pub wifi_ssid: Option<String>,
     /// Names of all networks saved on the board, priority order. Never passwords.
     pub wifi_saved: Option<Vec<String>>,
+    /// Power details for this wake (firmware >= 2.4.6).
+    pub usb_power: Option<bool>,
+    /// "timer" | "key" | "usb" | "boot"
+    pub wake_reason: Option<String>,
+    /// Previous full wake: time awake, and the part spent redrawing the screen.
+    pub awake_ms: Option<i64>,
+    pub refresh_ms: Option<i64>,
+    /// This wake: time to join Wi-Fi.
+    pub wifi_ms: Option<i64>,
+    /// Why the chip last started: "deepsleep" | "poweron" | "crash" | "brownout" | "watchdog" | "software" | "other"
+    pub reset_reason: Option<String>,
 }
 
 /// SSIDs are at most 32 bytes; drop control characters so a hostile name can't
@@ -3546,9 +3888,31 @@ pub async fn device_telemetry(
         let connected = body.wifi_ssid.as_deref().and_then(clean_ssid);
         let _ = state.db.set_frame_board_wifi(&frame.id, connected.as_deref(), &names);
     }
+    let wake_reason = body
+        .wake_reason
+        .as_deref()
+        .filter(|r| matches!(*r, "timer" | "key" | "usb" | "boot"));
+    let _ = state.db.record_power_details(
+        &frame.id,
+        body.usb_power,
+        wake_reason,
+        body.awake_ms,
+        body.wifi_ms,
+        body.refresh_ms,
+        body.reset_reason.as_deref().filter(|r| {
+            matches!(*r, "deepsleep" | "poweron" | "crash" | "brownout" | "watchdog" | "software" | "other")
+        }),
+    );
     state
         .metrics
         .record_device_telemetry(&frame.slug, battery_pct, body.rssi);
+
+    if let Some(ref fr) = updated {
+        note_frame_back(&state, fr);
+        if battery_pct.is_some() {
+            alert_on_unusual_battery(&state, fr);
+        }
+    }
 
     if let (Some(ref fr), Some(pct)) = (&updated, battery_pct) {
         let thresh = state.cfg.low_battery_threshold;
@@ -3575,6 +3939,24 @@ pub async fn device_telemetry(
                     &format!("{} dropped to {pct}%", fr.name),
                 );
             }
+            let _ = state
+                .db
+                .set_low_battery_alerted(&fr.id, Some(&crate::db::utc_now_iso()));
+            let mut to = state.db.frame_approver_ids(&fr.id).unwrap_or_default();
+            for a in state.db.admin_user_ids().unwrap_or_default() {
+                if !to.contains(&a) {
+                    to.push(a);
+                }
+            }
+            let notice = crate::push::Notice {
+                title: format!("{} is low on battery", fr.name),
+                body: format!("{pct}% left. Plug it in when you get a chance."),
+                url: format!("/?frame={}", urlencoding::encode(&fr.id)),
+                tag: format!("battery-{}", fr.id),
+            };
+            let st = state.clone();
+            tokio::spawn(async move { crate::push::notify_users(&st.db, &st.cfg, &to, &notice).await });
+
             let webhook = state.cfg.low_battery_webhook_url.clone();
             if !webhook.is_empty() {
                 let payload = json!({
@@ -3586,9 +3968,6 @@ pub async fn device_telemetry(
                     "battery_mv": fr.battery_mv,
                     "message": format!("{} battery is low ({pct}%). Time to charge!", fr.name),
                 });
-                let _ = state
-                    .db
-                    .set_low_battery_alerted(&fr.id, Some(&crate::db::utc_now_iso()));
                 tokio::spawn(async move {
                     if let Ok(cli) = reqwest::Client::builder()
                         .timeout(std::time::Duration::from_secs(6))

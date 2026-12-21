@@ -1,12 +1,14 @@
 #![recursion_limit = "256"]
 
 pub mod auth;
+pub mod battery;
 pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod displays;
 pub mod imaging;
 pub mod metrics;
+pub mod push;
 pub mod routes;
 pub mod security;
 
@@ -84,6 +86,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/auth/login", post(routes::auth_login))
         .route("/api/auth/logout", post(routes::auth_logout))
         .route("/api/me/tour", post(routes::api_update_my_tour))
+        .route("/api/push/config", get(routes::api_push_config))
+        .route("/api/push/subscribe", post(routes::api_push_subscribe))
+        .route("/api/push/unsubscribe", post(routes::api_push_unsubscribe))
+        .route("/api/push/test", post(routes::api_push_test))
         // Protected Media
         .route("/media/*rel_path", get(routes::serve_media))
         // Frames & Encrypted Wi-Fi
@@ -154,6 +160,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/admin/users/:user_id", patch(routes::api_admin_update_user))
         .route("/api/admin/users/:user_id/frames", put(routes::api_admin_set_user_frames))
         .route("/api/admin/frames/:frame_id/adoptable", post(routes::api_admin_toggle_adoptable))
+        .route("/api/admin/frames/:frame_id/watch", put(routes::api_admin_watch_frame))
+        .route("/api/client-errors", post(routes::api_client_error))
         // Segregated Friends, Board Notes & Threaded Comments
         .route("/api/circle", get(routes::api_circle_directory))
         .route("/api/me/social", put(routes::api_update_my_social))
@@ -1504,6 +1512,58 @@ pub async fn run_self_tests() -> Result<(), String> {
         out
     };
 
+    // 20p. Phone notifications: the frame owner turns them on; a pending friend photo pings them.
+    crate::push::test_sink_enable();
+    let push_req = |method: Method, uri: &str, cookie: &str, body: String| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let (st, _, cb) = send(&app, push_req(Method::GET, "/api/push/config", &buddy1_cookie, String::new())).await;
+    assert_eq!(st, StatusCode::OK);
+    let pk = serde_json::from_slice::<Value>(&cb).unwrap()["public_key"].as_str().unwrap().to_string();
+    assert_eq!(pk.len(), 87, "65-byte P-256 key, base64url");
+    let (_, _, cb2) = send(&app, push_req(Method::GET, "/api/push/config", &buddy2_cookie, String::new())).await;
+    assert_eq!(serde_json::from_slice::<Value>(&cb2).unwrap()["public_key"], pk.as_str(), "one key for the site");
+    {
+        use base64::Engine;
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let ua = p256::SecretKey::random(&mut rand::rngs::OsRng);
+        let p256dh = b64.encode(ua.public_key().to_encoded_point(false).as_bytes());
+        let auth = b64.encode([7u8; 16]);
+        let sub = |ep: &str| json!({ "endpoint": ep, "keys": { "p256dh": p256dh, "auth": auth } }).to_string();
+        // Only real push services are accepted (no making the server call arbitrary URLs).
+        for bad in ["http://fcm.googleapis.com/x", "https://127.0.0.1/x", "https://attacker.example/fcm.googleapis.com"] {
+            let (st, _, _) = send(&app, push_req(Method::POST, "/api/push/subscribe", &buddy1_cookie, sub(bad))).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let (st, _, _) = send(
+            &app,
+            push_req(Method::POST, "/api/push/subscribe", &buddy1_cookie,
+                json!({ "endpoint": "https://fcm.googleapis.com/fcm/send/t1", "keys": { "p256dh": "AAAA", "auth": auth } }).to_string()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "bad keys rejected");
+        let (st, _, _) = send(&app, push_req(Method::POST, "/api/push/subscribe", &buddy1_cookie, sub("https://fcm.googleapis.com/fcm/send/t1"))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, _, cb) = send(&app, push_req(Method::GET, "/api/push/config", &buddy1_cookie, String::new())).await;
+        assert_eq!(serde_json::from_slice::<Value>(&cb).unwrap()["devices"], 1);
+        // Signed out: no subscribing.
+        let (st, _, _) = send(&app, push_req(Method::POST, "/api/push/subscribe", "", sub("https://fcm.googleapis.com/fcm/send/t2"))).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        // Someone else can't remove buddy1's device.
+        let (st, _, _) = send(&app, push_req(Method::POST, "/api/push/unsubscribe", &buddy2_cookie, sub("https://fcm.googleapis.com/fcm/send/t1"))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, _, cb) = send(&app, push_req(Method::GET, "/api/push/config", &buddy1_cookie, String::new())).await;
+        assert_eq!(serde_json::from_slice::<Value>(&cb).unwrap()["devices"], 1);
+    }
+    let _ = crate::push::test_sink_take();
+
     let bnd = "----FrameHubDropBoundary99";
     let drop_body = build_drop_mp(bnd, &jpg, "Surprise from Buddy2!", "24");
     let (st, _, db_resp) = send(
@@ -1521,6 +1581,21 @@ pub async fn run_self_tests() -> Result<(), String> {
     let drop_j: Value = serde_json::from_slice(&db_resp).unwrap();
     assert_eq!(drop_j["drop"]["approval_status"], "pending");
     let drop_id = drop_j["drop"]["id"].as_str().unwrap().to_string();
+
+    // The owner got exactly one notification that deep-links to the review screen; the sender none.
+    let mut pushed = Vec::new();
+    for _ in 0..50 {
+        pushed = crate::push::test_sink_take();
+        if !pushed.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    let pj: Value = serde_json::from_str(&pushed[0].1).unwrap();
+    assert!(pj["title"].as_str().unwrap().contains("sent you a photo"), "{pj}");
+    assert_eq!(pj["url"], format!("/?frame={}&review=1", frame.id));
+    assert_eq!(pj["tag"], format!("pending-{}", frame.id));
 
     // Pending drop MUST NOT appear in device manifest yet
     let (st, _, mb3) = send(
@@ -2087,6 +2162,23 @@ pub async fn run_self_tests() -> Result<(), String> {
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN, "Direct /media access to NSFW photo must return 403");
+        // Odd spellings of the same path must not slip past the sensitive check.
+        for variant in [
+            format!("/media/{}/{}_eink.png/", frame.slug, pid),
+            format!("/media/{}//{}_eink.png", frame.slug, pid),
+            format!("/media/{}/./{}_eink.png", frame.slug, pid),
+        ] {
+            let (st, _, _) = send(
+                &app,
+                Request::builder()
+                    .uri(&variant)
+                    .header(header::COOKIE, &buddy2_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_ne!(st, StatusCode::OK, "{variant} must not serve a sensitive photo");
+        }
 
         // Buddy1 explicitly enables can_view_sensitive=true for Buddy2 -> now Buddy2 CAN view it!
         let (st, _, _) = send(
@@ -2181,8 +2273,339 @@ pub async fn run_self_tests() -> Result<(), String> {
         );
     }
 
+    // 25. Circles stay apart on notes: a friend from one of the owner's circles never sees
+    // notes or comments written by a friend from another circle (list, Home preview, replies).
+    {
+        let kin = state.db.create_circle("Kin")?;
+        let pals = state.db.create_circle("Pals")?;
+        let host = state.db.create_invited_user("host25@example.com", "Host", "user")?;
+        let kid = state.db.create_invited_user("kid25@example.com", "Kid", "user")?;
+        let pal = state.db.create_invited_user("pal25@example.com", "Pal", "user")?;
+        state.db.set_user_circles(&host.id, &[kin.id.clone(), pals.id.clone()])?;
+        state.db.set_user_circles(&kid.id, &[kin.id.clone()])?;
+        state.db.set_user_circles(&pal.id, &[pals.id.clone()])?;
+        for (who, email) in [(&kid.id, "host25@example.com"), (&pal.id, "host25@example.com")] {
+            state.db.create_friend_request(who, email)?;
+        }
+        for inc in state.db.list_friendships_for_user(&host.id)?.incoming {
+            state.db.respond_friend_request(&inc.friendship_id, &host.id, "accept")?;
+        }
+        let hf = state.db.create_frame("Host Wall", "", "landscape", 24, true, false, "spectra6_73", false)?;
+        state.db.grant_frame_owner(&hf.id, &host.id, "test")?;
+
+        let ck = |uid: &str| format!("{}={}", auth::SESSION_COOKIE, auth::create_session_cookie(&cfg, uid));
+        let (host_c, kid_c, pal_c) = (ck(&host.id), ck(&kid.id), ck(&pal.id));
+        let post = |uri: String, cookie: String, body: Value| {
+            let app = app.clone();
+            async move {
+                send(
+                    &app,
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header(header::COOKIE, cookie)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+            }
+        };
+        let get_json = |uri: String, cookie: String| {
+            let app = app.clone();
+            async move {
+                let (st, _, b) = send(&app, Request::builder().uri(uri).header(header::COOKIE, cookie).body(Body::empty()).unwrap()).await;
+                assert_eq!(st, StatusCode::OK);
+                serde_json::from_slice::<Value>(&b).unwrap()
+            }
+        };
+        let notes_uri = format!("/api/frames/{}/notes", hf.id);
+        let note_id = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap()["note"]["id"].as_str().unwrap().to_string();
+
+        let (st, _, hb) = post(notes_uri.clone(), host_c.clone(), json!({ "body": "From the host", "show_on_screen": false })).await;
+        assert_eq!(st, StatusCode::CREATED, "{}", String::from_utf8_lossy(&hb));
+        let host_note = note_id(&hb);
+        let (st, _, pb) = post(notes_uri.clone(), pal_c.clone(), json!({ "body": "From a pal", "show_on_screen": false })).await;
+        assert_eq!(st, StatusCode::CREATED);
+        let pal_note = note_id(&pb);
+        let (st, _, _) = post(format!("/api/notes/{host_note}/comments"), pal_c.clone(), json!({ "body": "pal reply" })).await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (st, _, _) = post(notes_uri.clone(), kid_c.clone(), json!({ "body": "From kin", "show_on_screen": false })).await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let bodies = |v: &Value| -> Vec<String> {
+            v["notes"].as_array().unwrap().iter().map(|n| n["body"].as_str().unwrap().to_string()).collect()
+        };
+        // The kin friend sees the host's note and their own, not the pal's note or the pal's reply.
+        let kid_view = get_json(notes_uri.clone(), kid_c.clone()).await;
+        let kb = bodies(&kid_view);
+        assert!(kb.contains(&"From the host".into()) && kb.contains(&"From kin".into()), "{kb:?}");
+        assert!(!kb.contains(&"From a pal".into()), "cross-circle note leaked: {kb:?}");
+        let hn = kid_view["notes"].as_array().unwrap().iter().find(|n| n["id"] == host_note.as_str()).unwrap();
+        assert!(hn["comments"].as_array().unwrap().is_empty(), "cross-circle reply leaked");
+        // ...and can't reply to the hidden note.
+        let (st, _, _) = post(format!("/api/notes/{pal_note}/comments"), kid_c.clone(), json!({ "body": "hi?" })).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        // The pal is likewise shielded from kin.
+        let pb2 = bodies(&get_json(notes_uri.clone(), pal_c.clone()).await);
+        assert!(!pb2.contains(&"From kin".into()) && pb2.contains(&"From a pal".into()), "{pb2:?}");
+        // The owner sees everything.
+        assert_eq!(bodies(&get_json(notes_uri.clone(), host_c.clone()).await).len(), 3);
+
+        // Home's friend-frame card: count and latest preview follow the same rule.
+        let fr = get_json("/api/friends".into(), kid_c.clone()).await;
+        let card = fr["accepted"].as_array().unwrap().iter()
+            .flat_map(|p| p["frames"].as_array().cloned().unwrap_or_default())
+            .find(|f| f["id"] == hf.id.as_str())
+            .expect("host frame on kid's home");
+        assert_eq!(card["note_count"], 2, "{card}");
+        assert_ne!(card["latest_note_author"], "Pal", "{card}");
+        let fr = get_json("/api/friends".into(), pal_c.clone()).await;
+        let card = fr["accepted"].as_array().unwrap().iter()
+            .flat_map(|p| p["frames"].as_array().cloned().unwrap_or_default())
+            .find(|f| f["id"] == hf.id.as_str())
+            .unwrap();
+        assert_ne!(card["latest_note_author"], "Kid", "{card}");
+        assert_eq!(card["note_count"], 2, "{card}");
+    }
+
+    // 26. Battery health: power details stored, health in the fleet API, alerts by phone.
+    {
+        crate::push::test_sink_enable();
+        let _ = crate::push::test_sink_take();
+        let owner = state.db.create_invited_user("batt-owner@example.com", "Batt Owner", "user")?;
+        let bf = state.db.create_frame("Battery Bench", "", "landscape", 12, true, false, "spectra6_73", false)?;
+        state.db.grant_frame_owner(&bf.id, &owner.id, "test")?;
+        let keys = |n: u8| (format!("https://fcm.googleapis.com/fcm/send/batt-{n}"), "k".to_string(), "a".to_string());
+        let (e1, k1, a1) = keys(1);
+        state.db.upsert_push_subscription(&owner.id, &e1, &k1, &a1)?;
+        let (e2, k2, a2) = keys(2);
+        state.db.upsert_push_subscription(&sso_admin.id, &e2, &k2, &a2)?;
+
+        let tele = |body: Value| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/device/{}/telemetry", bf.slug))
+                .header(header::AUTHORIZATION, format!("Bearer {}", bf.token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let drain = |want: usize| async move {
+            let mut got = Vec::new();
+            for _ in 0..60 {
+                got.extend(crate::push::test_sink_take());
+                if got.len() >= want {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            got
+        };
+
+        // A 2.4.6-style check-in: power details land on the history row.
+        let (st, _, _) = send(&app, tele(json!({
+            "battery_pct": 90, "battery_mv": 4050, "usb_power": false, "wake_reason": "key",
+            "awake_ms": 41000, "refresh_ms": 27000, "wifi_ms": 2400, "firmware_version": "2.4.6"
+        }))).await;
+        assert_eq!(st, StatusCode::OK);
+        // Bogus wake reasons are dropped, not stored.
+        let (st, _, _) = send(&app, tele(json!({ "battery_pct": 90, "battery_mv": 4049, "wake_reason": "<script>" }))).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Seed two days of fast drain (6 checks/day, 3% each) and one fresh reading: admins get one alert.
+        {
+            let conn = rusqlite::Connection::open(&cfg.db_path).map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM telemetry_history WHERE frame_id = ?1", rusqlite::params![bf.id]).map_err(|e| e.to_string())?;
+            for i in 0..12i64 {
+                let at = (chrono::Utc::now() - chrono::Duration::hours(48 - i * 4)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                conn.execute(
+                    "INSERT INTO telemetry_history (frame_id, battery_pct, battery_mv, recorded_at, usb_power) VALUES (?1, ?2, ?3, ?4, 0)",
+                    rusqlite::params![bf.id, 95 - i * 3, 4150 - i * 25, at],
+                ).map_err(|e| e.to_string())?;
+            }
+        }
+        let (st, _, _) = send(&app, tele(json!({ "battery_pct": 58, "battery_mv": 3840, "usb_power": false }))).await;
+        assert_eq!(st, StatusCode::OK);
+        let got = drain(1).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, sso_admin.id, "unusual-drain alerts go to admins only");
+        assert!(got[0].1.contains("battery needs a look"), "{}", got[0].1);
+        // Same problem again soon after: no repeat alert.
+        let (st, _, _) = send(&app, tele(json!({ "battery_pct": 57, "battery_mv": 3835, "usb_power": false }))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(drain(1).await.is_empty(), "no alert storm");
+
+        // Fleet API carries the analysis and the power averages.
+        let (st, _, mb) = send(
+            &app,
+            Request::builder().uri("/api/admin/metrics").header(header::COOKIE, &sso_admin_cookie).body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let mj: Value = serde_json::from_slice(&mb).unwrap();
+        let row = mj["db"]["frame_health"].as_array()
+            .expect("frame health list")
+            .iter()
+            .find(|f| f["id"] == bf.id.as_str())
+            .cloned()
+            .unwrap();
+        assert_eq!(row["battery"]["status"], "fast_drain", "{}", row["battery"]);
+        assert!(row["battery"]["pct_per_day"].as_f64().unwrap() > 15.0);
+
+        // Low battery: owner and admin both hear about it, once.
+        let (st, _, _) = send(&app, tele(json!({ "battery_pct": 15, "battery_mv": 3600, "usb_power": false }))).await;
+        assert_eq!(st, StatusCode::OK);
+        let got: Vec<(String, String)> = drain(2).await.into_iter().filter(|(_, p)| p.contains("low on battery")).collect();
+        let who: std::collections::HashSet<_> = got.iter().map(|(u, _)| u.clone()).collect();
+        assert!(who.contains(&owner.id) && who.contains(&sso_admin.id), "{got:?}");
+        let (st, _, _) = send(&app, tele(json!({ "battery_pct": 14, "battery_mv": 3590 }))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(drain(1).await.iter().all(|(_, p)| !p.contains("low on battery")), "low alert only once");
+    }
+
+    // 27. Admin-only silent-frame watch, app error capture, and reboot reasons.
+    {
+        crate::push::test_sink_enable();
+        let _ = crate::push::test_sink_take();
+        let owner = state.db.create_invited_user("watch-owner@example.com", "Watch Owner", "user")?;
+        let wf = state.db.create_frame("Watch Bench", "", "landscape", 12, true, false, "spectra6_73", false)?;
+        state.db.grant_frame_owner(&wf.id, &owner.id, "test")?;
+        state.db.upsert_push_subscription(&owner.id, "https://fcm.googleapis.com/fcm/send/w-1", "k", "a")?;
+        state.db.upsert_push_subscription(&sso_admin.id, "https://fcm.googleapis.com/fcm/send/w-2", "k", "a")?;
+        let owner_c = format!("{}={}", auth::SESSION_COOKIE, auth::create_session_cookie(&cfg, &owner.id));
+        let put_watch = |cookie: String, on: bool| {
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/admin/frames/{}/watch", wf.id))
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "watch": on }).to_string()))
+                .unwrap()
+        };
+        let tele = |body: Value| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/device/{}/telemetry", wf.slug))
+                .header(header::AUTHORIZATION, format!("Bearer {}", wf.token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let set_last_seen = |hours_ago: i64| -> Result<(), String> {
+            let conn = rusqlite::Connection::open(&cfg.db_path).map_err(|e| e.to_string())?;
+            let at = (chrono::Utc::now() - chrono::Duration::hours(hours_ago)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            conn.execute("UPDATE frames SET last_seen_at = ?1 WHERE id = ?2", rusqlite::params![at, wf.id]).map_err(|e| e.to_string())?;
+            Ok(())
+        };
+
+        // Owners can't turn on fleet alerts; only admins can.
+        assert_eq!(send(&app, put_watch(owner_c.clone(), true)).await.0, StatusCode::FORBIDDEN);
+        // Not watched: silence alone pings nobody.
+        set_last_seen(40)?;
+        routes::check_silent_frames(&state).await;
+        assert!(crate::push::test_sink_take().is_empty(), "unwatched frames stay quiet");
+        // Watched + quiet past two missed check-ins: one ping, to admins only, and no repeats.
+        assert_eq!(send(&app, put_watch(sso_admin_cookie.clone(), true)).await.0, StatusCode::OK);
+        routes::check_silent_frames(&state).await;
+        routes::check_silent_frames(&state).await;
+        let got = crate::push::test_sink_take();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, sso_admin.id);
+        assert!(got[0].1.contains("has gone quiet"), "{}", got[0].1);
+        // It checks in again: "is back", and the alert re-arms.
+        assert_eq!(send(&app, tele(json!({ "battery_pct": 80, "battery_mv": 3990, "reset_reason": "brownout" }))).await.0, StatusCode::OK);
+        let mut back = Vec::new();
+        for _ in 0..50 {
+            back.extend(crate::push::test_sink_take());
+            if !back.is_empty() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(back.iter().any(|(u, p)| u == &sso_admin.id && p.contains("is back")), "{back:?}");
+        // Within the window: nothing.
+        set_last_seen(3)?;
+        routes::check_silent_frames(&state).await;
+        assert!(crate::push::test_sink_take().is_empty());
+
+        // Odd reset reasons are kept out; a brownout shows up in the fleet view, and so does the watch flag.
+        assert_eq!(send(&app, tele(json!({ "battery_pct": 80, "battery_mv": 3989, "reset_reason": "<b>" }))).await.0, StatusCode::OK);
+        let (_, _, mb) = send(&app, Request::builder().uri("/api/admin/metrics").header(header::COOKIE, &sso_admin_cookie).body(Body::empty()).unwrap()).await;
+        let mj: Value = serde_json::from_slice(&mb).unwrap();
+        let row = mj["db"]["frame_health"].as_array().unwrap().iter().find(|f| f["id"] == wf.id.as_str()).cloned().unwrap();
+        assert_eq!(row["watch_offline"], true);
+        assert_eq!(row["power"]["bad_resets"]["brownout"], 1, "{}", row["power"]);
+
+        // App errors from people's phones: stored (trimmed, no URLs), grouped for the admin, capped per person.
+        let err_req = |cookie: &str, msg: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/client-errors")
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::USER_AGENT, "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Version/18.1 Mobile Safari/604.1")
+                .body(Body::from(json!({
+                    "message": msg, "source": "https://frames.example/static/app.js?v=50", "line": 1234, "col": 9, "page": "frame"
+                }).to_string()))
+                .unwrap()
+        };
+        assert_eq!(send(&app, err_req("", "x")).await.0, StatusCode::UNAUTHORIZED);
+        for _ in 0..25 {
+            assert_eq!(send(&app, err_req(&owner_c, "TypeError: cannot read 'id' of undefined")).await.0, StatusCode::NO_CONTENT);
+        }
+        let (_, _, mb) = send(&app, Request::builder().uri("/api/admin/metrics").header(header::COOKIE, &sso_admin_cookie).body(Body::empty()).unwrap()).await;
+        let ce = serde_json::from_slice::<Value>(&mb).unwrap()["client_errors"].clone();
+        assert_eq!(ce["total_7d"], 20, "per-person hourly cap: {ce}");
+        let g = &ce["groups"][0];
+        assert_eq!(g["source"], "app.js", "{g}");
+        assert_eq!(g["agent"], "iPhone · Safari");
+        assert_eq!(g["someone"], "Watch Owner");
+        // Non-admins can't read them.
+        let (st, _, _) = send(&app, Request::builder().uri("/api/admin/metrics").header(header::COOKIE, &owner_c).body(Body::empty()).unwrap()).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    // 28. Refused requests show who sent them (path, country, bot/browser, IP) in Recent events.
+    {
+        let (st, _, _) = send(
+            &app,
+            Request::builder()
+                .uri("/wp-admin/setup.php?x=1")
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .header("cf-connecting-ip", "203.0.113.77")
+                .header("cf-ipcountry", "NL")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _, _) = send(
+            &app,
+            Request::builder()
+                .uri("/api/admin/metrics")
+                .header(header::USER_AGENT, "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 Chrome/131.0 Safari/537.36")
+                .header("cf-connecting-ip", "198.51.100.4")
+                .header("cf-ipcountry", "US")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let evs = state.metrics.snapshot().recent_events;
+        let probe = evs.iter().find(|e| e.origin.as_ref().is_some_and(|o| o.path == "/wp-admin/setup.php")).expect("probe event");
+        let o = probe.origin.as_ref().unwrap();
+        assert_eq!((o.agent.as_str(), o.country.as_str(), o.ip.as_str(), o.via.as_str()), ("bot (curl)", "NL", "203.0.113.77", "internet"));
+        assert_eq!(probe.status, 404);
+        let auth = evs.iter().find(|e| e.origin.as_ref().is_some_and(|o| o.path == "/api/admin/metrics" && o.ip == "198.51.100.4")).expect("auth event");
+        assert_eq!(auth.origin.as_ref().unwrap().agent, "Mac · Chrome");
+        assert!(auth.detail.contains("not signed in"), "{}", auth.detail);
+        // Device check-ins never land here, even when refused.
+        let (st, _, _) = send(&app, Request::builder().uri("/api/device/nope/manifest").body(Body::empty()).unwrap()).await;
+        assert_ne!(st, StatusCode::OK);
+        assert!(!state.metrics.snapshot().recent_events.iter().any(|e| e.origin.as_ref().is_some_and(|o| o.path.starts_with("/api/device/"))));
+    }
+
     let _ = std::fs::remove_dir_all(&tmp_root);
-    println!("FrameHub Rust self-test & security suite: ALL 24 SUITES PASSED");
+    println!("FrameHub Rust self-test & security suite: ALL 28 SUITES PASSED");
     Ok(())
 }
 

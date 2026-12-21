@@ -41,6 +41,23 @@ pub struct FrameHealthRow {
     pub refresh_hours: i64,
     pub allow_open_wifi: bool,
     pub history: Vec<TelemetrySample>,
+    pub battery: crate::battery::BatteryHealth,
+    pub power: PowerStats,
+    /// Admin asked to be pinged if this frame goes quiet.
+    pub watch_offline: bool,
+}
+
+/// Averages of what each wake cost over the last week (firmware 2.4.6+ reports these).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PowerStats {
+    pub samples: i64,
+    pub avg_awake_s: Option<f64>,
+    pub avg_wifi_s: Option<f64>,
+    pub avg_refresh_s: Option<f64>,
+    /// e.g. {"timer": 12, "key": 3, "usb": 1}
+    pub wake_reasons: std::collections::BTreeMap<String, i64>,
+    /// Unexpected restarts this week, e.g. {"crash": 1, "brownout": 2}. Empty is good.
+    pub bad_resets: std::collections::BTreeMap<String, i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -742,6 +759,31 @@ impl Database {
                 value TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS client_errors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                at TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                message TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT '',
+                line INTEGER,
+                col INTEGER,
+                page TEXT NOT NULL DEFAULT '',
+                agent TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_client_errors_at ON client_errors(at DESC);
+
+            CREATE TABLE IF NOT EXISTS push_subscriptions (
+                endpoint TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                p256dh TEXT NOT NULL,
+                auth TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_push_subs_user
+                ON push_subscriptions(user_id);
+
             CREATE TABLE IF NOT EXISTS usage_diary (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 at REAL NOT NULL,
@@ -876,6 +918,31 @@ impl Database {
                 user_cols.insert(c);
             }
         }
+        {
+            let mut tcols = HashSet::new();
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(telemetry_history)")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?;
+            for c in rows.flatten() {
+                tcols.insert(c);
+            }
+            for (col, ddl) in [
+                ("usb_power", "ALTER TABLE telemetry_history ADD COLUMN usb_power INTEGER"),
+                ("wake_reason", "ALTER TABLE telemetry_history ADD COLUMN wake_reason TEXT"),
+                ("awake_ms", "ALTER TABLE telemetry_history ADD COLUMN awake_ms INTEGER"),
+                ("wifi_ms", "ALTER TABLE telemetry_history ADD COLUMN wifi_ms INTEGER"),
+                ("refresh_ms", "ALTER TABLE telemetry_history ADD COLUMN refresh_ms INTEGER"),
+                ("reset_reason", "ALTER TABLE telemetry_history ADD COLUMN reset_reason TEXT"),
+            ] {
+                if !tcols.contains(col) {
+                    conn.execute(ddl, []).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
         if !user_cols.contains("social_enabled") {
             conn.execute(
                 "ALTER TABLE users ADD COLUMN social_enabled INTEGER NOT NULL DEFAULT 1",
@@ -3196,9 +3263,9 @@ impl Database {
                 let mut fstmt = conn
                     .prepare(
                         "SELECT fr.id, fr.name, fr.slug,
-                                (SELECT COUNT(*) FROM frame_notes fn WHERE fn.frame_id = fr.id) AS note_count,
-                                (SELECT fn.body FROM frame_notes fn WHERE fn.frame_id = fr.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_body,
-                                (SELECT fn.author_name FROM frame_notes fn WHERE fn.frame_id = fr.id ORDER BY fn.created_at DESC LIMIT 1) AS latest_note_author,
+                                0 AS note_count,
+                                NULL AS latest_note_body,
+                                NULL AS latest_note_author,
                                 CASE
                                   WHEN COALESCE(fr.friend_photo_mode, 'off') = 'off' THEN 'off'
                                   WHEN rl.rule = 'block' THEN 'off'
@@ -3215,7 +3282,7 @@ impl Database {
                          ORDER BY fr.name ASC",
                     )
                     .map_err(|e| e.to_string())?;
-                let frames: Vec<FriendFrameBrief> = fstmt
+                let mut frames: Vec<FriendFrameBrief> = fstmt
                     .query_map(params![other_id, user_id], |r| {
                         Ok(FriendFrameBrief {
                             id: r.get(0)?,
@@ -3232,6 +3299,27 @@ impl Database {
                     .map_err(|e| e.to_string())?
                     .flatten()
                     .collect();
+                // Only notes this viewer may see count toward the preview and the badge.
+                let mut nstmt = conn
+                    .prepare(
+                        "SELECT author_user_id, author_name, body FROM frame_notes
+                         WHERE frame_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 40",
+                    )
+                    .map_err(|e| e.to_string())?;
+                for fb in &mut frames {
+                    let rows: Vec<(String, String, String)> = nstmt
+                        .query_map(params![fb.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .map_err(|e| e.to_string())?
+                        .flatten()
+                        .collect();
+                    let visible: Vec<&(String, String, String)> = rows
+                        .iter()
+                        .filter(|(a, _, _)| Self::note_author_visible_conn(&conn, &fb.id, a, user_id))
+                        .collect();
+                    fb.note_count = visible.len() as i64;
+                    fb.latest_note_author = visible.first().map(|(_, n, _)| n.clone());
+                    fb.latest_note_body = visible.first().map(|(_, _, b)| b.clone());
+                }
                 peer.frames = Some(frames);
                 accepted.push(peer);
             } else if !is_req {
@@ -3554,6 +3642,44 @@ impl Database {
             .flatten()
             .collect();
         Ok(Some(n))
+    }
+
+    /// Circles stay apart: someone looking at a frame that isn't theirs sees words written by
+    /// the frame's own people, by themselves, and by people they share a circle with, never
+    /// by a friend from one of the owner's other circles.
+    fn note_author_visible_conn(conn: &Connection, frame_id: &str, author_id: &str, viewer_id: &str) -> bool {
+        if author_id.is_empty() || author_id == viewer_id || author_id == "local-admin" {
+            return true;
+        }
+        let author_is_member: bool = conn
+            .query_row(
+                "SELECT 1 FROM frame_memberships WHERE frame_id = ?1 AND user_id = ?2",
+                params![frame_id, author_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some();
+        author_is_member || Self::users_share_circle_conn(conn, viewer_id, author_id)
+    }
+
+    /// Notes (and their comments) as a friend of the frame's owner may see them.
+    /// Frame members see everything; use `list_frame_notes` for them.
+    pub fn list_frame_notes_for_friend(&self, frame_id: &str, viewer_id: &str) -> Result<Vec<FrameNoteRow>, String> {
+        let mut notes = self.list_frame_notes(frame_id)?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        notes.retain(|n| Self::note_author_visible_conn(&conn, frame_id, &n.author_user_id, viewer_id));
+        for n in &mut notes {
+            n.comments
+                .retain(|c| Self::note_author_visible_conn(&conn, frame_id, &c.author_user_id, viewer_id));
+        }
+        Ok(notes)
+    }
+
+    pub fn note_visible_to_friend(&self, note: &FrameNoteRow, viewer_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::note_author_visible_conn(&conn, &note.frame_id, &note.author_user_id, viewer_id)
     }
 
     pub fn list_frame_notes(&self, frame_id: &str) -> Result<Vec<FrameNoteRow>, String> {
@@ -4027,6 +4153,13 @@ impl Database {
                 refresh_hours: f.refresh_hours,
                 allow_open_wifi: f.allow_open_wifi,
                 history,
+                battery: crate::battery::analyze(
+                    &Self::battery_samples_conn(&conn, &f.id, 14),
+                    self.cfg.low_battery_threshold,
+                    Utc::now(),
+                ),
+                power: Self::power_stats_conn(&conn, &f.id),
+                watch_offline: Self::setting_get_conn(&conn, &format!("offline_watch:{}", f.id)).is_some(),
             });
         }
 
@@ -4182,6 +4315,303 @@ impl Database {
             let _ = Self::setting_set_conn(conn, "usage.until", None);
             let _ = Self::setting_set_conn(conn, "usage.started", None);
         }
+    }
+
+    pub fn setting_get(&self, key: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::setting_get_conn(&conn, key)
+    }
+
+    pub fn setting_set(&self, key: &str, value: Option<&str>) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::setting_set_conn(&conn, key, value)
+    }
+
+    // ---------- Web Push subscriptions (one row per browser/device) ----------
+
+    /// Saves a device's subscription. An endpoint belongs to one browser, so if someone else
+    /// signs in on that browser, it moves to them.
+    pub fn upsert_push_subscription(&self, user_id: &str, endpoint: &str, p256dh: &str, auth: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Keep a sane cap per person (phones re-subscribe now and then; old endpoints die off).
+        conn.execute(
+            "DELETE FROM push_subscriptions WHERE user_id = ?1 AND endpoint NOT IN (
+                 SELECT endpoint FROM push_subscriptions WHERE user_id = ?1 ORDER BY created_at DESC LIMIT 9)",
+            params![user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO push_subscriptions (endpoint, user_id, p256dh, auth, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh,
+               auth = excluded.auth, created_at = excluded.created_at",
+            params![endpoint, user_id, p256dh, auth, utc_now_iso()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_push_subscriptions(&self, user_id: &str) -> Result<Vec<PushSubscriptionRow>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare("SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(PushSubscriptionRow { endpoint: r.get(0)?, p256dh: r.get(1)?, auth: r.get(2)? })
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn delete_push_subscription(&self, endpoint: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?1", params![endpoint])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Removes a subscription only if it belongs to this user.
+    pub fn delete_user_push_subscription(&self, user_id: &str, endpoint: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM push_subscriptions WHERE endpoint = ?1 AND user_id = ?2",
+            params![endpoint, user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// People who can approve friend photos on a frame (its owners and editors), active only.
+    /// Adds this wake's power details to the telemetry row just recorded for the frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_power_details(
+        &self,
+        frame_id: &str,
+        usb_power: Option<bool>,
+        wake_reason: Option<&str>,
+        awake_ms: Option<i64>,
+        wifi_ms: Option<i64>,
+        refresh_ms: Option<i64>,
+        reset_reason: Option<&str>,
+    ) -> Result<(), String> {
+        if usb_power.is_none() && wake_reason.is_none() && awake_ms.is_none() && wifi_ms.is_none() && refresh_ms.is_none() && reset_reason.is_none() {
+            return Ok(());
+        }
+        let ms = |v: Option<i64>| v.map(|x| x.clamp(0, 30 * 60 * 1000));
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE telemetry_history SET usb_power = ?2, wake_reason = ?3, awake_ms = ?4, wifi_ms = ?5, refresh_ms = ?6, reset_reason = ?7
+             WHERE id = (SELECT MAX(id) FROM telemetry_history WHERE frame_id = ?1)",
+            params![frame_id, usb_power.map(|b| b as i64), wake_reason, ms(awake_ms), ms(wifi_ms), ms(refresh_ms), reset_reason],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn battery_samples_conn(conn: &Connection, frame_id: &str, days: i64) -> Vec<crate::battery::BatSample> {
+        let since = (Utc::now() - chrono::Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT recorded_at, battery_pct, battery_mv, usb_power FROM telemetry_history
+             WHERE frame_id = ?1 AND battery_mv IS NOT NULL AND recorded_at >= ?2 ORDER BY id ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![frame_id, since], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?))
+        })
+        .map(|rows| {
+            rows.flatten()
+                .filter_map(|(at, pct, mv, usb)| {
+                    let at = chrono::DateTime::parse_from_rfc3339(&at).ok()?.with_timezone(&Utc);
+                    Some(crate::battery::BatSample { at, pct, mv, usb_power: usb.map(|v| v != 0) })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn battery_health(&self, frame_id: &str) -> crate::battery::BatteryHealth {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        crate::battery::analyze(&Self::battery_samples_conn(&conn, frame_id, 14), self.cfg.low_battery_threshold, Utc::now())
+    }
+
+    fn power_stats_conn(conn: &Connection, frame_id: &str) -> PowerStats {
+        let since = (Utc::now() - chrono::Duration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut out = PowerStats::default();
+        if let Ok((n, a, w, r)) = conn.query_row(
+            "SELECT COUNT(*), AVG(awake_ms), AVG(wifi_ms), AVG(refresh_ms) FROM telemetry_history
+             WHERE frame_id = ?1 AND recorded_at >= ?2 AND (awake_ms IS NOT NULL OR wake_reason IS NOT NULL)",
+            params![frame_id, since],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<f64>>(1)?, r.get::<_, Option<f64>>(2)?, r.get::<_, Option<f64>>(3)?)),
+        ) {
+            let s = |v: Option<f64>| v.map(|ms| (ms / 100.0).round() / 10.0);
+            out.samples = n;
+            out.avg_awake_s = s(a);
+            out.avg_wifi_s = s(w);
+            out.avg_refresh_s = s(r);
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT wake_reason, COUNT(*) FROM telemetry_history
+             WHERE frame_id = ?1 AND recorded_at >= ?2 AND wake_reason IS NOT NULL GROUP BY wake_reason",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![frame_id, since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                out.wake_reasons = rows.flatten().collect();
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT reset_reason, COUNT(*) FROM telemetry_history
+             WHERE frame_id = ?1 AND recorded_at >= ?2 AND reset_reason IN ('crash', 'brownout', 'watchdog')
+             GROUP BY reset_reason",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![frame_id, since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                out.bad_resets = rows.flatten().collect();
+            }
+        }
+        out
+    }
+
+    // ---------- Errors from people's browsers (admin-only view) ----------
+
+    /// Keeps the newest 500 / last 30 days. Returns false when this person already sent
+    /// plenty in the last hour (a looping error shouldn't flood the table).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_client_error(
+        &self,
+        user_id: &str,
+        message: &str,
+        source: &str,
+        line: Option<i64>,
+        col: Option<i64>,
+        page: &str,
+        agent: &str,
+    ) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let hour_ago = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let recent: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM client_errors WHERE user_id = ?1 AND at >= ?2",
+                params![user_id, hour_ago],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if recent >= 20 {
+            return Ok(false);
+        }
+        conn.execute(
+            "INSERT INTO client_errors (at, user_id, message, source, line, col, page, agent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![utc_now_iso(), user_id, message, source, line, col, page, agent],
+        )
+        .map_err(|e| e.to_string())?;
+        let cutoff = (Utc::now() - chrono::Duration::days(30)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "DELETE FROM client_errors WHERE at < ?1 OR id <= (SELECT id FROM client_errors ORDER BY id DESC LIMIT 1 OFFSET 500)",
+            params![cutoff],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    /// Recent app errors grouped by message, newest first, with who hit them.
+    pub fn client_error_summary(&self) -> Result<serde_json::Value, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let week_ago = (Utc::now() - chrono::Duration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let total_7d: i64 = conn
+            .query_row("SELECT COUNT(*) FROM client_errors WHERE at >= ?1", params![week_ago], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT e.message, e.source, e.line, e.page, e.agent, COUNT(*) AS n, MAX(e.at) AS last_at,
+                        COUNT(DISTINCT e.user_id) AS people,
+                        COALESCE(NULLIF(MAX(u.name), ''), MAX(u.email), MAX(e.user_id)) AS someone
+                 FROM client_errors e LEFT JOIN users u ON u.id = e.user_id WHERE e.at >= ?1
+                 GROUP BY e.message, e.source, e.line ORDER BY last_at DESC LIMIT 25",
+            )
+            .map_err(|e| e.to_string())?;
+        let groups: Vec<serde_json::Value> = stmt
+            .query_map(params![week_ago], |r| {
+                Ok(serde_json::json!({
+                    "message": r.get::<_, String>(0)?,
+                    "source": r.get::<_, String>(1)?,
+                    "line": r.get::<_, Option<i64>>(2)?,
+                    "page": r.get::<_, String>(3)?,
+                    "agent": r.get::<_, String>(4)?,
+                    "count": r.get::<_, i64>(5)?,
+                    "last_at": r.get::<_, String>(6)?,
+                    "people": r.get::<_, i64>(7)?,
+                    "someone": r.get::<_, Option<String>>(8)?,
+                }))
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        Ok(serde_json::json!({ "total_7d": total_7d, "groups": groups }))
+    }
+
+    /// Watched frames (admin opted in) that have gone quiet: (frame, hours since last seen).
+    pub fn silent_watched_frames(&self) -> Result<Vec<(FrameRow, i64)>, String> {
+        let ids: Vec<String> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut stmt = conn
+                .prepare("SELECT substr(key, 15) FROM app_settings WHERE key LIKE 'offline_watch:%'")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+            rows.flatten().collect()
+        };
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(f) = self.get_frame(&id)? else { continue };
+            let Some(seen) = f.last_seen_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()) else {
+                continue;
+            };
+            let since = Utc::now() - seen.with_timezone(&Utc);
+            // Same line the admin table uses for "not heard from": two missed check-ins + an hour.
+            let allowed = chrono::Duration::hours(f.refresh_hours.max(1) * 2 + 1);
+            if since > allowed {
+                out.push((f, since.num_hours()));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn admin_user_ids(&self) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare("SELECT id FROM users WHERE role = 'admin' AND is_active = 1")
+            .map_err(|e| e.to_string())?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        Ok(ids)
+    }
+
+    pub fn frame_approver_ids(&self, frame_id: &str) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT m.user_id FROM frame_memberships m INNER JOIN users u ON u.id = m.user_id
+                 WHERE m.frame_id = ?1 AND m.role IN ('owner', 'editor') AND u.is_active = 1",
+            )
+            .map_err(|e| e.to_string())?;
+        let ids = stmt
+            .query_map(params![frame_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        Ok(ids)
+    }
+
+    pub fn count_pending_friend_photos(&self, frame_id: &str) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT COUNT(*) FROM photos WHERE frame_id = ?1 AND approval_status = 'pending'",
+            params![frame_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())
     }
 
     pub fn diary_until_secs(&self) -> i64 {
@@ -4424,4 +4854,11 @@ fn dir_size_bytes(path: &std::path::Path) -> u64 {
         }
     }
     total
+}
+
+#[derive(Debug, Clone)]
+pub struct PushSubscriptionRow {
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
 }

@@ -67,6 +67,18 @@ async fn main() {
         });
     }
 
+    // Every 5 minutes: ping admins about watched frames that have gone quiet.
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+            loop {
+                tick.tick().await;
+                framehub::routes::check_silent_frames(&st).await;
+            }
+        });
+    }
+
     let app = build_router(state);
 
     let port: u16 = std::env::var("PORT")

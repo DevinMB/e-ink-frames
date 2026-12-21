@@ -15,8 +15,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=47" />
-  <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+  <link rel="stylesheet" href="/static/styles.css?v=52" />
+  <script type="module" src="/static/vendor/esp-web-tools-10.5.2/install-button.js"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -78,6 +78,7 @@
         </div>
         <div class="sidebar-footer-links">
           <button class="btn-ghost sidebar-util-btn" id="replayTourSidebarBtn" type="button">App Guide</button>
+          <button class="btn-ghost sidebar-util-btn hidden" id="notifyToggleBtn" type="button">Notifications</button>
           <button class="btn-ghost sidebar-util-btn hidden" id="logoutBtn" type="button">Sign out</button>
         </div>
       </div>
@@ -135,6 +136,19 @@
           <div class="gs-actions">
             <button class="btn-primary-pill btn-sm" id="homeStartTourBtn" type="button">Start tour</button>
             <button class="btn-ghost btn-sm" id="homeDismissTourBtn" type="button">Dismiss</button>
+          </div>
+        </section>
+
+        <section class="getting-started-card notify-card hidden" id="homeNotifyCard">
+          <div class="gs-copy">
+            <div class="gs-kicker">Stay in the loop</div>
+            <h2 class="gs-title" id="homeNotifyTitle">Know when a friend sends a photo</h2>
+            <p class="gs-sub" id="homeNotifyCopy">Get a notification on this device when a photo is waiting for your OK.</p>
+          </div>
+          <div class="gs-actions">
+            <button class="btn-primary-pill btn-sm" id="homeNotifyOnBtn" type="button">Turn on</button>
+            <button class="btn-secondary btn-sm hidden" id="homeInstallBtn" type="button">Install app</button>
+            <button class="btn-ghost btn-sm" id="homeNotifyLaterBtn" type="button">Not now</button>
           </div>
         </section>
 
@@ -288,6 +302,7 @@
           <span class="home-tile-count" id="pendingDropsCount">0 pending</span>
         </div>
         <div class="pending-drops-grid" id="pendingDropsGrid"></div>
+        <p class="pending-notify-hint hidden" id="pendingNotifyHint">Want a heads-up next time? <button class="link-btn" id="pendingNotifyBtn" type="button">Get notified on this device</button></p>
       </section>
 
       <!-- Photo Grid -->
@@ -1034,6 +1049,26 @@
     </div>
   </div>
 
+  <div class="modal-backdrop hidden" id="installHelpModal" role="dialog" aria-modal="true" aria-labelledby="installHelpTitle">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <h2 id="installHelpTitle">Add FrameHub to your Home Screen</h2>
+          <p class="modal-sub">On iPhone and iPad, notifications only work from the Home Screen app.</p>
+        </div>
+        <button class="icon-close" data-close="installHelpModal" type="button" aria-label="Close">✕</button>
+      </div>
+      <ol class="install-steps">
+        <li>Tap the <strong>Share</strong> button <span class="install-share-glyph" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 8 5-5 5 5"/><path d="M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/></svg></span> in Safari.</li>
+        <li>Choose <strong>Add to Home Screen</strong>, then <strong>Add</strong>.</li>
+        <li>Open FrameHub from your Home Screen and tap <strong>Turn on</strong>.</li>
+      </ol>
+      <div class="modal-footer">
+        <button class="btn-primary-pill" data-close="installHelpModal" type="button">Got it</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Admin Console Modal (Mercury / OpenAI Platform inspired) -->
   <div class="admin-page hidden" id="adminModal" role="region" aria-labelledby="adminTitle">
     <div class="admin-shell">
@@ -1198,6 +1233,15 @@
               </div>
               <div class="obs-event-feed" id="obsEventFeed"></div>
             </div>
+          </div>
+          <div class="obs-card obs-errors-card">
+            <div class="obs-card-head">
+              <div>
+                <h3>App errors on people's devices</h3>
+                <p class="obs-card-sub" id="obsClientErrSub">Last 7 days</p>
+              </div>
+            </div>
+            <div class="obs-errors" id="obsClientErrors"></div>
           </div>
           <p class="obs-footnote">Using Prometheus or Grafana? <button class="link-btn" id="obsCopyPromBtn" type="button">Copy the metrics URL</button></p>
         </section>
@@ -1396,6 +1440,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=47"></script>
+  <script src="/static/app.js?v=52"></script>
 </body>
 </html>

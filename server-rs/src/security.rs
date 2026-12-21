@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::AppState;
 
-const CSP_POLICY: &str = "default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://*.googleusercontent.com https://*.ggpht.com; connect-src 'self' https://unpkg.com; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'";
+const CSP_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://*.googleusercontent.com https://*.ggpht.com; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'";
 
 #[derive(Clone)]
 pub struct RateLimiter {
@@ -89,6 +89,33 @@ fn origin_matches_host(origin: &str, host: &str) -> bool {
     !origin_host.is_empty() && origin_host.eq_ignore_ascii_case(host)
 }
 
+/// Who sent a request, in a few plain words, for the admin's Recent events.
+pub fn event_origin(headers: &HeaderMap, peer: Option<std::net::SocketAddr>, path: &str) -> crate::metrics::EventOrigin {
+    let hv = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
+    let ua = hv("user-agent");
+    let lower = ua.to_ascii_lowercase();
+    let bot = ["bot", "crawl", "spider", "curl", "wget", "python", "go-http", "zgrab", "masscan", "scanner", "nmap", "httpclient", "okhttp", "java/", "libwww", "nuclei", "headless"]
+        .iter()
+        .find(|t| lower.contains(*t));
+    let agent = if ua.is_empty() {
+        "no browser".to_string()
+    } else if let Some(t) = bot {
+        format!("bot ({t})")
+    } else {
+        crate::routes::short_agent(&ua)
+    };
+    let cf_ip = hv("cf-connecting-ip");
+    let ip = if !cf_ip.is_empty() { cf_ip } else { peer.map(|p| p.ip().to_string()).unwrap_or_default() };
+    let country: String = hv("cf-ipcountry").chars().filter(|c| c.is_ascii_alphabetic()).take(2).collect();
+    crate::metrics::EventOrigin {
+        path: path.chars().filter(|c| !c.is_control()).take(80).collect(),
+        via: if is_home_network(headers, peer) { "home".into() } else { "internet".into() },
+        country,
+        ip: ip.chars().take(45).collect(),
+        agent,
+    }
+}
+
 pub async fn security_middleware(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
@@ -98,6 +125,10 @@ pub async fn security_middleware(
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let headers = req.headers().clone();
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
     let ip = client_ip(&headers);
     let https = is_https(&headers, &state.cfg.public_base_url());
 
@@ -108,7 +139,7 @@ pub async fn security_middleware(
         // Reject explicit cross-site fetch metadata headers
         if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
             if sfs.eq_ignore_ascii_case("cross-site") {
-                state.metrics.record_csrf_block(&path, "Cross-site Sec-Fetch-Site blocked");
+                state.metrics.record_csrf_block(&path, "Cross-site Sec-Fetch-Site blocked", event_origin(&headers, peer, &path));
                 state.metrics.record_request(method.as_str(), &path, 403, started.elapsed().as_millis() as u64);
                 return (
                     StatusCode::FORBIDDEN,
@@ -130,7 +161,7 @@ pub async fn security_middleware(
                     .trim_end_matches('/')
                     .eq_ignore_ascii_case(pub_base.trim_end_matches('/'));
             if !matches_host && !matches_pub {
-                state.metrics.record_csrf_block(&path, "Origin mismatch CSRF blocked");
+                state.metrics.record_csrf_block(&path, "Origin mismatch CSRF blocked", event_origin(&headers, peer, &path));
                 state.metrics.record_request(method.as_str(), &path, 403, started.elapsed().as_millis() as u64);
                 return (
                     StatusCode::FORBIDDEN,
@@ -169,7 +200,7 @@ pub async fn security_middleware(
         };
 
         if limited {
-            state.metrics.record_rate_limit(&path);
+            state.metrics.record_rate_limit(&path, event_origin(&headers, peer, &path));
             state.metrics.record_request(method.as_str(), &path, 429, started.elapsed().as_millis() as u64);
             return (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -182,6 +213,17 @@ pub async fn security_middleware(
 
     let mut resp = next.run(req).await;
     let status_u16 = resp.status().as_u16();
+    // Refused requests go in Recent events with who sent them. Device check-ins and the
+    // signed-out status probe are routine, so they're left out.
+    if matches!(status_u16, 401 | 403 | 404)
+        && !is_device_api
+        && path != "/api/auth/status"
+        && path != "/favicon.ico"
+    {
+        state
+            .metrics
+            .record_refused(method.as_str(), &path, status_u16, event_origin(&headers, peer, &path));
+    }
     let elapsed_ms = started.elapsed().as_millis() as u64;
     state
         .metrics

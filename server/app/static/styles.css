@@ -3949,14 +3949,15 @@ body.diary-active .admin-body {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 2px;
   margin-top: 6px;
 }
 
 .sidebar-util-btn {
-  flex: 1 1 0;
+  flex: 1 1 auto;
   font-size: 12.5px;
-  padding: 7px 10px;
+  padding: 7px 6px;
+  white-space: nowrap;
   border-radius: 10px;
   text-align: center;
   justify-content: center;
@@ -5152,7 +5153,7 @@ body.admin-open .diary-fab-wrap {
 
 .fleet-row {
   display: grid;
-  grid-template-columns: 10px minmax(0, 2.4fr) 1.1fr 1fr 0.7fr 1fr 0.6fr 32px;
+  grid-template-columns: 10px minmax(0, 2.2fr) 1fr 1.5fr 0.7fr 0.9fr 0.6fr 32px;
   align-items: center;
   gap: 12px;
   padding: 11px 12px 11px 16px;
@@ -5711,4 +5712,138 @@ button.pa-row {
   font-weight: 600;
   padding: 6px 14px;
   cursor: pointer;
+}
+
+/* ---------- Notifications nudge & install help ---------- */
+.notify-card {
+  background: #fff;
+  border-color: var(--border);
+}
+
+.install-steps {
+  margin: 16px 24px 18px;
+  padding-left: 20px;
+  display: grid;
+  gap: 10px;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.install-share-glyph {
+  display: inline-flex;
+  vertical-align: -2px;
+  color: #0a84ff;
+}
+
+.pending-notify-hint {
+  margin: 10px 0 0;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.pending-notify-hint .link-btn {
+  font-size: inherit;
+  padding: 0;
+  margin-left: 2px;
+}
+
+#notifyToggleBtn.is-on::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: #22a06b;
+  vertical-align: 1px;
+}
+
+/* Battery health line under the % in Admin -> Frames */
+.fleet-cell.c-batt {
+  flex-wrap: wrap;
+  row-gap: 1px;
+}
+
+.fleet-cell-sub {
+  display: block;
+  order: 3;
+  flex-basis: 100%;
+  margin-top: 1px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.fleet-cell.warn .fleet-cell-sub {
+  color: #b45309;
+}
+
+/* Admin -> Frames: quiet-alert marker */
+.fleet-watch {
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #eef2ff;
+  color: #4338ca;
+  font-size: 10.5px;
+  font-weight: 600;
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+
+/* Admin -> Health: app errors from people's devices */
+.obs-errors-card {
+  margin-top: 16px;
+}
+
+.obs-errors {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.obs-error-row {
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fff;
+}
+
+.obs-error-msg {
+  font: 12.5px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #b42318;
+  word-break: break-word;
+}
+
+.obs-error-meta {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.obs-errors-empty {
+  margin: 4px 0;
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+/* Recent events: who sent a refused request */
+.obs-ev-origin {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--ink-muted);
+  word-break: break-word;
+}
+
+.obs-ev-tag.probe {
+  background: #f3f4f6;
+  color: #4b5563;
 }
