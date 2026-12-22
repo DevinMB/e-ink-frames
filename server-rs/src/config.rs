@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-pub const FIRMWARE_VERSION: &str = "2.4.8";
+pub const FIRMWARE_VERSION: &str = "2.4.9";
 pub const FIRMWARE_BOARD_ID: &str = "waveshare-photopainter-73";
 pub const MAX_UPLOAD_BYTES: usize = 15 * 1024 * 1024; // 15 MiB hard cap
 pub const MAX_IMAGE_PIXELS: u64 = 40_000_000; // 40 MP decompression-bomb cap

@@ -345,11 +345,17 @@ class Spectra6Display {
     digitalWrite(PIN_CS, HIGH);
   }
 
+  static constexpr uint32_t REFRESH_TIMEOUT_MS = 120000;
+
   bool refreshAndSleep() {
     sendCmd(0x12);  // Display Refresh (DRF)
     sendData(0x00);
     delay(50);
-    bool ok = waitBusy(35000);
+    // A full Spectra 6 refresh takes ~29 s at room temperature and much longer when
+    // cold. Never cut it short: powering off mid-waveform leaves pixels stuck partway
+    // through the colour flash (e.g. a white note strip that lands blue).
+    bool ok = waitBusy(REFRESH_TIMEOUT_MS);
+    if (!ok) Serial.println("[display] Refresh still busy after timeout; powering off anyway");
 
     sendCmd(0x02);  // Power OFF
     sendData(0x00);
