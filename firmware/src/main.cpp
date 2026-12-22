@@ -37,7 +37,7 @@
 #include "root_cas.h"
 #include "spectra6_epd.h"
 
-static constexpr const char *FW_VERSION = "2.4.7";
+static constexpr const char *FW_VERSION = "2.4.8";
 #ifdef BOARD_INKY_FEATHER_S2
 static constexpr const char *BOARD_ID   = "inky-impression-73-feather-s2";
 static constexpr size_t MAX_PHOTOS_LITTLEFS = 4;  // 4MB flash dual-OTA layout (~896KB LittleFS)
@@ -68,6 +68,10 @@ struct FrameConfig {
   bool portrait = false;
   int wifiVersion = 0;
   int refreshHours = 24;
+  // Extra "anything new?" check-ins between photo changes. They redraw only when the
+  // screen is out of date (a "show next" or a new note). 0 = off.
+  int checkinMinutes = 0;      // on battery (the app's battery slider)
+  int usbCheckinMinutes = 5;   // plugged in: "live"
   bool shuffle = true;
   String pinnedPhotoId;
   String pinToken;  // changes on every "show next", even for the same photo
@@ -86,6 +90,10 @@ FrameConfig cfg;
 // Photo chosen during sync (after downloads) so telemetry reports what the screen is
 // ABOUT to show; showNextCachedPhoto() then renders exactly this one.
 String g_nextPhotoId;
+// True while a sync is a check-in between photo changes: the screen keeps its photo
+// unless a "show next" is waiting, so that's what telemetry must report.
+static bool g_checkinOnly = false;
+bool hasPendingPinnedPhoto();
 String pickNextPhotoId();
 #ifndef BOARD_INKY_FEATHER_S2
 XPowersAXP2101 pmu;
@@ -373,6 +381,8 @@ void loadConfig() {
   cfg.portrait = prefs.getBool("portrait", false);
   cfg.wifiVersion = prefs.getInt("wifi_ver", 0);
   cfg.refreshHours = prefs.getInt("refresh_h", 24);
+  cfg.checkinMinutes = prefs.getInt("chk_m", 0);
+  cfg.usbCheckinMinutes = prefs.getInt("usbchk_m", 5);
   cfg.shuffle = prefs.getBool("shuffle", true);
   cfg.pinnedPhotoId = prefs.getString("pinned_id", "");
   cfg.pinToken = prefs.getString("pin_tok", "");
@@ -400,6 +410,8 @@ void saveConfig() {
   prefs.putBool("portrait", cfg.portrait);
   prefs.putInt("wifi_ver", cfg.wifiVersion);
   prefs.putInt("refresh_h", cfg.refreshHours);
+  prefs.putInt("chk_m", cfg.checkinMinutes);
+  prefs.putInt("usbchk_m", cfg.usbCheckinMinutes);
   prefs.putBool("shuffle", cfg.shuffle);
   prefs.putString("pinned_id", cfg.pinnedPhotoId);
   prefs.putString("pin_tok", cfg.pinToken);
@@ -867,6 +879,7 @@ bool downloadPhotoBin(const String &photoId, const String &sha) {
 RTC_DATA_ATTR static uint32_t g_prevAwakeMs = 0;
 RTC_DATA_ATTR static uint32_t g_prevRefreshMs = 0;
 static uint32_t g_refreshMsThisWake = 0;
+static bool g_usbThisWake = false;  // spent time in the USB charging monitor this wake
 static uint32_t g_wifiMsThisWake = 0;
 static const char *g_wakeReason = "boot";  // "timer" | "key" | "usb" | "boot"
 static bool g_resetReasonSent = false;
@@ -961,6 +974,10 @@ void postTelemetry(const BatteryReading &bat, size_t cachedCount, const String &
 static const char *NOTE_OVERLAY_PATH = "/note_overlay.bin";
 static const char *NOTE_OVERLAY_TMP = "/note_overlay.tmp";
 
+// Set when this sync changed something that's already on screen (the note), so a
+// check-in can redraw only when it has to.
+static bool g_screenStale = false;
+
 void syncNoteOverlay(bool present, const String &sha, const String &url) {
   prefs.begin("framehub", true);
   String haveSha = prefs.getString("ov_sha", "");
@@ -972,6 +989,7 @@ void syncNoteOverlay(bool present, const String &sha, const String &url) {
       prefs.begin("framehub", false);
       prefs.remove("ov_sha");
       prefs.end();
+      g_screenStale = true;
       Serial.println("[note] Overlay cleared");
     }
     return;
@@ -1020,6 +1038,7 @@ void syncNoteOverlay(bool present, const String &sha, const String &url) {
   prefs.begin("framehub", false);
   prefs.putString("ov_sha", sha);
   prefs.end();
+  g_screenStale = true;
   Serial.println("[note] Overlay updated");
 }
 
@@ -1073,6 +1092,8 @@ bool syncWithServer(const BatteryReading &bat) {
   JsonObject frameObj = doc["frame"];
   if (!frameObj.isNull()) {
     cfg.refreshHours = frameObj["refresh_hours"] | cfg.refreshHours;
+    cfg.checkinMinutes = constrain(static_cast<int>(frameObj["checkin_minutes"] | cfg.checkinMinutes), 0, 24 * 60);
+    cfg.usbCheckinMinutes = constrain(static_cast<int>(frameObj["usb_checkin_minutes"] | cfg.usbCheckinMinutes), 0, 24 * 60);
     cfg.shuffle = frameObj["shuffle"] | cfg.shuffle;
     if (!frameObj["orientation"].isNull()) {
       cfg.portrait = (String(frameObj["orientation"].as<const char *>()) == "portrait");
@@ -1226,8 +1247,21 @@ bool syncWithServer(const BatteryReading &bat) {
   }
 
   auto afterIds = listCachedPhotoIds();
-  g_nextPhotoId = pickNextPhotoId();
-  postTelemetry(bat, afterIds.size(), g_nextPhotoId);
+  if (g_checkinOnly) {
+    g_nextPhotoId = "";
+    String onScreen;
+    if (hasPendingPinnedPhoto()) {
+      onScreen = cfg.pinnedPhotoId;
+    } else {
+      prefs.begin("framehub", true);
+      onScreen = prefs.getString("last_id", "");
+      prefs.end();
+    }
+    postTelemetry(bat, afterIds.size(), onScreen);
+  } else {
+    g_nextPhotoId = pickNextPhotoId();
+    postTelemetry(bat, afterIds.size(), g_nextPhotoId);
+  }
 
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
@@ -1318,6 +1352,25 @@ bool hasPendingPinnedPhoto() {
   String lastPinnedShown = prefs.getString("last_pin", "");
   prefs.end();
   return cfg.pinToken != lastPinnedShown;
+}
+
+// After a check-in: redraw only if the screen is out of date. A pending "show next"
+// wins; otherwise a changed note is redrawn over the photo already showing.
+// Returns true if it drew (a "show next" counts as a new photo).
+bool redrawIfStale(bool showLowBat) {
+  bool stale = g_screenStale;
+  g_screenStale = false;
+  if (hasPendingPinnedPhoto()) {
+    showNextCachedPhoto(showLowBat);
+    return true;
+  }
+  if (!stale) return false;
+  prefs.begin("framehub", true);
+  String lastId = prefs.getString("last_id", "");
+  prefs.end();
+  if (lastId.isEmpty() || !photoFs->exists(photoPath(lastId))) return false;
+  renderPhotoById(lastId, showLowBat);
+  return false;
 }
 
 // ---------- Browser Web-Serial USB Provisioning ----------
@@ -1460,8 +1513,9 @@ void runUsbConfigWindow(uint32_t durationMs) {
 
 void goToDeepSleepFor(uint64_t seconds) {
   uint64_t sleepUs = seconds * 1000000ULL;
-  // Battery wakes only: a plugged-in stretch can last hours and would skew the baseline.
-  if (!readBattery().usbCharging) {
+  // Battery wakes only: a plugged-in stretch can last hours and would skew the baseline,
+  // including the stretch that just ended with the cable being pulled.
+  if (!g_usbThisWake && !readBattery().usbCharging) {
     g_prevAwakeMs = millis();
     g_prevRefreshMs = g_refreshMsThisWake;
   } else {
@@ -1497,8 +1551,38 @@ void goToDeepSleepFor(uint64_t seconds) {
   esp_deep_sleep_start();
 }
 
-void goToDeepSleep() {
-  goToDeepSleepFor(static_cast<uint64_t>(max(1, cfg.refreshHours)) * 3600ULL);
+// Battery check-ins between photo changes. RTC memory survives deep sleep (not power
+// loss): how long until the next photo change, and whether the coming wake is only a
+// check-in. The magic value guards against garbage after power-on.
+static constexpr uint32_t SCHED_MAGIC = 0xC0FFEE48;
+RTC_DATA_ATTR static uint32_t g_schedMagic = 0;
+RTC_DATA_ATTR static int64_t g_rotateDueS = 0;   // seconds until the next photo change
+RTC_DATA_ATTR static uint32_t g_lastSleepS = 0;  // what we last slept for
+RTC_DATA_ATTR static bool g_checkinWake = false;
+
+int64_t rotationPeriodS() { return static_cast<int64_t>(max(1, cfg.refreshHours)) * 3600LL; }
+
+// Called on a timer wake: true if this wake is a check-in only (no photo change due).
+bool isCheckinOnlyWake() {
+  if (g_schedMagic != SCHED_MAGIC || !g_checkinWake) return false;
+  g_rotateDueS -= g_lastSleepS;
+  return g_rotateDueS > 120;  // close enough to the change: just do it now
+}
+
+// rotatedNow: a photo change just happened, so the full period starts again.
+void goToDeepSleep(bool rotatedNow = true, bool lowBattery = false) {
+  if (rotatedNow || g_schedMagic != SCHED_MAGIC || g_rotateDueS <= 0) {
+    g_rotateDueS = rotationPeriodS();
+  }
+  g_rotateDueS = min(g_rotateDueS, rotationPeriodS());  // the period may have shortened
+  int64_t next = g_rotateDueS;
+  if (cfg.checkinMinutes > 0 && !lowBattery) {
+    next = min<int64_t>(next, static_cast<int64_t>(cfg.checkinMinutes) * 60LL);
+  }
+  g_checkinWake = next < g_rotateDueS;
+  g_lastSleepS = static_cast<uint32_t>(next);
+  g_schedMagic = SCHED_MAGIC;
+  goToDeepSleepFor(static_cast<uint64_t>(next));
 }
 
 // Stays awake on USB wall power to drive charging status LEDs without touching the screen:
@@ -1507,7 +1591,9 @@ void goToDeepSleep() {
 //   - Both LEDs OFF immediately when USB-C is unplugged -> enters deep sleep
 void monitorUsbCharging() {
   Serial.println("[usb] Entering charging monitor (RED=charging, GREEN=full, OFF=unplugged).");
+  g_usbThisWake = true;
   uint32_t lastRefreshMs = millis();
+  uint32_t lastCheckinMs = millis();
   const uint32_t refreshIntervalMs = static_cast<uint32_t>(max(1, cfg.refreshHours)) * 3600000UL;
   String line;
   int unplugStreak = 0;
@@ -1561,6 +1647,7 @@ void monitorUsbCharging() {
         syncWithServer(bat);
         showNextCachedPhoto(false);
         lastRefreshMs = millis();
+        lastCheckinMs = millis();
         while (digitalRead(photopainter::PIN_BTN_KEY) == LOW) delay(20);
       }
     }
@@ -1568,9 +1655,22 @@ void monitorUsbCharging() {
     // If left plugged in continuously, still sync & rotate on schedule
     if (millis() - lastRefreshMs >= refreshIntervalMs) {
       bat = readBattery();
+      g_wakeReason = "timer";
       syncWithServer(bat);
       showNextCachedPhoto(false);
       lastRefreshMs = millis();
+      lastCheckinMs = millis();
+    } else if (cfg.usbCheckinMinutes > 0 &&
+               millis() - lastCheckinMs >= static_cast<uint32_t>(cfg.usbCheckinMinutes) * 60000UL) {
+      // Plugged in = live: check in every few minutes so "show next" and notes land
+      // quickly. The screen only redraws when something on it changed.
+      bat = readBattery();
+      g_wakeReason = "checkin";
+      g_checkinOnly = true;
+      syncWithServer(bat);
+      g_checkinOnly = false;
+      if (redrawIfStale(false)) lastRefreshMs = millis();
+      lastCheckinMs = millis();
     }
 
     delay(250);
@@ -1632,6 +1732,18 @@ void setup() {
                 BOARD_ID, cfg.slug.c_str(), bat.pct, bat.mv,
                 bat.usbCharging ? 1 : 0, bat.isFull ? 1 : 0, wokeFromPmuIrq ? 1 : 0);
 
+  // A battery check-in between photo changes: sync, redraw only if needed, sleep again.
+  if (wakeCause == ESP_SLEEP_WAKEUP_TIMER && !bat.usbCharging && isCheckinOnlyWake()) {
+    g_wakeReason = "checkin";
+    Serial.printf("[sched] Check-in wake (%llds until the next photo).\n",
+                  static_cast<long long>(g_rotateDueS));
+    g_checkinOnly = true;
+    syncWithServer(bat);
+    g_checkinOnly = false;
+    bool rotated = redrawIfStale(isLowBattery(bat));
+    goToDeepSleep(rotated, isLowBattery(bat));
+  }
+
   syncWithServer(bat);
 
   prefs.begin("framehub", true);
@@ -1652,7 +1764,7 @@ void setup() {
     showNextCachedPhoto(isLowBattery(bat));
   }
 
-  goToDeepSleep();
+  goToDeepSleep(true, isLowBattery(bat));
 }
 
 void loop() {}

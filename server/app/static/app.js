@@ -914,9 +914,10 @@ function homeFrameRow(f) {
   dot.className = `fs-dot ${health.cls}`;
   const txt = document.createElement("span");
   const bits = [health.text];
-  if (f.battery_pct != null && f.last_seen_at) bits.push(`${f.battery_pct}%`);
+  if (f.plugged_in) bits.push("Plugged in");
+  else if (f.battery_pct != null && f.last_seen_at) bits.push(`${f.battery_pct}%`);
   txt.textContent = bits.join(" · ");
-  if (f.battery_pct != null && f.battery_pct <= 20) txt.classList.add("warn");
+  if (!f.plugged_in && f.battery_pct != null && f.battery_pct <= 20) txt.classList.add("warn");
   status.append(dot, txt);
   main.append(top, status);
 
@@ -1135,7 +1136,8 @@ function renderSidebar() {
     // No battery reading doesn't mean unpaired: a frame can check in without one
     // (no fuel gauge, or its status report hasn't landed yet).
     const seenAgo = frame.last_seen_at ? (Date.now() - new Date(frame.last_seen_at).getTime()) / 1000 : NaN;
-    const battText = frame.battery_pct != null ? `${frame.battery_pct}% bat`
+    const battText = frame.plugged_in ? "Plugged in"
+      : frame.battery_pct != null ? `${frame.battery_pct}% bat`
       : Number.isFinite(seenAgo) ? `Seen ${fmtSpan(seenAgo)} ago`
       : frame.adoptable ? "Adoptable" : "Unpaired";
 
@@ -1293,7 +1295,9 @@ function renderFrameStatus(frame, approvedPhotos) {
   const facts = $("#fsFacts");
   facts.textContent = "";
   const parts = [];
-  if (frame.battery_pct != null) {
+  if (frame.plugged_in) {
+    parts.push({ t: frame.battery_pct != null ? `Plugged in · battery ${frame.battery_pct}%` : "Plugged in" });
+  } else if (frame.battery_pct != null) {
     parts.push(frame.battery_pct <= 20 ? { warn: true, t: `Battery low (${frame.battery_pct}%)` } : { t: `Battery ${frame.battery_pct}%` });
   }
   if (frame.wifi_ssid) parts.push({ t: `On “${frame.wifi_ssid}” Wi-Fi` });
@@ -4016,6 +4020,33 @@ async function loadFrameMembersUi(frameId) {
   } catch (_) {}
 }
 
+// Battery slider: minutes between "anything new?" check-ins on battery, left to right
+// (Longest battery -> Most responsive). Must match CHECKIN_STEPS on the server.
+const POWER_STEPS = [0, 360, 180, 60, 15];
+
+function fmtEvery(mins) {
+  if (mins < 60) return `${mins} minutes`;
+  const h = mins / 60;
+  return h === 1 ? "hour" : `${h} hours`;
+}
+
+// One plain sentence for the slider's position, given the photo-change interval.
+function updatePowerSays() {
+  const out = $("#powerSays");
+  if (!out) return;
+  const mins = POWER_STEPS[parseInt($("#setPower").value, 10)] ?? 0;
+  const hours = parseInt($("#setRefreshHours").value, 10) || 24;
+  const change = hours === 168 ? "once a week" : `every ${hours} hours`;
+  if (mins === 0) {
+    out.textContent = `Only when the photo changes (${change}). A “show next” or a new note waits until then, or until someone presses the button.`;
+  } else if (mins >= hours * 60) {
+    out.textContent = `Every ${fmtEvery(mins)}, but the photo already changes ${change}, so this works the same as the left end.`;
+  } else {
+    const cost = mins <= 15 ? " Uses the most battery." : mins <= 60 ? " Uses a little more battery." : "";
+    out.textContent = `Every ${fmtEvery(mins)}. A “show next” or a new note shows up within ${mins === 60 ? "an hour" : fmtEvery(mins)}.${cost}`;
+  }
+}
+
 async function openSettingsDrawer() {
   const f = activeFrame();
   if (!f) return;
@@ -4032,6 +4063,8 @@ async function openSettingsDrawer() {
   }
   $("#setOrientation").value = f.orientation || "landscape";
   $("#setRefreshHours").value = String(f.refresh_hours || 24);
+  $("#setPower").value = String(Math.max(0, POWER_STEPS.indexOf(f.checkin_minutes || 0)));
+  updatePowerSays();
   $("#setShuffle").checked = Boolean(f.shuffle);
   if ($("#setGuestMode")) $("#setGuestMode").checked = Boolean(f.guest_mode);
   $("#setAllowFriendNotes").checked = f.allow_friend_notes !== false;
@@ -6263,6 +6296,8 @@ function bindEvents() {
   $("#emptyUploadBtn").addEventListener("click", () => openUploadModal());
   $("#openFlashBtn").addEventListener("click", openFlashModal);
   $("#openSettingsBtn").addEventListener("click", openSettingsDrawer);
+  $("#setPower")?.addEventListener("input", updatePowerSays);
+  $("#setRefreshHours")?.addEventListener("change", updatePowerSays);
   $("#renameFrameBtn").addEventListener("click", startInlineRename);
   $("#frameTitle").addEventListener("click", startInlineRename);
   $("#inlineRenameForm").addEventListener("submit", saveInlineRename);
@@ -6950,6 +6985,7 @@ function bindEvents() {
         subtitle: $("#setFrameSubtitle").value.trim(),
         orientation: $("#setOrientation").value,
         refresh_hours: parseInt($("#setRefreshHours").value, 10),
+        checkin_minutes: POWER_STEPS[parseInt($("#setPower").value, 10)] ?? 0,
         shuffle: $("#setShuffle").checked,
         guest_mode: Boolean($("#setGuestMode")?.checked),
         allow_friend_notes: $("#setAllowFriendNotes").checked,

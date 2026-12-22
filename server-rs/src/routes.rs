@@ -115,6 +115,8 @@ fn serialize_frame(
         "subtitle": f.subtitle,
         "orientation": f.orientation,
         "refresh_hours": f.refresh_hours,
+        "checkin_minutes": f.checkin_minutes,
+        "plugged_in": frame_plugged_in(f),
         "shuffle": f.shuffle,
         "pinned_photo_id": f.pinned_photo_id,
         "last_seen_at": f.last_seen_at,
@@ -1330,8 +1332,27 @@ pub struct FrameUpdateIn {
     pub guest_mode: Option<bool>,
     pub friend_photo_mode: Option<String>,
     pub firmware_channel: Option<String>,
+    pub checkin_minutes: Option<i64>,
     #[serde(default)]
     pub rotate_token: bool,
+}
+
+/// Battery slider steps (minutes between "anything new?" check-ins; 0 = only when the
+/// photo changes). Plugged in, frames check in every USB_CHECKIN_MINUTES regardless.
+pub const CHECKIN_STEPS: [i64; 5] = [0, 360, 180, 60, 15];
+pub const USB_CHECKIN_MINUTES: i64 = 5;
+
+/// "Plugged in" only while the frame is still checking in like a plugged-in frame does
+/// (every few minutes). After it's unplugged it sleeps without saying so, so a stale
+/// USB flag must not keep saying "Plugged in".
+pub fn frame_plugged_in(f: &FrameRow) -> bool {
+    if f.usb_power != Some(true) {
+        return false;
+    }
+    let Some(seen) = f.last_seen_at.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) else {
+        return false;
+    };
+    chrono::Utc::now().signed_duration_since(seen) <= chrono::Duration::minutes(USB_CHECKIN_MINUTES * 4)
 }
 
 pub async fn api_update_frame(
@@ -1367,6 +1388,7 @@ pub async fn api_update_frame(
                     && body.display_profile.is_none()
                     && body.guest_mode.is_none()
                     && body.friend_photo_mode.is_none()
+                    && body.checkin_minutes.is_none()
                     && !body.rotate_token;
                 if only_fleet_ops {
                     ("admin".to_string(), true)
@@ -1425,6 +1447,16 @@ pub async fn api_update_frame(
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
 
+    if let Some(m) = body.checkin_minutes {
+        if !CHECKIN_STEPS.contains(&m) {
+            return Err(err(StatusCode::BAD_REQUEST, "Unsupported check-in interval"));
+        }
+        updated = state
+            .db
+            .set_frame_checkin_minutes(&frame_id, m)
+            .map_err(db_err)?
+            .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    }
     if body.guest_mode.is_some() || body.friend_photo_mode.is_some() {
         updated = state
             .db
@@ -3754,6 +3786,8 @@ pub async fn device_manifest(
             "name": frame.name,
             "orientation": frame.orientation,
             "refresh_hours": frame.refresh_hours,
+            "checkin_minutes": frame.checkin_minutes,
+            "usb_checkin_minutes": USB_CHECKIN_MINUTES,
             "shuffle": frame.shuffle,
             "allow_open_wifi": frame.allow_open_wifi,
             "wifi_version": frame.wifi_version,
@@ -3888,7 +3922,7 @@ pub struct TelemetryIn {
     pub wifi_saved: Option<Vec<String>>,
     /// Power details for this wake (firmware >= 2.4.6).
     pub usb_power: Option<bool>,
-    /// "timer" | "key" | "usb" | "boot"
+    /// "timer" | "key" | "usb" | "boot" | "checkin"
     pub wake_reason: Option<String>,
     /// Previous full wake: time awake, and the part spent redrawing the screen.
     pub awake_ms: Option<i64>,
@@ -3974,7 +4008,7 @@ pub async fn device_telemetry(
     let wake_reason = body
         .wake_reason
         .as_deref()
-        .filter(|r| matches!(*r, "timer" | "key" | "usb" | "boot"));
+        .filter(|r| matches!(*r, "timer" | "key" | "usb" | "boot" | "checkin"));
     let _ = state.db.record_power_details(
         &frame.id,
         body.usb_power,
