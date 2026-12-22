@@ -3822,6 +3822,25 @@ impl Database {
         Ok(notes)
     }
 
+    /// May this person be told about `actor_id`'s reply on this note? Same rule as the app:
+    /// frame members see everything; a friend must still have access to the frame and be
+    /// allowed to see both the note and the person replying.
+    pub fn can_hear_note_reply(&self, note: &FrameNoteRow, actor_id: &str, user_id: &str) -> bool {
+        let Ok(Some(user)) = self.get_user(user_id) else { return false };
+        if !user.is_active {
+            return false;
+        }
+        if matches!(self.get_membership_role(&note.frame_id, user_id), Ok(Some(_))) {
+            return true;
+        }
+        if !user.social_enabled || !self.is_friend_of_frame_editor(&note.frame_id, user_id).unwrap_or(false) {
+            return false;
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::note_author_visible_conn(&conn, &note.frame_id, &note.author_user_id, user_id)
+            && Self::note_author_visible_conn(&conn, &note.frame_id, actor_id, user_id)
+    }
+
     pub fn note_visible_to_friend(&self, note: &FrameNoteRow, viewer_id: &str) -> bool {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Self::note_author_visible_conn(&conn, &note.frame_id, &note.author_user_id, viewer_id)

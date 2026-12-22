@@ -2391,6 +2391,96 @@ pub async fn run_self_tests() -> Result<(), String> {
         assert_eq!(card["note_count"], 2, "{card}");
     }
 
+    // 25b. Notes and replies notify the right people, and never across circles.
+    {
+        crate::push::test_sink_enable();
+        let near = state.db.create_circle("Near")?;
+        let far = state.db.create_circle("Far")?;
+        let mk = |n: &str| state.db.create_invited_user(&format!("{n}25b@example.com"), n, "user");
+        let (host, ann, bob, zed) = (mk("Host")?, mk("Ann")?, mk("Bob")?, mk("Zed")?);
+        state.db.set_user_circles(&host.id, &[near.id.clone(), far.id.clone()])?;
+        state.db.set_user_circles(&ann.id, &[near.id.clone()])?;
+        state.db.set_user_circles(&bob.id, &[near.id.clone()])?;
+        state.db.set_user_circles(&zed.id, &[far.id.clone()])?;
+        for u in [&ann, &bob, &zed] {
+            state.db.create_friend_request(&u.id, "host25b@example.com")?;
+        }
+        for inc in state.db.list_friendships_for_user(&host.id)?.incoming {
+            state.db.respond_friend_request(&inc.friendship_id, &host.id, "accept")?;
+        }
+        let f = state.db.create_frame("Note Bench", "", "landscape", 24, true, false, "spectra6_73", false)?;
+        state.db.grant_frame_owner(&f.id, &host.id, "test")?;
+        for u in [&host, &ann, &bob, &zed] {
+            state.db.upsert_push_subscription(&u.id, &format!("https://fcm.googleapis.com/fcm/send/n-{}", u.id), "k", "a")?;
+        }
+        // Posts, then returns (user, title, payload) for everything pushed, sorted by user.
+        let post = |uid: &str, uri: String, text: &str| {
+            let app = app.clone();
+            let cookie = format!("{}={}", auth::SESSION_COOKIE, auth::create_session_cookie(&cfg, uid));
+            let body = json!({ "body": text, "show_on_screen": false }).to_string();
+            async move {
+                let _ = crate::push::test_sink_take();
+                let (st, _, b) = send(
+                    &app,
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header(header::COOKIE, cookie)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await;
+                assert_eq!(st, StatusCode::CREATED, "{}", String::from_utf8_lossy(&b));
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                let got: std::collections::BTreeMap<String, Value> = crate::push::test_sink_take()
+                    .into_iter()
+                    .map(|(u, p)| (u, serde_json::from_str(&p).unwrap()))
+                    .collect();
+                (serde_json::from_slice::<Value>(&b).unwrap(), got)
+            }
+        };
+        let notes_uri = format!("/api/frames/{}/notes", f.id);
+
+        // The owner's own note pings nobody.
+        let (v, got) = post(&host.id, notes_uri.clone(), "Hello all").await;
+        assert!(got.is_empty(), "{got:?}");
+        let replies = format!("/api/notes/{}/comments", v["note"]["id"].as_str().unwrap());
+        let tag = format!("note-{}", v["note"]["id"].as_str().unwrap());
+
+        // A friend's note pings the owner only, with the text and a link to the notes.
+        let (_, got) = post(&ann.id, notes_uri.clone(), "Nice frame").await;
+        assert_eq!(got.keys().collect::<Vec<_>>(), [&host.id], "{got:?}");
+        assert_eq!(got[&host.id]["title"], "Ann left a note on Note Bench");
+        assert_eq!(got[&host.id]["body"], "Nice frame");
+        assert_eq!(got[&host.id]["url"], format!("/?frame={}&notes=1", f.id));
+
+        // Replies ping the author, then earlier repliers too; never the replier.
+        let (_, got) = post(&ann.id, replies.clone(), "one").await;
+        assert_eq!(got.keys().collect::<Vec<_>>(), [&host.id], "{got:?}");
+        assert_eq!(got[&host.id]["title"], "Ann replied to your note");
+        assert_eq!(got[&host.id]["tag"], tag.as_str());
+        let (_, got) = post(&bob.id, replies.clone(), "two").await;
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[&ann.id]["title"], "Bob also replied on Note Bench");
+        assert_eq!(got[&ann.id]["tag"], tag.as_str());
+
+        // Someone from another circle replies: only the owner hears it.
+        let (_, got) = post(&zed.id, replies.clone(), "three").await;
+        assert_eq!(got.keys().collect::<Vec<_>>(), [&host.id], "cross-circle reply leaked: {got:?}");
+        // ...and that person isn't told about replies they can't see.
+        let (_, got) = post(&ann.id, replies.clone(), "four").await;
+        assert!(got.contains_key(&host.id) && got.contains_key(&bob.id) && !got.contains_key(&zed.id), "{got:?}");
+
+        // Once friends lose access to the frame's notes, they stop hearing about them.
+        {
+            let conn = rusqlite::Connection::open(&cfg.db_path).map_err(|e| e.to_string())?;
+            conn.execute("UPDATE frames SET allow_friend_notes = 0 WHERE id = ?1", rusqlite::params![f.id]).map_err(|e| e.to_string())?;
+        }
+        let (_, got) = post(&host.id, replies.clone(), "five").await;
+        assert!(got.is_empty(), "{got:?}");
+    }
+
     // 26. Battery health: power details stored, health in the fleet API, alerts by phone.
     {
         crate::push::test_sink_enable();
