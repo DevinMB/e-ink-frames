@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Privacy &amp; Security — FrameHub</title>
   <link rel="icon" type="image/svg+xml" href="/static/icons/icon.svg?v=22" />
+  <script src="/static/theme.js?v=1"></script>
   <style>
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -25,6 +26,13 @@
     .glance li:first-child { border-top: 0; }
     .glance strong { display: block; font-size: 15px; }
     .glance span { color: #374151; font-size: 15px; }
+    :root[data-theme="dark"] { color-scheme: dark; }
+    :root[data-theme="dark"] body { color: #eceef1; background: #0f1114; }
+    :root[data-theme="dark"] .muted { color: #a1a7b1; }
+    :root[data-theme="dark"] a { color: #8fb3ff; }
+    :root[data-theme="dark"] .glance { background: #181b20; border-color: #2a2f37; }
+    :root[data-theme="dark"] .glance li { border-top-color: #2a2f37; }
+    :root[data-theme="dark"] .glance span { color: #c3c8d0; }
   </style>
 </head>
 <body>

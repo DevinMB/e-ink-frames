@@ -4749,6 +4749,12 @@ async function refreshObservabilityMetrics(silent = false) {
   }
 }
 
+// Chart colors come from the stylesheet, so they follow light / dark mode.
+function themeColor(name, fallback) {
+  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return v || fallback;
+}
+
 function createSvgEl(tag, attrs = {}) {
   const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -4777,8 +4783,8 @@ function renderTrafficChart(buckets) {
   for (let i = 0; i <= 2; i++) {
     const val = Math.round((maxVal * (2 - i)) / 2);
     const y = padT + (plotH * i) / 2;
-    svg.appendChild(createSvgEl("line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "#e6e8ec", "stroke-dasharray": i === 2 ? "" : "3,3" }));
-    const lbl = createSvgEl("text", { x: padL - 6, y: y + 3.5, "text-anchor": "end", fill: "#6b7280", "font-size": "9.5" });
+    svg.appendChild(createSvgEl("line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: themeColor("--border", "#e6e8ec"), "stroke-dasharray": i === 2 ? "" : "3,3" }));
+    const lbl = createSvgEl("text", { x: padL - 6, y: y + 3.5, "text-anchor": "end", fill: themeColor("--ink-muted", "#6b7280"), "font-size": "9.5" });
     lbl.textContent = String(val);
     svg.appendChild(lbl);
   }
@@ -4801,7 +4807,7 @@ function renderTrafficChart(buckets) {
         width: barW.toFixed(1),
         height: Math.max(1.5, reqH).toFixed(1),
         rx: 2,
-        fill: "#111827",
+        fill: themeColor("--ink", "#111827"),
         opacity: "0.86",
       });
       const t = createSvgEl("title");
@@ -4816,7 +4822,7 @@ function renderTrafficChart(buckets) {
         width: barW.toFixed(1),
         height: Math.max(2, errH).toFixed(1),
         rx: 2,
-        fill: "#dc2626",
+        fill: themeColor("--chart-red", "#dc2626"),
       });
       svg.appendChild(erect);
     }
@@ -4825,7 +4831,7 @@ function renderTrafficChart(buckets) {
         x: (x + barW / 2).toFixed(1),
         y: H - 6,
         "text-anchor": i === 0 ? "start" : i === n - 1 ? "end" : "middle",
-        fill: "#6b7280",
+        fill: themeColor("--ink-muted", "#6b7280"),
         "font-size": "9.5",
       });
       xl.textContent = b.label;
@@ -4855,8 +4861,8 @@ function renderActivityChart(days) {
   for (let i = 0; i <= 2; i++) {
     const val = Math.round((maxVal * (2 - i)) / 2);
     const y = padT + (plotH * i) / 2;
-    svg.appendChild(createSvgEl("line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "#e6e8ec", "stroke-dasharray": i === 2 ? "" : "3,3" }));
-    const lbl = createSvgEl("text", { x: padL - 6, y: y + 3.5, "text-anchor": "end", fill: "#6b7280", "font-size": "9.5" });
+    svg.appendChild(createSvgEl("line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: themeColor("--border", "#e6e8ec"), "stroke-dasharray": i === 2 ? "" : "3,3" }));
+    const lbl = createSvgEl("text", { x: padL - 6, y: y + 3.5, "text-anchor": "end", fill: themeColor("--ink-muted", "#6b7280"), "font-size": "9.5" });
     lbl.textContent = String(val);
     svg.appendChild(lbl);
   }
@@ -4868,9 +4874,9 @@ function renderActivityChart(days) {
   list.forEach((d, i) => {
     const gx = padL + i * groupW + (groupW - barW * 3 - 4) / 2;
     const series = [
-      { v: d.photos_uploaded || 0, c: "#a8762d", name: "Photos" },
-      { v: d.notes_posted || 0, c: "#2c58a6", name: "Notes" },
-      { v: d.device_pings || 0, c: "#15803d", name: "Device syncs" },
+      { v: d.photos_uploaded || 0, c: themeColor("--brass", "#a8762d"), name: "Photos" },
+      { v: d.notes_posted || 0, c: themeColor("--chart-blue", "#2c58a6"), name: "Notes" },
+      { v: d.device_pings || 0, c: themeColor("--ok", "#15803d"), name: "Device syncs" },
     ];
     series.forEach((s, si) => {
       const h = (s.v / maxVal) * plotH;
@@ -4891,7 +4897,7 @@ function renderActivityChart(days) {
       x: (padL + i * groupW + groupW / 2).toFixed(1),
       y: H - 6,
       "text-anchor": "middle",
-      fill: "#6b7280",
+      fill: themeColor("--ink-muted", "#6b7280"),
       "font-size": "9.5",
     });
     xl.textContent = d.date.slice(5);
@@ -4905,7 +4911,7 @@ function createBatterySparkline(samples) {
   const pts = (samples || []).map((s) => s.battery_pct).filter((v) => v != null);
   const svg = createSvgEl("svg", { viewBox: "0 0 72 22", class: "obs-spark" });
   if (pts.length < 2) {
-    svg.appendChild(createSvgEl("line", { x1: 2, y1: 11, x2: 70, y2: 11, stroke: "#d1d5db", "stroke-dasharray": "2,2" }));
+    svg.appendChild(createSvgEl("line", { x1: 2, y1: 11, x2: 70, y2: 11, stroke: themeColor("--border-strong", "#d1d5db"), "stroke-dasharray": "2,2" }));
     return svg;
   }
   const coords = pts.map((val, i) => {
@@ -5007,7 +5013,9 @@ function renderAdoptionKpis(e) {
   }
 }
 
+let lastObsData = null;
 function renderObservabilityDashboard(data) {
+  lastObsData = data;
   const live = data.live || {};
   const db = data.db || {};
   const ver = data.version || {};
@@ -6757,6 +6765,21 @@ function bindEvents() {
   $("#homeDismissTourBtn")?.addEventListener("click", () => markTourCompleted(true));
   $("#frameDismissTourBtn")?.addEventListener("click", () => markTourCompleted(true));
   $("#replayTourSidebarBtn")?.addEventListener("click", () => openGuidedTour(0));
+  const themeBtn = $("#themeToggleBtn");
+  const THEME_NAMES = { auto: "Auto", light: "Light", dark: "Dark" };
+  const syncThemeBtn = () => {
+    if (themeBtn && window.FrameHubTheme) themeBtn.textContent = `Theme: ${THEME_NAMES[window.FrameHubTheme.choice()]}`;
+  };
+  syncThemeBtn();
+  themeBtn?.addEventListener("click", () => {
+    if (!window.FrameHubTheme) return;
+    const next = { auto: "light", light: "dark", dark: "auto" }[window.FrameHubTheme.choice()];
+    window.FrameHubTheme.set(next);
+  });
+  document.addEventListener("framehub:theme", () => {
+    syncThemeBtn();
+    if (lastObsData) renderObservabilityDashboard(lastObsData);
+  });
   $("#replayTourSettingsBtn")?.addEventListener("click", () => {
     closeModal("settingsDrawer");
     openGuidedTour(0);
