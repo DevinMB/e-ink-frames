@@ -1149,6 +1149,62 @@ fn notify_pending_friend_photo(state: &Arc<AppState>, frame: &FrameRow, sender_i
     });
 }
 
+fn note_notice(frame: &FrameRow, note_id: &str, title: String, body: &str) -> crate::push::Notice {
+    crate::push::Notice {
+        title,
+        body: body.trim().to_string(),
+        url: format!("/?frame={}&notes=1", urlencoding::encode(&frame.id)),
+        // One tag per conversation: a newer reply replaces the older notification.
+        tag: format!("note-{note_id}"),
+    }
+}
+
+/// Tells a frame's owners and editors (not the author) about a new note.
+fn notify_new_note(state: &Arc<AppState>, frame: &FrameRow, note: &crate::db::FrameNoteRow) {
+    let to: Vec<String> = state
+        .db
+        .frame_approver_ids(&frame.id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| id != &note.author_user_id)
+        .collect();
+    if to.is_empty() {
+        return;
+    }
+    let notice = note_notice(frame, &note.id, format!("{} left a note on {}", note.author_name, frame.name), &note.body);
+    let st = state.clone();
+    tokio::spawn(async move { crate::push::notify_users(&st.db, &st.cfg, &to, &notice).await });
+}
+
+/// Tells the note's author and earlier repliers (not the person replying) about a reply.
+/// `note` holds the comments from before this reply.
+fn notify_note_reply(
+    state: &Arc<AppState>,
+    frame: &FrameRow,
+    note: &crate::db::FrameNoteRow,
+    actor_id: &str,
+    actor_name: &str,
+    reply: &str,
+) {
+    let mut to: Vec<String> = Vec::new();
+    for id in std::iter::once(&note.author_user_id).chain(note.comments.iter().map(|c| &c.author_user_id)) {
+        if id != actor_id && !to.contains(id) && state.db.can_hear_note_reply(note, actor_id, id) {
+            to.push(id.clone());
+        }
+    }
+    if to.is_empty() {
+        return;
+    }
+    let (author, others): (Vec<String>, Vec<String>) = to.into_iter().partition(|id| id == &note.author_user_id);
+    let mine = note_notice(frame, &note.id, format!("{actor_name} replied to your note"), reply);
+    let also = note_notice(frame, &note.id, format!("{actor_name} also replied on {}", frame.name), reply);
+    let st = state.clone();
+    tokio::spawn(async move {
+        crate::push::notify_users(&st.db, &st.cfg, &author, &mine).await;
+        crate::push::notify_users(&st.db, &st.cfg, &others, &also).await;
+    });
+}
+
 // ---------- Protected Media ----------
 
 pub async fn serve_media(
@@ -2816,6 +2872,7 @@ pub async fn api_create_frame_note(
         }
     }
 
+    notify_new_note(&state, &frame, &note);
     Ok((StatusCode::CREATED, Json(json!({ "note": note }))))
 }
 
@@ -2892,6 +2949,9 @@ pub async fn api_add_note_comment(
         .db
         .add_note_comment(&note_id, &user.id, &author_name, &body.body)
         .map_err(db_err)?;
+    if let Ok(Some(frame)) = state.db.get_frame(&note.frame_id) {
+        notify_note_reply(&state, &frame, &note, &user.id, &author_name, &body.body);
+    }
     Ok((StatusCode::CREATED, Json(json!({ "comment": comment }))))
 }
 

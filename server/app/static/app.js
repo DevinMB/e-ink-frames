@@ -349,7 +349,8 @@ function registerPwaServiceWorker() {
   }
 }
 
-// "/?frame=<id>&review=1" (from a notification) opens that frame at its photos-to-approve list.
+// "/?frame=<id>&review=1" (from a notification) opens that frame at its photos-to-approve list;
+// "&notes=1" opens its notes instead, including on a friend's frame.
 async function openDeepLink(href, cleanUrl) {
   let u;
   try {
@@ -382,8 +383,16 @@ async function openDeepLink(href, cleanUrl) {
       state.frames = d.frames || [];
     } catch (_) {}
   }
-  if (!state.frames.some((f) => f.id === frameId)) return;
+  const wantsNotes = u.searchParams.get("notes") === "1";
+  if (!state.frames.some((f) => f.id === frameId)) {
+    if (wantsNotes) await openFriendNotes(frameId);
+    return;
+  }
   await openFrameView(frameId);
+  if (wantsNotes) {
+    await openNotesDrawer();
+    return;
+  }
   if (u.searchParams.get("review") === "1") {
     const sec = $("#pendingDropsSection");
     if (sec && !sec.classList.contains("hidden")) sec.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -558,11 +567,11 @@ function renderNotifyUi() {
   if (!show) return;
   if (s === "needs-install") {
     $("#homeNotifyTitle").textContent = "Add FrameHub to your Home Screen";
-    $("#homeNotifyCopy").textContent = "Then you'll get a notification when a friend's photo is waiting for your OK.";
+    $("#homeNotifyCopy").textContent = "Then you'll hear about photos waiting for your OK, and new notes and replies.";
     $("#homeNotifyOnBtn").textContent = "Show me how";
   } else {
-    $("#homeNotifyTitle").textContent = "Know when a friend sends a photo";
-    $("#homeNotifyCopy").textContent = "Get a notification on this device when a photo is waiting for your OK.";
+    $("#homeNotifyTitle").textContent = "Know when friends send something";
+    $("#homeNotifyCopy").textContent = "Get a notification on this device for photos waiting for your OK, and new notes and replies.";
     $("#homeNotifyOnBtn").textContent = "Turn on";
   }
   $("#homeInstallBtn").classList.toggle("hidden", !(s === "off" && pushUi.deferredInstall));
@@ -581,6 +590,16 @@ async function clearPendingNotifications(frameId) {
     const reg = await navigator.serviceWorker.ready;
     const list = await reg.getNotifications({ tag: `pending-${frameId}` });
     list.forEach((n) => n.close());
+  } catch (_) {}
+}
+
+// Reading a frame's notes clears their notifications from this device's tray.
+async function clearNoteNotifications(notes) {
+  if (!pushSupported() || !notes.length) return;
+  try {
+    const tags = new Set(notes.map((n) => `note-${n.id}`));
+    const reg = await navigator.serviceWorker.ready;
+    (await reg.getNotifications()).forEach((n) => tags.has(n.tag) && n.close());
   } catch (_) {}
 }
 
@@ -4143,6 +4162,19 @@ async function refreshActiveNotesBadge(frameId) {
   }
 }
 
+// Opens notes on a friend's frame from a notification link.
+async function openFriendNotes(frameId) {
+  const find = () => (state.friendsData?.accepted || []).flatMap((p) => p.frames || []).find((f) => f.id === frameId);
+  if (!find()) {
+    try {
+      state.friendsData = await api("/api/friends");
+    } catch (_) {}
+  }
+  const f = find();
+  if (f) await openNotesDrawer(f.id, f.name);
+  else toast("That frame's notes aren't available anymore");
+}
+
 async function openNotesDrawer(frameId = null, frameName = null) {
   const f = frameId ? { id: frameId, name: frameName || "Friend's Frame" } : activeFrame();
   if (!f) return;
@@ -4162,6 +4194,7 @@ async function refreshNotesDrawer() {
     const res = await api(`/api/frames/${state.notesTargetFrameId}/notes`);
     state.notes = res.notes || [];
     renderNotesList();
+    clearNoteNotifications(state.notes);
     if (state.notesTargetFrameId === state.activeFrameId) {
       const badge = $("#notesCountBadge");
       badge.textContent = String(state.notes.length);
