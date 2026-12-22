@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>FrameHub — E-Ink Photo Frame Studio</title>
   <meta name="theme-color" content="#111827" />
+  <script src="/static/theme.js?v=1"></script>
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="FrameHub" />
@@ -15,7 +16,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=64" />
+  <link rel="stylesheet" href="/static/styles.css?v=65" />
   <script type="module" src="/static/vendor/esp-web-tools-10.5.2/install-button.js"></script>
 </head>
 <body>
@@ -79,6 +80,7 @@
         <div class="sidebar-footer-links">
           <button class="btn-ghost sidebar-util-btn" id="replayTourSidebarBtn" type="button">App Guide</button>
           <a class="btn-ghost sidebar-util-btn" id="privacySidebarLink" href="/privacy">Privacy</a>
+          <button class="btn-ghost sidebar-util-btn" id="themeToggleBtn" type="button" title="Light, dark, or match this device">Theme: Auto</button>
           <button class="btn-ghost sidebar-util-btn hidden" id="notifyToggleBtn" type="button">Notifications</button>
           <button class="btn-ghost sidebar-util-btn hidden" id="logoutBtn" type="button">Sign out</button>
         </div>
@@ -1465,6 +1467,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=64"></script>
+  <script src="/static/app.js?v=65"></script>
 </body>
 </html>
