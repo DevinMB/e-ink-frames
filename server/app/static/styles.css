@@ -2346,6 +2346,22 @@ html, body {
   background: var(--bg-rail);
   padding: 7px 10px;
   border-radius: 9px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.comment-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.comment-time {
+  flex: none;
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
 }
 
 .comment-item strong {

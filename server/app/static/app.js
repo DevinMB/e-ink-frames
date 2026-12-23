@@ -4205,6 +4205,15 @@ async function refreshNotesDrawer() {
   }
 }
 
+// "Dec 22, 4:47 PM", with the year once it isn't this year.
+function fmtNoteTime(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const opts = { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" };
+  if (d.getFullYear() !== new Date().getFullYear()) opts.year = "numeric";
+  return d.toLocaleString(undefined, opts);
+}
+
 function renderNotesList() {
   const wrap = $("#notesList");
   wrap.innerHTML = "";
@@ -4216,12 +4225,7 @@ function renderNotesList() {
   for (const note of state.notes) {
     const card = document.createElement("article");
     card.className = "note-card";
-    const dt = new Date(note.created_at).toLocaleDateString(undefined, {
-      month: "short",
-      day: "numeric",
-      hour: "numeric",
-      minute: "2-digit",
-    });
+    const dt = fmtNoteTime(note.created_at);
     const canDel = isAdminUser() || note.author_user_id === myId || (state.notesTargetFrameId === state.activeFrameId && canEditActiveFrame());
     card.innerHTML = `
       <div class="note-card-head">
@@ -4273,7 +4277,14 @@ function renderNotesList() {
       strong.textContent = c.author_name;
       const span = document.createElement("span");
       span.textContent = c.body;
-      item.append(strong, span);
+      const text = document.createElement("div");
+      text.className = "comment-text";
+      text.append(strong, span);
+      const time = document.createElement("time");
+      time.className = "comment-time";
+      time.dateTime = c.created_at;
+      time.textContent = fmtNoteTime(c.created_at);
+      item.append(text, time);
       thread.appendChild(item);
     }
 
