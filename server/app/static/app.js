@@ -4175,15 +4175,22 @@ async function openFriendNotes(frameId) {
   else toast("That frame's notes aren't available anymore");
 }
 
+// "your frame", "Alex's frame", or "this frame" when it's shared or we don't know whose it is.
+function whoseFrame(frameId) {
+  const mine = state.frames.find((f) => f.id === frameId);
+  if (mine) return mine.user_role === "owner" || mine.user_role === "editor" ? "your frame" : "this frame";
+  const owners = (state.friendsData?.accepted || []).filter((p) => (p.frames || []).some((f) => f.id === frameId));
+  const first = owners.length === 1 ? (owners[0].name || "").trim().split(" ")[0] : "";
+  return first ? `${first}'s frame` : "this frame";
+}
+
 async function openNotesDrawer(frameId = null, frameName = null) {
   const f = frameId ? { id: frameId, name: frameName || "Friend's Frame" } : activeFrame();
   if (!f) return;
   state.notesTargetFrameId = f.id;
   state.notesTargetFrameName = f.name;
   $("#notesDrawerTitle").textContent = `Board Notes · ${f.name}`;
-  $("#notesDrawerSub").textContent = frameId
-    ? "Post a note to your friend's e-ink screen or reply in the comment thread."
-    : "Pin a caption bar note onto the e-ink display or chat with friends in-app.";
+  $("#notesDrawerSub").textContent = `Leave a note on ${whoseFrame(f.id)}, or reply to one below.`;
   $("#notesDrawer").classList.remove("hidden");
   await refreshNotesDrawer();
 }
