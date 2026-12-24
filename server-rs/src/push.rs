@@ -15,7 +15,7 @@ use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::{PublicKey, SecretKey};
 use rand::RngCore;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 
 const VAPID_SETTING: &str = "push_vapid_private";
@@ -202,17 +202,7 @@ pub async fn notify_users(db: &Database, cfg: &AppConfig, user_ids: &[String], n
             ) else {
                 continue;
             };
-            let res = client
-                .post(&sub.endpoint)
-                .header("Authorization", auth)
-                .header("Content-Encoding", "aes128gcm")
-                .header("Content-Type", "application/octet-stream")
-                .header("TTL", "86400")
-                .header("Urgency", "normal")
-                .header("Topic", topic_for(&n.tag))
-                .body(body)
-                .send()
-                .await;
+            let res = deliver(&client, &sub.endpoint, &auth, &body, &topic_for(&n.tag)).await;
             match res {
                 Ok(r) if r.status().is_success() => db.count_today("push_sent"),
                 Ok(r) if r.status().as_u16() == 404 || r.status().as_u16() == 410 => {
@@ -221,9 +211,10 @@ pub async fn notify_users(db: &Database, cfg: &AppConfig, user_ids: &[String], n
                     let _ = db.delete_push_subscription(&sub.endpoint);
                 }
                 Ok(r) => {
-                    tracing::warn!("push: service answered {}", r.status());
+                    let code = r.status().as_u16();
+                    let why = format!("Notification refused by {} ({code}{})", service_name(&sub.endpoint), refusal_reason(r).await);
+                    tracing::warn!("push: {why}");
                     db.count_today("push_failed");
-                    let why = format!("Notification refused by {} ({})", service_name(&sub.endpoint), r.status().as_u16());
                     db.ops_add("push", "", &why);
                 }
                 Err(e) => {
@@ -236,6 +227,52 @@ pub async fn notify_users(db: &Database, cfg: &AppConfig, user_ids: &[String], n
             }
         }
     }
+}
+
+/// Posts one encrypted message. Services differ in how strictly they check the optional
+/// headers, and those are never worth losing a notification over: a 400 gets one plain retry.
+async fn deliver(
+    client: &reqwest::Client,
+    endpoint: &str,
+    auth: &str,
+    body: &[u8],
+    topic: &str,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let plain = || {
+        client
+            .post(endpoint)
+            .header("Authorization", auth)
+            .header("Content-Encoding", "aes128gcm")
+            .header("Content-Type", "application/octet-stream")
+            .header("TTL", "86400")
+            .body(body.to_vec())
+    };
+    let first = plain().header("Urgency", "normal").header("Topic", topic).send().await?;
+    if first.status().as_u16() != 400 {
+        return Ok(first);
+    }
+    tracing::warn!("push: {} answered 400{}; retrying plain", service_name(endpoint), refusal_reason(first).await);
+    plain().send().await
+}
+
+/// The short code some services give for a refusal (Apple: `{"reason":"BadWebPushTopic"}`),
+/// as ": BadWebPushTopic", or nothing. Only a plain word is kept, since it ends up in the log.
+async fn refusal_reason(mut r: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = r.chunk().await {
+        body.extend_from_slice(&chunk);
+        if body.len() > 4096 {
+            return String::new();
+        }
+    }
+    reason_word(&body).map(|w| format!(": {w}")).unwrap_or_default()
+}
+
+fn reason_word(body: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let word = v.get("reason")?.as_str()?;
+    let plain = !word.is_empty() && word.len() <= 40 && word.chars().all(|c| c.is_ascii_alphanumeric());
+    plain.then(|| word.to_string())
 }
 
 /// Who runs the push service, in words.
@@ -264,14 +301,10 @@ fn push_subject(cfg: &AppConfig) -> String {
 }
 
 /// The Topic header lets the push service drop an older undelivered message for the same
-/// thing (max 32 URL-safe chars).
+/// thing. It must be at most 32 URL-safe base64 characters; a hash is always exactly that,
+/// and unlike a shortened tag it never mixes up two different things.
 fn topic_for(tag: &str) -> String {
-    let t: String = tag
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(32)
-        .collect();
-    if t.is_empty() { "framehub".into() } else { t }
+    B64.encode(&Sha256::digest(tag.as_bytes())[..24])
 }
 
 #[cfg(test)]
@@ -329,6 +362,61 @@ mod tests {
         assert_eq!(claims["aud"], "https://fcm.googleapis.com");
         let sig = Signature::from_slice(&B64.decode(sig).unwrap()).unwrap();
         VerifyingKey::from(sk.public_key()).verify(input.as_bytes(), &sig).unwrap();
+    }
+
+    #[test]
+    fn topics_are_valid_base64_and_distinct() {
+        let long = "battery-odd-0b8f7c1e-1111-4222-8333-94445555666";
+        for tag in ["framehub-test", "", "note-1", long] {
+            let t = topic_for(tag);
+            assert_eq!(t.len(), 32);
+            assert_eq!(B64.decode(&t).unwrap().len(), 24);
+        }
+        assert_eq!(topic_for("note-1"), topic_for("note-1"));
+        assert_ne!(topic_for(&format!("{long}7")), topic_for(&format!("{long}8")));
+    }
+
+    #[test]
+    fn refusal_reasons_keep_only_a_plain_word() {
+        assert_eq!(reason_word(br#"{"reason":"BadWebPushTopic"}"#).as_deref(), Some("BadWebPushTopic"));
+        assert_eq!(reason_word(br#"{"reason":"see https://x/secret"}"#), None);
+        assert_eq!(reason_word(b"<html>nope</html>"), None);
+    }
+
+    /// A service that rejects the optional headers still gets the message, on one retry;
+    /// one that rejects everything is asked exactly twice.
+    #[tokio::test]
+    async fn a_400_is_retried_once_without_optional_headers() {
+        use axum::{http::{HeaderMap, StatusCode}, routing::post, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        let app = Router::new()
+            .route("/strict", post(|h: HeaderMap, b: axum::body::Bytes| async move {
+                HITS.fetch_add(1, Ordering::SeqCst);
+                let extra = h.contains_key("topic") || h.contains_key("urgency");
+                if extra || h.get("ttl").is_none() || &b[..] != b"hello" {
+                    (StatusCode::BAD_REQUEST, r#"{"reason":"BadWebPushTopic"}"#)
+                } else {
+                    (StatusCode::CREATED, "")
+                }
+            }))
+            .route("/never", post(|| async {
+                HITS.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::BAD_REQUEST, r#"{"reason":"BadWebPushToken"}"#)
+            }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let c = reqwest::Client::new();
+
+        let r = deliver(&c, &format!("{base}/strict"), "a", b"hello", &topic_for("x")).await.unwrap();
+        assert_eq!(r.status().as_u16(), 201);
+        assert_eq!(HITS.swap(0, Ordering::SeqCst), 2);
+
+        let r = deliver(&c, &format!("{base}/never"), "a", b"hello", &topic_for("x")).await.unwrap();
+        assert_eq!(r.status().as_u16(), 400);
+        assert_eq!(refusal_reason(r).await, ": BadWebPushToken");
+        assert_eq!(HITS.load(Ordering::SeqCst), 2);
     }
 
     #[test]
