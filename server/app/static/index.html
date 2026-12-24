@@ -16,7 +16,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=69" />
+  <link rel="stylesheet" href="/static/styles.css?v=70" />
   <script type="module" src="/static/vendor/esp-web-tools-10.5.2/install-button.js"></script>
 </head>
 <body>
@@ -1168,8 +1168,8 @@
         <section id="adminTabMetrics" class="admin-panel hidden">
           <div class="obs-toolbar">
             <div class="obs-status-strip">
-              <span class="obs-live-dot" aria-hidden="true"></span>
-              <strong id="obsRuntimeSummary">System healthy</strong>
+              <span class="obs-live-dot" id="obsHealthDot" aria-hidden="true"></span>
+              <strong id="obsRuntimeSummary">Checking…</strong>
               <span class="obs-meta-pill" id="obsUptimePill">Up —</span>
               <span class="obs-meta-pill" id="obsMemPill">Memory —</span>
               <span class="obs-meta-pill" id="obsCommitPill">Version —</span>
@@ -1182,6 +1182,7 @@
               <button class="btn-secondary btn-sm" id="obsRefreshBtn" type="button">Refresh</button>
             </div>
           </div>
+          <div class="obs-checks hidden" id="obsChecks" role="status"></div>
           <p class="obs-since" id="obsSinceNote">Counts below start over whenever the server restarts.</p>
 
           <div class="obs-golden-grid" id="obsGoldenKpis"></div>
@@ -1258,6 +1259,26 @@
                 </div>
               </div>
               <div class="obs-event-feed" id="obsEventFeed"></div>
+            </div>
+          </div>
+          <div class="obs-charts-grid">
+            <div class="obs-card">
+              <div class="obs-card-head">
+                <div>
+                  <h3>Admin changes</h3>
+                  <p class="obs-card-sub">Who changed people, circles, frames and invites. Kept 180 days.</p>
+                </div>
+              </div>
+              <div class="obs-log" id="obsAdminLog"></div>
+            </div>
+            <div class="obs-card">
+              <div class="obs-card-head">
+                <div>
+                  <h3>Server history</h3>
+                  <p class="obs-card-sub">Errors, restarts and undelivered notifications. Kept 30 days.</p>
+                </div>
+              </div>
+              <div class="obs-log" id="obsServerLog"></div>
             </div>
           </div>
           <div class="obs-card obs-errors-card">
@@ -1471,6 +1492,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=69"></script>
+  <script src="/static/app.js?v=70"></script>
 </body>
 </html>

@@ -55,6 +55,9 @@ async fn main() {
     let cfg = AppConfig::from_env();
     let state = AppState::new(cfg).expect("Failed to initialize FrameHub state");
 
+    let build = state.cfg.app_commit.chars().take(7).collect::<String>();
+    state.db.ops_add("start", "", &format!("Server started (version {build})"));
+
     // Upgrade photos rendered by an older image pipeline in the background, so the
     // server is serving immediately and frames pick up new renders on their next sync.
     {
@@ -75,6 +78,7 @@ async fn main() {
             loop {
                 tick.tick().await;
                 framehub::routes::check_silent_frames(&st).await;
+                st.db.ops_prune();
             }
         });
     }

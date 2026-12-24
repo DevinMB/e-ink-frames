@@ -187,6 +187,7 @@ function toast(msg) {
 function fmtBytes(n) {
   if (!n) return "0 KB";
   if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1)} GB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
@@ -5080,6 +5081,58 @@ function renderAdoptionKpis(e) {
   }
 }
 
+// The line at the top of Health: green when all is well, otherwise what needs a look.
+function renderHealthChecks(ops) {
+  const checks = ops?.checks || [];
+  const bad = checks.some((c) => c.level === "bad");
+  $("#obsRuntimeSummary").textContent = !checks.length
+    ? "Everything looks good"
+    : `${checks.length} thing${checks.length === 1 ? " needs" : "s need"} a look`;
+  $("#obsHealthDot").className = `obs-live-dot${bad ? " bad" : checks.length ? " warn" : ""}`;
+  const box = $("#obsChecks");
+  box.textContent = "";
+  box.classList.toggle("hidden", !checks.length);
+  for (const c of checks) {
+    const row = document.createElement("div");
+    row.className = "obs-check";
+    const dot = Object.assign(document.createElement("span"), { className: `obs-live-dot ${c.level}` });
+    dot.setAttribute("aria-hidden", "true");
+    const txt = document.createElement("div");
+    txt.className = "obs-check-text";
+    txt.append(
+      Object.assign(document.createElement("strong"), { textContent: c.title }),
+      Object.assign(document.createElement("span"), { textContent: c.detail }),
+    );
+    row.append(dot, txt);
+    if (c.tab && ADMIN_TABS.includes(c.tab)) {
+      row.appendChild(makeBtn("See frames", "link-btn", () => {
+        fleetUi.filter = "attention";
+        setAdminTab(c.tab);
+        renderAdminFleet(state.adminData?.frames || []);
+      }));
+    }
+    box.appendChild(row);
+  }
+}
+
+function renderOpsLog(box, rows, emptyText) {
+  if (!box) return;
+  box.textContent = "";
+  if (!rows?.length) {
+    box.appendChild(Object.assign(document.createElement("p"), { className: "obs-errors-empty", textContent: emptyText }));
+    return;
+  }
+  for (const r of rows) {
+    const row = document.createElement("div");
+    row.className = `obs-log-row ${r.kind}`;
+    row.append(
+      Object.assign(document.createElement("span"), { className: "obs-log-what", textContent: r.n > 1 ? `${r.what} · ${r.n} times` : r.what }),
+      Object.assign(document.createElement("span"), { className: "obs-log-meta", textContent: [r.actor, fmtNoteTime(r.at)].filter(Boolean).join(" · ") }),
+    );
+    box.appendChild(row);
+  }
+}
+
 let lastObsData = null;
 function renderObservabilityDashboard(data) {
   lastObsData = data;
@@ -5087,11 +5140,13 @@ function renderObservabilityDashboard(data) {
   const db = data.db || {};
   const ver = data.version || {};
 
-  $("#obsRuntimeSummary").textContent = "Server is running normally";
+  renderHealthChecks(data.ops);
+  renderOpsLog($("#obsAdminLog"), data.ops?.admin_log, "Nothing yet. Changes to people, circles, frames and invites show up here.");
+  renderOpsLog($("#obsServerLog"), data.ops?.server_log, "Nothing yet.");
   $("#obsUptimePill").textContent = `Up ${fmtUptime(live.uptime_seconds)}`;
   $("#obsMemPill").textContent = `Memory ${live.process_rss_bytes ? fmtBytes(live.process_rss_bytes) : "—"}`;
   $("#obsCommitPill").textContent = `Version ${(ver.commit || "dev").slice(0, 7)}`;
-  $("#obsSinceNote").textContent = `Counts below are since the server last restarted, ${fmtUptime(live.uptime_seconds)} ago.`;
+  $("#obsSinceNote").textContent = `Counts below are since the server last restarted, ${fmtUptime(live.uptime_seconds)} ago, unless they say otherwise.`;
 
   const totalReq = live.requests_total || 0;
   const errReq = (live.status_4xx || 0) + (live.status_5xx || 0);
@@ -5100,6 +5155,8 @@ function renderObservabilityDashboard(data) {
   const totalDisk = (db.db_file_bytes || 0) + (db.total_media_disk_bytes || 0);
   const syncTotal = (live.device_manifest_syncs_total || 0) + (live.device_photo_downloads_total || 0) + (live.device_telemetry_pings_total || 0);
 
+  const push = data.ops?.notifications_7d || {};
+  const appr = data.ops?.approvals || {};
   const kpiWrap = $("#obsGoldenKpis");
   kpiWrap.textContent = "";
   const cards = [
@@ -5141,9 +5198,23 @@ function renderObservabilityDashboard(data) {
     {
       label: "Storage used",
       val: fmtBytes(totalDisk),
-      sub: `${db.total_photos || 0} photos · ${db.total_notes || 0} notes · database ${fmtBytes(db.db_file_bytes || 0)}`,
+      sub: `${data.ops?.disk ? `${fmtBytes(data.ops.disk.free_bytes)} free on the server · ` : ""}${db.total_photos || 0} photos · database ${fmtBytes(db.db_file_bytes || 0)}`,
       tone: "",
-      title: "Disk space for photos plus the database.",
+      title: "Disk space for photos plus the database, and what's left on the server's disk.",
+    },
+    {
+      label: "Notifications, 7 days",
+      val: String(push.sent || 0),
+      sub: `sent · ${push.failed || 0} failed · ${push.gone || 0} to phones that turned them off`,
+      tone: (push.failed || 0) > (push.sent || 0) / 3 ? "warn" : "",
+      title: "Phone notifications handed to Apple, Google and others. Kept across restarts. A phone can still silence them after that.",
+    },
+    {
+      label: "Photos awaiting an OK",
+      val: String(appr.waiting || 0),
+      sub: `${appr.waiting && appr.oldest_at ? `oldest sent ${fleetAgo(appr.oldest_at)} · ` : ""}${appr.expired_unanswered_7d || 0} expired unanswered in 7 days`,
+      tone: "",
+      title: "Photos friends sent that nobody has approved or declined yet, across all frames. Only the count, never the photos.",
     },
   ];
   for (const c of cards) {
