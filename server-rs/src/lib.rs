@@ -2661,6 +2661,112 @@ pub async fn run_self_tests() -> Result<(), String> {
         assert_eq!(state.db.ops_recent(&["error"], 5).len(), 1, "recent rows survive pruning");
     }
 
+    // 25e. Who can see what: a co-editor without permission for hidden photos, a viewer, a
+    // friend and an admin each get only their part. Every leak is listed, not just the first.
+    {
+        let boss = state.db.get_user_by_email("boss25c@example.com")?.unwrap();
+        let mk = |n: &str| state.db.create_invited_user(&format!("{}25e@example.com", n.to_lowercase()), n, "user");
+        let (own, ed, view, pal) = (mk("Owen")?, mk("Edie")?, mk("Vera")?, mk("Paula")?);
+        let club = state.db.create_circle("Club25e")?;
+        let home = state.db.create_circle("Home25e")?;
+        state.db.set_user_circles(&own.id, &[club.id.clone(), home.id.clone()])?;
+        state.db.set_user_circles(&ed.id, &[home.id.clone()])?;
+        state.db.set_user_circles(&view.id, &[club.id.clone()])?;
+        state.db.set_user_circles(&pal.id, &[club.id.clone()])?;
+        let f = state.db.create_frame("Owen Hall", "", "landscape", 24, true, false, "spectra6_73", false)?;
+        state.db.grant_frame_owner(&f.id, &own.id, "test")?;
+        state.db.owner_upsert_frame_member(&f.id, &own.id, &ed.id, "editor", false)?;
+        state.db.owner_upsert_frame_member(&f.id, &own.id, &view.id, "viewer", false)?;
+        state.db.create_friend_request(&pal.id, "owen25e@example.com")?;
+        let call = |method: &'static str, uri: String, uid: &str, body: Value| {
+            let app = app.clone();
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::COOKIE, format!("{}={}", auth::SESSION_COOKIE, auth::create_session_cookie(&cfg, uid)))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            async move {
+                let (st, _, b) = send(&app, req).await;
+                (st, serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null))
+            }
+        };
+        let base = format!("/api/frames/{}", f.id);
+        let photo = |id: &str, sensitive: bool, status: &str, at: &str| crate::db::PhotoRow {
+            id: id.into(), frame_id: f.id.clone(), caption: String::new(), sha256: "0".repeat(64), orientation: "landscape".into(),
+            width: 800, height: 480, original_rel: format!("{}/{id}_o.jpg", f.slug), preview_rel: format!("{}/{id}_p.png", f.slug),
+            bin_rel: format!("{}/{id}.bin", f.slug), gz_rel: format!("{}/{id}.bin.gz", f.slug), bytes_raw: 1, bytes_gz: 1, pinned: false,
+            is_sensitive: sensitive, approval_status: status.into(), sender_user_id: None, sender_name: String::new(),
+            expires_at: None, created_at: at.into(),
+        };
+        state.db.insert_photo(&photo("p25e-plain", false, "approved", "2026-01-01T00:00:00Z"))?;
+        state.db.insert_photo(&photo("p25e-hidden", true, "approved", "2026-01-02T00:00:00Z"))?;
+        state.db.insert_photo(&photo("p25e-waiting", false, "pending", "2026-01-03T00:00:00Z"))?;
+        let mut leaks: Vec<&str> = Vec::new();
+        let mut check = |ok: bool, what: &'static str| if !ok { leaks.push(what) };
+
+        // The friend list of someone you asked, before they've said yes.
+        let (_, v) = call("GET", "/api/friends".into(), &pal.id, json!({})).await;
+        assert_eq!(v["outgoing"][0]["name"], "Owen", "{v}");
+        check(v["outgoing"][0]["email"] == "", "a friend request shows the other person's email before they accept");
+        let inc = state.db.list_friendships_for_user(&own.id)?.incoming.remove(0);
+        state.db.respond_friend_request(&inc.friendship_id, &own.id, "accept")?;
+
+        // Hidden photos: a co-editor who may not see them can't act on them either.
+        let hid = format!("{base}/photos/p25e-hidden");
+        assert_eq!(call("GET", format!("{hid}/render-opts"), &own.id, json!({})).await.0, StatusCode::OK);
+        check(call("GET", format!("{hid}/render-opts"), &ed.id, json!({})).await.0 == StatusCode::FORBIDDEN, "co-editor reads a hidden photo's crop settings");
+        check(call("POST", format!("{hid}/pin"), &ed.id, json!({})).await.0 == StatusCode::FORBIDDEN, "co-editor puts a hidden photo on the screen");
+        state.db.update_frame(&f.id, None, None, None, None, None, Some(None), None, None, None, None, None, None)?;
+
+        // A friend's note goes on a photo that's meant to be seen (older firmware bakes it in and pins it).
+        for (pid, what) in [
+            (json!("p25e-hidden"), "a friend's note puts a hidden photo on the screen"),
+            (Value::Null, "a friend's note picks a photo that's still waiting for approval"),
+        ] {
+            let (st, v) = call("POST", format!("{base}/notes"), &pal.id, json!({ "body": "hi", "photo_id": pid })).await;
+            assert_eq!(st, StatusCode::CREATED, "{v}");
+            let pinned = state.db.get_frame(&f.id)?.unwrap().pinned_photo_id;
+            check(pinned.as_deref() == Some("p25e-plain") && v["note"]["photo_id"] == "p25e-plain", what);
+            state.db.update_frame(&f.id, None, None, None, None, None, Some(None), None, None, None, None, None, None)?;
+        }
+
+        // Members from different circles don't learn about each other from the member list.
+        let members = |v: &Value| v["members"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(members(&call("GET", format!("{base}/members"), &own.id, json!({})).await.1).len(), 3);
+        for (u, me) in [(&view, "Vera"), (&ed, "Edie")] {
+            let (_, v) = call("GET", format!("{base}/members"), &u.id, json!({})).await;
+            check(members(&v) == [me], "someone a frame is shared with sees everyone else's name and email");
+        }
+        // Home Wi-Fi names are for people who can change them.
+        assert_eq!(call("GET", format!("{base}/wifi"), &ed.id, json!({})).await.0, StatusCode::OK);
+        check(call("GET", format!("{base}/wifi"), &view.id, json!({})).await.0 == StatusCode::FORBIDDEN, "a viewer sees the frame's Wi-Fi names");
+
+        // Admins run the fleet; what people write to each other isn't part of that.
+        for n in state.db.list_frame_notes(&f.id)? {
+            state.db.delete_frame_note(&n.id)?;
+        }
+        state.db.create_frame_note(&f.id, None, &own.id, "Owen", "private words 25e", false)?;
+        let (st, v) = call("GET", "/api/admin/overview".into(), &boss.id, json!({})).await;
+        assert_eq!(st, StatusCode::OK);
+        check(!v.to_string().contains("private words 25e"), "the admin fleet list includes the latest note on every frame");
+        let (_, v) = call("GET", "/api/frames".into(), &own.id, json!({})).await;
+        assert!(v.to_string().contains("private words 25e"), "the owner still sees it");
+
+        // Nothing at all for admins or friends who aren't on the frame.
+        for u in [&boss, &pal] {
+            for path in ["/photos", "/members", "/wifi", "/friend-senders", "/photos/p25e-plain/render-opts"] {
+                let (st, _) = call("GET", format!("{base}{path}"), &u.id, json!({})).await;
+                assert_eq!(st, StatusCode::FORBIDDEN, "{} {path}", u.name);
+            }
+        }
+        for path in ["/api/admin/metrics", "/api/admin/overview", "/api/admin/circles", "/api/admin/users", "/api/usage/events", "/metrics"] {
+            assert_eq!(call("GET", path.into(), &own.id, json!({})).await.0, StatusCode::FORBIDDEN, "{path}");
+        }
+        assert!(leaks.is_empty(), "{leaks:#?}");
+    }
+
     // 25b. Notes and replies notify the right people, and never across circles.
     {
         crate::push::test_sink_enable();
