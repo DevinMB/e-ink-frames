@@ -279,6 +279,12 @@ pub async fn security_middleware(
         .metrics
         .record_request(method.as_str(), &path, status_u16, elapsed_ms);
 
+    // Server errors are kept in the database so they're still there after a restart.
+    if status_u16 >= 500 {
+        let group = crate::metrics::MetricsCollector::normalize_route(&path);
+        state.db.ops_add("error", "", &format!("{method} {group} failed ({status_u16})"));
+    }
+
     // If Admin Usage Diary is ON, record mutating browser actions & API errors (route + status + ms only, NEVER bodies/secrets!)
     if state.diary_is_on()
         && path.starts_with("/api/")

@@ -81,6 +81,9 @@ fn safe_unlink(media_dir: &StdPath, rel: &str) {
 fn purge_expired_and_unlink(state: &AppState, frame_id: &str) {
     if let Ok(expired) = state.db.purge_expired_photos(frame_id) {
         for p in expired {
+            if p.approval_status == "pending" {
+                state.db.count_today("approval_expired");
+            }
             for rel in [&p.original_rel, &p.preview_rel, &p.bin_rel, &p.gz_rel] {
                 safe_unlink(&state.cfg.media_dir, rel);
             }
@@ -982,10 +985,17 @@ pub async fn api_admin_watch_frame(
     Path(frame_id): Path<String>,
     Json(body): Json<WatchIn>,
 ) -> Result<Json<Value>, ApiError> {
-    auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
-    if state.db.get_frame(&frame_id).map_err(db_err)?.is_none() {
-        return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
-    }
+    let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let frame = state
+        .db
+        .get_frame(&frame_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    crate::ops::audit(
+        &state,
+        &admin,
+        format!("Turned {} the gone-quiet alert for {}", if body.watch { "on" } else { "off" }, frame.name),
+    );
     let key = format!("offline_watch:{frame_id}");
     state.db.setting_set(&key, if body.watch { Some("1") } else { None }).map_err(db_err)?;
     if !body.watch {
@@ -1361,6 +1371,7 @@ pub async fn api_create_frame(
     } else {
         "admin"
     };
+    crate::ops::audit(&state, &admin, format!("Created the frame {}", frame.name));
     Ok((
         StatusCode::CREATED,
         Json(json!({ "frame": serialize_frame(&frame, true, !body.adoptable, Some(role_override)) })),
@@ -1518,6 +1529,16 @@ pub async fn api_update_frame(
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
 
+    if body.rotate_token {
+        crate::ops::audit(&state, &user, format!("Made a new device token for {}", updated.name));
+    }
+    if let Some(ref ch) = body.firmware_channel {
+        crate::ops::audit(&state, &user, format!("Set {}'s firmware channel to {ch}", updated.name));
+    }
+    if eff_role == "admin" && body.is_nsfw.is_some() {
+        let what = if updated.is_nsfw { "Marked {} as 18+" } else { "Unmarked {} as 18+" };
+        crate::ops::audit(&state, &user, what.replace("{}", &updated.name));
+    }
     if let Some(m) = body.checkin_minutes {
         if !CHECKIN_STEPS.contains(&m) {
             return Err(err(StatusCode::BAD_REQUEST, "Unsupported check-in interval"));
@@ -1561,7 +1582,7 @@ pub async fn api_delete_frame(
     Path(frame_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
-    let _existing = state
+    let existing = state
         .db
         .get_frame(&frame_id)
         .map_err(db_err)?
@@ -1575,6 +1596,7 @@ pub async fn api_delete_frame(
             safe_unlink(&state.cfg.media_dir, rel);
         }
     }
+    crate::ops::audit(&state, &user, format!("Deleted the frame {}", existing.name));
     Ok(Json(json!({ "status": "deleted" })))
 }
 
@@ -1861,7 +1883,7 @@ pub async fn api_create_wifi_preset(
     headers: HeaderMap,
     Json(body): Json<WifiPresetCreateIn>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
     if body.label.trim().is_empty() || body.ssid.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "Label and SSID are required"));
     }
@@ -1869,6 +1891,7 @@ pub async fn api_create_wifi_preset(
         .db
         .create_wifi_preset(&body.label, &body.ssid, &body.password)
         .map_err(db_err)?;
+    crate::ops::audit(&state, &admin, format!("Saved the Wi-Fi network {}", body.label.trim()));
     Ok((StatusCode::CREATED, Json(json!({ "preset": preset }))))
 }
 
@@ -1879,10 +1902,11 @@ pub async fn api_wifi_preset_secret(
     headers: HeaderMap,
     Path(preset_id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
     let Some((ssid, password)) = state.db.wifi_preset_secret(&preset_id).map_err(db_err)? else {
         return Err(err(StatusCode::NOT_FOUND, "Wi-Fi preset not found"));
     };
+    crate::ops::audit(&state, &admin, format!("Looked up the password for the Wi-Fi network {ssid}"));
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({ "ssid": ssid, "password": password })),
@@ -1895,10 +1919,11 @@ pub async fn api_delete_wifi_preset(
     headers: HeaderMap,
     Path(preset_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
     if !state.db.delete_wifi_preset(&preset_id).map_err(db_err)? {
         return Err(err(StatusCode::NOT_FOUND, "Wi-Fi preset not found"));
     }
+    crate::ops::audit(&state, &admin, "Deleted a saved Wi-Fi network");
     Ok(Json(json!({ "status": "deleted" })))
 }
 
@@ -1985,6 +2010,11 @@ pub async fn api_admin_metrics(
     let live = state.metrics.snapshot();
     let db_stats = state.db.collect_observability_stats().map_err(db_err)?;
     let engagement = state.db.engagement_stats().map_err(db_err)?;
+    let client_errors = state.db.client_error_summary().unwrap_or_else(|e| {
+        tracing::warn!("client error summary failed: {e}");
+        json!({ "total_7d": 0, "groups": [] })
+    });
+    let ops = crate::ops::overview(&state, &db_stats, &client_errors);
     let base = auth::request_base_url(&headers, &state.cfg);
     Ok(Json(json!({
         "generated_at": crate::db::utc_now_iso(),
@@ -1998,10 +2028,8 @@ pub async fn api_admin_metrics(
         "metrics_token_configured": !state.cfg.metrics_token().is_empty(),
         "live": live,
         "db": db_stats,
-        "client_errors": state.db.client_error_summary().unwrap_or_else(|e| {
-            tracing::warn!("client error summary failed: {e}");
-            json!({ "total_7d": 0, "groups": [] })
-        }),
+        "ops": ops,
+        "client_errors": client_errors,
     })))
 }
 
@@ -2187,7 +2215,7 @@ pub async fn api_usage_put(
     headers: HeaderMap,
     Json(body): Json<UsageToggleIn>,
 ) -> Result<Json<Value>, ApiError> {
-    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
     let status = if body.on {
         state
             .db
@@ -2197,6 +2225,7 @@ pub async fn api_usage_put(
         state.db.diary_stop().map_err(db_err)?
     };
     state.sync_diary_until();
+    crate::ops::audit(&state, &admin, if body.on { "Turned on the usage diary" } else { "Turned off the usage diary" });
     Ok(Json(serde_json::to_value(status).unwrap_or(json!({}))))
 }
 
@@ -2204,9 +2233,10 @@ pub async fn api_usage_delete(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
     let status = state.db.diary_forget().map_err(db_err)?;
     state.sync_diary_until();
+    crate::ops::audit(&state, &admin, "Erased the usage diary");
     Ok(Json(serde_json::to_value(status).unwrap_or(json!({}))))
 }
 
@@ -2214,9 +2244,10 @@ pub async fn api_usage_token(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
     let token = state.db.diary_new_token().map_err(db_err)?;
     let base = auth::request_base_url(&headers, &state.cfg);
+    crate::ops::audit(&state, &admin, "Made a new diary access token");
     Ok(Json(json!({
         "token": token,
         "events_url": format!("{base}/api/usage/events"),
@@ -2340,6 +2371,12 @@ pub async fn api_admin_create_invite(
             &admin.email,
         )
         .map_err(db_err)?;
+    let label = body.label.trim();
+    crate::ops::audit(
+        &state,
+        &admin,
+        if label.is_empty() { "Created an invite link".to_string() } else { format!("Created an invite link for {label}") },
+    );
     let base = auth::request_base_url(&headers, &state.cfg);
     let url = format!("{base}/invite/{}", inv.token);
     let mut v = serde_json::to_value(&inv).unwrap_or(json!({}));
@@ -2354,10 +2391,11 @@ pub async fn api_admin_delete_invite(
     headers: HeaderMap,
     Path(invite_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
     if !state.db.delete_invite_link(&invite_id).map_err(db_err)? {
         return Err(err(StatusCode::NOT_FOUND, "Invite link not found"));
     }
+    crate::ops::audit(&state, &admin, "Deleted an invite link");
     Ok(Json(json!({ "status": "deleted" })))
 }
 
@@ -2394,13 +2432,14 @@ pub async fn api_admin_update_circle(
     Path(circle_id): Path<String>,
     Json(body): Json<CircleUpdateIn>,
 ) -> Result<Json<Value>, ApiError> {
-    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
     let circles = state.db.list_circles().map_err(db_err)?;
     let mut c = circles
         .iter()
         .find(|c| c.id == circle_id)
         .cloned()
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Circle not found"))?;
+    let before = c.clone();
     if let Some(name) = body.name {
         let name: String = name.trim().chars().take(50).collect();
         if name.is_empty() {
@@ -2418,6 +2457,22 @@ pub async fn api_admin_update_circle(
     o.show_members = body.show_members.unwrap_or(o.show_members);
     o.hidden_wording = body.hidden_wording.unwrap_or(o.hidden_wording);
     state.db.update_circle(&c.id, &c.name, c.options).map_err(db_err)?;
+    if c.name != before.name {
+        crate::ops::audit(&state, &admin, format!("Renamed the circle {} to {}", before.name, c.name));
+    }
+    let (o, b) = (c.options, before.options);
+    for (now, was, label) in [
+        (o.allow_photos, b.allow_photos, "sending photos"),
+        (o.allow_notes, b.allow_notes, "leaving notes"),
+        (o.allow_nsfw, b.allow_nsfw, "photos marked NSFW"),
+        (o.show_members, b.show_members, "seeing who's in the circle"),
+        (o.hidden_wording, b.hidden_wording, "\"Hidden\" wording"),
+    ] {
+        if now != was {
+            let turned = if now { "on" } else { "off" };
+            crate::ops::audit(&state, &admin, format!("Turned {turned} {label} for the circle {}", c.name));
+        }
+    }
     Ok(Json(json!({ "circle": c })))
 }
 
@@ -2426,7 +2481,7 @@ pub async fn api_admin_create_circle(
     headers: HeaderMap,
     Json(body): Json<CircleCreateIn>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
     if body.name.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "Circle name required"));
     }
@@ -2436,6 +2491,7 @@ pub async fn api_admin_create_circle(
         crate::db::CircleOptions::FAMILY
     };
     let c = state.db.create_circle_with(&body.name, options).map_err(db_err)?;
+    crate::ops::audit(&state, &admin, format!("Created the circle {}", c.name));
     Ok((StatusCode::CREATED, Json(json!({ "circle": c }))))
 }
 
@@ -2444,10 +2500,19 @@ pub async fn api_admin_delete_circle(
     headers: HeaderMap,
     Path(circle_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let name = state
+        .db
+        .list_circles()
+        .map_err(db_err)?
+        .into_iter()
+        .find(|c| c.id == circle_id)
+        .map(|c| c.name)
+        .unwrap_or_default();
     if !state.db.delete_circle(&circle_id).map_err(db_err)? {
         return Err(err(StatusCode::NOT_FOUND, "Circle not found"));
     }
+    crate::ops::audit(&state, &admin, format!("Deleted the circle {name}"));
     Ok(Json(json!({ "status": "deleted" })))
 }
 
@@ -2463,14 +2528,23 @@ pub async fn api_admin_set_user_circles(
     Path(user_id): Path<String>,
     Json(body): Json<UserCirclesUpdateIn>,
 ) -> Result<Json<Value>, ApiError> {
-    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
-    if state.db.get_user(&user_id).map_err(db_err)?.is_none() {
-        return Err(err(StatusCode::NOT_FOUND, "User not found"));
-    }
+    let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let who = state
+        .db
+        .get_user(&user_id)
+        .map_err(db_err)?
+        .map(|u| if u.name.trim().is_empty() { u.email } else { u.name })
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "User not found"))?;
     let circles = state
         .db
         .set_user_circles(&user_id, &body.circle_ids)
         .map_err(db_err)?;
+    let list = circles.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ");
+    crate::ops::audit(
+        &state,
+        &admin,
+        format!("Set {who}'s circles to {}", if list.is_empty() { "none" } else { &list }),
+    );
     Ok(Json(json!({ "circles": circles })))
 }
 
@@ -2544,6 +2618,8 @@ pub async fn api_admin_create_user(
     }
     // Introduce newly pre-invited users to Friends with a pending welcome request from the inviter
     let _ = state.db.seed_welcome_friend_request(&admin.id, &user.id);
+    let who = if user.name.trim().is_empty() { &user.email } else { &user.name };
+    crate::ops::audit(&state, &admin, format!("{} {who}", if existed { "Added more access for" } else { "Invited" }));
     let full = state
         .db
         .list_users_with_memberships()
@@ -2575,6 +2651,11 @@ pub async fn api_admin_update_user(
             "Cannot disable your own admin account",
         ));
     }
+    let before = state
+        .db
+        .get_user(&user_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "User not found"))?;
     let updated = state
         .db
         .update_user(
@@ -2586,6 +2667,22 @@ pub async fn api_admin_update_user(
         )
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "User not found"))?;
+    let who = if updated.name.trim().is_empty() { &updated.email } else { &updated.name };
+    if updated.role != before.role {
+        let what = if updated.role == "admin" { "Made {} an admin" } else { "Removed {} as an admin" };
+        crate::ops::audit(&state, &admin, what.replace("{}", who));
+    }
+    if updated.is_active != before.is_active {
+        let turned = if updated.is_active { "on" } else { "off" };
+        crate::ops::audit(&state, &admin, format!("Turned {turned} {who}'s account"));
+    }
+    if updated.social_enabled != before.social_enabled {
+        let turned = if updated.social_enabled { "on" } else { "off" };
+        crate::ops::audit(&state, &admin, format!("Turned {turned} friends and notes for {who}"));
+    }
+    if updated.name != before.name {
+        crate::ops::audit(&state, &admin, format!("Renamed {} to {who}", if before.name.is_empty() { &before.email } else { &before.name }));
+    }
     let full = state
         .db
         .list_users_with_memberships()
@@ -2619,9 +2716,12 @@ pub async fn api_admin_set_user_frames(
     Json(body): Json<AdminUserFramesUpdateIn>,
 ) -> Result<Json<Value>, ApiError> {
     let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
-    if state.db.get_user(&user_id).map_err(db_err)?.is_none() {
-        return Err(err(StatusCode::NOT_FOUND, "User not found"));
-    }
+    let who = state
+        .db
+        .get_user(&user_id)
+        .map_err(db_err)?
+        .map(|u| if u.name.trim().is_empty() { u.email } else { u.name })
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "User not found"))?;
     let mems: Vec<_> = body
         .memberships
         .into_iter()
@@ -2631,6 +2731,17 @@ pub async fn api_admin_set_user_frames(
         .db
         .set_user_frame_memberships(&user_id, &mems, &admin.email)
         .map_err(db_err)?;
+    let mut list = Vec::new();
+    for (fid, role) in &mems {
+        if let Ok(Some(f)) = state.db.get_frame(fid) {
+            list.push(format!("{} ({role})", f.name));
+        }
+    }
+    crate::ops::audit(
+        &state,
+        &admin,
+        format!("Set {who}'s frames to {}", if list.is_empty() { "none".to_string() } else { list.join(", ") }),
+    );
     Ok(Json(json!({ "frames": frames })))
 }
 
@@ -2648,12 +2759,20 @@ pub async fn api_admin_toggle_adoptable(
     Path(frame_id): Path<String>,
     Json(body): Json<AdoptableToggleIn>,
 ) -> Result<Json<Value>, ApiError> {
-    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
     let updated = state
         .db
         .set_frame_adoptable(&frame_id, body.adoptable, body.regenerate)
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    let what = if body.regenerate {
+        format!("Made a new claim code for {}", updated.name)
+    } else if body.adoptable {
+        format!("Made {} claimable", updated.name)
+    } else {
+        format!("Turned off claiming for {}", updated.name)
+    };
+    crate::ops::audit(&state, &admin, what);
     Ok(Json(json!({ "frame": serialize_frame(&updated, true, false, Some("admin")) })))
 }
 
@@ -3244,6 +3363,7 @@ pub async fn api_upload_photo(
             }
             Err(m) => {
                 state.metrics.record_dither(elapsed, in_len, 0, false);
+                state.db.count_today("photo_failed");
                 return Err(err(StatusCode::BAD_REQUEST, m));
             }
         }
@@ -3443,6 +3563,7 @@ pub async fn api_edit_photo(
         }
         Err(m) => {
             state.metrics.record_dither(elapsed, in_len, 0, false);
+            state.db.count_today("photo_failed");
             return Err(err(StatusCode::BAD_REQUEST, m));
         }
     };
@@ -3641,6 +3762,7 @@ pub async fn api_friend_drop_photo(
         }
         Err(m) => {
             state.metrics.record_dither(elapsed, in_len, 0, false);
+            state.db.count_today("photo_failed");
             return Err(err(StatusCode::BAD_REQUEST, m));
         }
     };

@@ -535,6 +535,7 @@ dependencies = [
  "hmac",
  "http-body-util",
  "image",
+ "libc",
  "mime_guess",
  "p256",
  "rand 0.8.8",

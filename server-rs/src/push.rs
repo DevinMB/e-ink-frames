@@ -172,6 +172,7 @@ pub async fn notify_users(db: &Database, cfg: &AppConfig, user_ids: &[String], n
         for uid in user_ids {
             if !db.list_push_subscriptions(uid).unwrap_or_default().is_empty() {
                 sink.push((uid.clone(), payload.clone()));
+                db.count_today("push_sent");
             }
         }
         return;
@@ -213,14 +214,42 @@ pub async fn notify_users(db: &Database, cfg: &AppConfig, user_ids: &[String], n
                 .send()
                 .await;
             match res {
-                Ok(r) if r.status().is_success() => {}
+                Ok(r) if r.status().is_success() => db.count_today("push_sent"),
                 Ok(r) if r.status().as_u16() == 404 || r.status().as_u16() == 410 => {
+                    // That phone turned notifications off or removed the app: normal, not a failure.
+                    db.count_today("push_gone");
                     let _ = db.delete_push_subscription(&sub.endpoint);
                 }
-                Ok(r) => tracing::warn!("push: service answered {}", r.status()),
-                Err(e) => tracing::warn!("push: send failed: {e}"),
+                Ok(r) => {
+                    tracing::warn!("push: service answered {}", r.status());
+                    db.count_today("push_failed");
+                    let why = format!("Notification refused by {} ({})", service_name(&sub.endpoint), r.status().as_u16());
+                    db.ops_add("push", "", &why);
+                }
+                Err(e) => {
+                    // The error text can include the subscription's private URL, so drop that.
+                    tracing::warn!("push: send failed: {}", e.without_url());
+                    db.count_today("push_failed");
+                    let why = format!("Couldn't reach {} to send a notification", service_name(&sub.endpoint));
+                    db.ops_add("push", "", &why);
+                }
             }
         }
+    }
+}
+
+/// Who runs the push service, in words.
+fn service_name(endpoint: &str) -> &'static str {
+    let host = reqwest::Url::parse(endpoint)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+    match host.as_str() {
+        h if h.ends_with("apple.com") => "Apple",
+        h if h.ends_with("mozilla.com") => "Mozilla",
+        h if h.ends_with("windows.com") => "Microsoft",
+        h if h.ends_with("google.com") || h.ends_with("googleapis.com") => "Google",
+        _ => "the push service",
     }
 }
 

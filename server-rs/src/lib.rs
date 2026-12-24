@@ -8,6 +8,7 @@ pub mod db;
 pub mod displays;
 pub mod imaging;
 pub mod metrics;
+pub mod ops;
 pub mod push;
 pub mod routes;
 pub mod security;
@@ -2554,6 +2555,49 @@ pub async fn run_self_tests() -> Result<(), String> {
         assert_eq!((st, &v["circle"]["name"], &v["circle"]["allow_photos"]), (StatusCode::OK, &json!("Road Crew"), &json!(false)));
         assert_eq!(call("PATCH", patch.clone(), &boss.id, json!({ "name": "family" })).await.0, StatusCode::CONFLICT);
         assert_eq!(call("PATCH", patch.clone(), &boss.id, json!({ "name": " " })).await.0, StatusCode::BAD_REQUEST);
+    }
+
+    // 25d. Health: what admins did, server history, and only real problems are flagged.
+    {
+        let boss = state.db.get_user_by_email("boss25c@example.com")?.unwrap();
+        let pat = state.db.get_user_by_email("pat25c@example.com")?.unwrap();
+        let metrics = |uid: &str| {
+            let (app, cookie) = (app.clone(), format!("{}={}", auth::SESSION_COOKIE, auth::create_session_cookie(&cfg, uid)));
+            async move {
+                let req = Request::builder().uri("/api/admin/metrics").header(header::COOKIE, cookie).body(Body::empty()).unwrap();
+                let (st, _, b) = send(&app, req).await;
+                (st, serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null))
+            }
+        };
+        assert_eq!(metrics(&pat.id).await.0, StatusCode::FORBIDDEN);
+        let (st, v) = metrics(&boss.id).await;
+        assert_eq!(st, StatusCode::OK);
+        let log: Vec<String> = v["ops"]["admin_log"].as_array().unwrap().iter()
+            .map(|r| format!("{}: {}", r["actor"].as_str().unwrap(), r["what"].as_str().unwrap())).collect();
+        for want in [
+            "Boss: Created the circle Crew",
+            "Boss: Turned off leaving notes for the circle Crew",
+            "Boss: Renamed the circle Crew to Road Crew",
+        ] {
+            assert!(log.iter().any(|l| l == want), "missing {want:?} in {log:#?}");
+        }
+        assert!(v["ops"]["notifications_7d"]["sent"].as_i64().unwrap() > 0);
+        assert!(v["ops"]["disk"]["total_bytes"].as_u64().unwrap() > 0);
+        let titles = |v: &Value| -> Vec<String> {
+            v["ops"]["checks"].as_array().unwrap().iter().map(|c| c["title"].as_str().unwrap().to_string()).collect()
+        };
+        assert!(!titles(&v).iter().any(|t| t.contains("server error")), "{:?}", titles(&v));
+
+        // Repeats of one error share a line but still count.
+        for _ in 0..3 {
+            state.db.ops_add("error", "", "GET /api/frames failed (500)");
+        }
+        let (_, v) = metrics(&boss.id).await;
+        assert!(titles(&v).iter().any(|t| t == "3 server errors in the last day"), "{:?}", titles(&v));
+        let errs: Vec<&Value> = v["ops"]["server_log"].as_array().unwrap().iter().filter(|r| r["kind"] == "error").collect();
+        assert_eq!((errs.len(), &errs[0]["n"]), (1, &json!(3)));
+        state.db.ops_prune();
+        assert_eq!(state.db.ops_recent(&["error"], 5).len(), 1, "recent rows survive pruning");
     }
 
     // 25b. Notes and replies notify the right people, and never across circles.

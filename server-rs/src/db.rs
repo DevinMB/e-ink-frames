@@ -121,7 +121,7 @@ pub struct DiaryEntry {
 
 #[derive(Clone)]
 pub struct Database {
-    conn: Arc<Mutex<Connection>>,
+    pub(crate) conn: Arc<Mutex<Connection>>,
     cfg: AppConfig,
 }
 
@@ -1132,6 +1132,8 @@ impl Database {
             );",
         )
         .map_err(|e| e.to_string())?;
+
+        conn.execute_batch(crate::ops::SCHEMA).map_err(|e| e.to_string())?;
 
         // Seed Family & Friends circles on first boot
         let c_count: i64 = conn
