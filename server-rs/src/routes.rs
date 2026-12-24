@@ -1113,40 +1113,64 @@ pub fn short_agent(ua: &str) -> String {
     format!("{device} · {browser}")
 }
 
-/// Tells a frame's owners and editors (not the sender) that a friend photo needs their OK.
-fn notify_pending_friend_photo(state: &Arc<AppState>, frame: &FrameRow, sender_id: &str, sender_name: &str) {
-    let recipients: Vec<String> = state
-        .db
-        .frame_approver_ids(&frame.id)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|id| id != sender_id)
-        .collect();
-    if recipients.is_empty() {
-        return;
-    }
-    let pending = state.db.count_pending_friend_photos(&frame.id).unwrap_or(1).max(1);
-    let (title, body) = if pending > 1 {
-        (
-            format!("{pending} photos are waiting for your OK"),
-            format!("Newest from {sender_name}, for {}. Tap to review.", frame.name),
-        )
+/// Tells the people who can approve it (not the sender) that a friend photo needs their OK.
+/// A photo marked NSFW says so, in each person's own wording, and never shows a picture.
+fn notify_pending_friend_photo(state: &Arc<AppState>, frame: &FrameRow, photo: &PhotoRow) {
+    let sender_id = photo.sender_user_id.as_deref().unwrap_or("");
+    let sender_name = &photo.sender_name;
+    let recipients: Vec<String> = if photo.is_sensitive {
+        state.db.nsfw_reviewer_ids(&frame.id, sender_id)
     } else {
-        (
-            format!("{sender_name} sent you a photo"),
-            format!("It's waiting for your OK before it shows on {}. Tap to review.", frame.name),
-        )
-    };
-    let notice = crate::push::Notice {
-        title,
-        body,
-        url: format!("/?frame={}&review=1", urlencoding::encode(&frame.id)),
-        tag: format!("pending-{}", frame.id),
-    };
+        state.db.frame_approver_ids(&frame.id)
+    }
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|id| id != sender_id)
+    .collect();
+    let notices: Vec<(String, crate::push::Notice)> = recipients
+        .into_iter()
+        .map(|id| {
+            let marked = if photo.is_sensitive {
+                format!(" marked {}", state.db.user_sensitive_label(&id))
+            } else {
+                String::new()
+            };
+            let pending = state.db.count_pending_friend_photos(&frame.id, &id).unwrap_or(1).max(1);
+            let (title, body) = if pending > 1 {
+                (
+                    format!("{pending} photos are waiting for your OK"),
+                    format!("Newest from {sender_name}{marked}, for {}. Tap to review.", frame.name),
+                )
+            } else {
+                (
+                    format!("{sender_name} sent you a photo{marked}"),
+                    format!("It's waiting for your OK before it shows on {}. Tap to review.", frame.name),
+                )
+            };
+            let notice = crate::push::Notice {
+                title,
+                body,
+                url: format!("/?frame={}&review=1", urlencoding::encode(&frame.id)),
+                tag: format!("pending-{}", frame.id),
+            };
+            (id, notice)
+        })
+        .collect();
     let st = state.clone();
     tokio::spawn(async move {
-        crate::push::notify_users(&st.db, &st.cfg, &recipients, &notice).await;
+        for (id, notice) in notices {
+            crate::push::notify_users(&st.db, &st.cfg, &[id], &notice).await;
+        }
     });
+}
+
+/// 403 unless this frame member may see this photo (by id or media path).
+fn require_photo_visible(state: &AppState, frame_id: &str, key: &str, user_id: &str) -> Result<(), ApiError> {
+    if state.db.can_user_see_photo(frame_id, key, user_id).map_err(db_err)? {
+        Ok(())
+    } else {
+        Err(err(StatusCode::FORBIDDEN, "You do not have permission to view this photo"))
+    }
 }
 
 fn note_notice(frame: &FrameRow, note_id: &str, title: String, body: &str) -> crate::push::Notice {
@@ -1226,20 +1250,7 @@ pub async fn serve_media(
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Media not found"))?;
     auth::require_frame_access(&user, &frame.id, "viewer", &state.db).map_err(from_auth_err)?;
-    if state
-        .db
-        .get_photo_is_sensitive_by_rel(&frame.id, &rel_path)
-        .unwrap_or(false)
-        && !state
-            .db
-            .can_user_view_sensitive(&frame.id, &user.id)
-            .unwrap_or(false)
-    {
-        return Err(err(
-            StatusCode::FORBIDDEN,
-            "You do not have permission to view this photo",
-        ));
-    }
+    require_photo_visible(&state, &frame.id, &rel_path, &user.id)?;
 
     let target = safe_join(&state.cfg.media_dir, &rel_path)?;
     let bytes = fs::read(&target).map_err(|_| err(StatusCode::NOT_FOUND, "Media not found"))?;
@@ -1262,10 +1273,14 @@ pub async fn api_list_frames(
 ) -> Result<Json<Value>, ApiError> {
     let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
     let local_mode = user.id == "local-admin";
-    let frames = state
+    let mut frames = state
         .db
         .list_frames(Some(&user.id), local_mode)
         .map_err(db_err)?;
+    // Only count photos this person can actually review.
+    for f in frames.iter_mut().filter(|f| f.pending_friend_photos > 0) {
+        f.pending_friend_photos = state.db.count_pending_friend_photos(&f.id, &user.id).map_err(db_err)?;
+    }
     let serialized: Vec<Value> = frames
         .iter()
         .map(|f| serialize_frame(f, local_mode || user.is_admin(), true, None))
@@ -2357,6 +2372,53 @@ pub async fn api_admin_list_circles(
 #[derive(Deserialize)]
 pub struct CircleCreateIn {
     pub name: String,
+    /// "friends" or "family" (the default): which options to start from.
+    #[serde(default)]
+    pub preset: String,
+}
+
+/// Only the fields sent are changed.
+#[derive(Deserialize)]
+pub struct CircleUpdateIn {
+    pub name: Option<String>,
+    pub allow_photos: Option<bool>,
+    pub allow_notes: Option<bool>,
+    pub allow_nsfw: Option<bool>,
+    pub show_members: Option<bool>,
+    pub hidden_wording: Option<bool>,
+}
+
+pub async fn api_admin_update_circle(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(circle_id): Path<String>,
+    Json(body): Json<CircleUpdateIn>,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let circles = state.db.list_circles().map_err(db_err)?;
+    let mut c = circles
+        .iter()
+        .find(|c| c.id == circle_id)
+        .cloned()
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Circle not found"))?;
+    if let Some(name) = body.name {
+        let name: String = name.trim().chars().take(50).collect();
+        if name.is_empty() {
+            return Err(err(StatusCode::BAD_REQUEST, "Circle name required"));
+        }
+        if circles.iter().any(|o| o.id != c.id && o.name.to_lowercase() == name.to_lowercase()) {
+            return Err(err(StatusCode::CONFLICT, "Another circle already has that name"));
+        }
+        c.name = name;
+    }
+    let o = &mut c.options;
+    o.allow_photos = body.allow_photos.unwrap_or(o.allow_photos);
+    o.allow_notes = body.allow_notes.unwrap_or(o.allow_notes);
+    o.allow_nsfw = body.allow_nsfw.unwrap_or(o.allow_nsfw);
+    o.show_members = body.show_members.unwrap_or(o.show_members);
+    o.hidden_wording = body.hidden_wording.unwrap_or(o.hidden_wording);
+    state.db.update_circle(&c.id, &c.name, c.options).map_err(db_err)?;
+    Ok(Json(json!({ "circle": c })))
 }
 
 pub async fn api_admin_create_circle(
@@ -2368,7 +2430,12 @@ pub async fn api_admin_create_circle(
     if body.name.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "Circle name required"));
     }
-    let c = state.db.create_circle(&body.name).map_err(db_err)?;
+    let options = if body.preset == "friends" {
+        crate::db::CircleOptions::FRIENDS
+    } else {
+        crate::db::CircleOptions::FAMILY
+    };
+    let c = state.db.create_circle_with(&body.name, options).map_err(db_err)?;
     Ok((StatusCode::CREATED, Json(json!({ "circle": c }))))
 }
 
@@ -2982,9 +3049,9 @@ pub async fn api_list_photos(
     if eff_role == "viewer" {
         photos.retain(|p| p.approval_status != "pending");
     }
-    if !can_see_sensitive {
-        photos.retain(|p| !p.is_sensitive);
-    }
+    photos.retain(|p| {
+        !p.is_sensitive || state.db.can_user_see_photo(&frame_id, &p.id, &user.id).unwrap_or(false)
+    });
     Ok(Json(json!({
         "frame": serialize_frame(&frame, user.is_admin(), true, Some(&eff_role)),
         "can_view_sensitive": can_see_sensitive,
@@ -3320,14 +3387,7 @@ pub async fn api_edit_photo(
         .get_photo(&frame_id, &photo_id)
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Photo not found"))?;
-    if photo.is_sensitive
-        && !state
-            .db
-            .can_user_view_sensitive(&frame_id, &user.id)
-            .unwrap_or(false)
-    {
-        return Err(err(StatusCode::FORBIDDEN, "Access denied to this photo"));
-    }
+    require_photo_visible(&state, &frame_id, &photo_id, &user.id)?;
 
     let orig_path = safe_join(&state.cfg.media_dir, &photo.original_rel)?;
     let raw_orig = fs::read(&orig_path)
@@ -3443,6 +3503,7 @@ pub async fn api_approve_photo(
         return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
     }
     auth::require_frame_access(&user, &frame_id, "editor", &state.db).map_err(from_auth_err)?;
+    require_photo_visible(&state, &frame_id, &photo_id, &user.id)?;
     let pin_next = body.map(|b| b.pin_next).unwrap_or(true);
     if !state
         .db
@@ -3469,6 +3530,7 @@ pub async fn api_keep_photo(
         return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
     }
     auth::require_frame_access(&user, &frame_id, "editor", &state.db).map_err(from_auth_err)?;
+    require_photo_visible(&state, &frame_id, &photo_id, &user.id)?;
     if !state
         .db
         .keep_photo_permanently(&frame_id, &photo_id)
@@ -3538,6 +3600,14 @@ pub async fn api_friend_drop_photo(
         .get("caption")
         .map(|s| s.trim().chars().take(140).collect())
         .unwrap_or_default();
+    // Marked by the sender. Refuse rather than quietly dropping the mark.
+    let is_sensitive = fields.get("is_sensitive").is_some_and(|v| v == "true" || v == "1");
+    if is_sensitive && state.db.nsfw_reviewer_ids(&frame_id, &user.id).map_err(db_err)?.is_empty() {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            format!("You can't send photos marked {} to this frame", user.sensitive_label),
+        ));
+    }
     let duration_hours: i64 = fields
         .get("duration_hours")
         .and_then(|s| s.parse::<i64>().ok())
@@ -3599,8 +3669,10 @@ pub async fn api_friend_drop_photo(
     } else {
         user.email.split('@').next().unwrap_or("Friend").to_string()
     };
-    let approval_status = if mode == "auto" { "approved" } else { "pending" };
-    let pinned = mode == "auto";
+    // "Always allow" never covers a marked photo: those need an OK every time.
+    let auto = mode == "auto" && !is_sensitive;
+    let approval_status = if auto { "approved" } else { "pending" };
+    let pinned = auto;
 
     let record = PhotoRow {
         id: photo_id.clone(),
@@ -3617,7 +3689,7 @@ pub async fn api_friend_drop_photo(
         bytes_raw: proc.eink_bin.len() as i64,
         bytes_gz: proc.eink_gz.len() as i64,
         pinned,
-        is_sensitive: false,
+        is_sensitive,
         approval_status: approval_status.to_string(),
         sender_user_id: Some(user.id.clone()),
         sender_name,
@@ -3628,10 +3700,10 @@ pub async fn api_friend_drop_photo(
     save_render_opts(&state, &record.id, &saved_opts);
 
     if approval_status == "pending" {
-        notify_pending_friend_photo(&state, &frame, &user.id, &record.sender_name);
+        notify_pending_friend_photo(&state, &frame, &record);
     }
 
-    if mode == "auto" {
+    if auto {
         let _ = state.db.update_frame(
             &frame.id,
             None,
@@ -3751,6 +3823,7 @@ pub async fn api_delete_photo(
         return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
     }
     auth::require_frame_access(&user, &frame_id, "editor", &state.db).map_err(from_auth_err)?;
+    require_photo_visible(&state, &frame_id, &photo_id, &user.id)?;
     let removed = state
         .db
         .delete_photo(&frame_id, &photo_id)

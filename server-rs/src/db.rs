@@ -250,6 +250,49 @@ pub struct CircleRow {
     pub name: String,
     pub created_at: String,
     pub member_count: i64,
+    #[serde(flatten)]
+    pub options: CircleOptions,
+}
+
+/// What people in a circle can do with each other. Two people who share several circles
+/// get a feature if any of those circles allows it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CircleOptions {
+    /// Send photos to each other's frames.
+    pub allow_photos: bool,
+    /// Leave notes on each other's frames.
+    pub allow_notes: bool,
+    /// Send photos marked NSFW (always blurred first, always need approval).
+    pub allow_nsfw: bool,
+    /// Members see each other in the circle list.
+    pub show_members: bool,
+    /// Members see the word "Hidden" instead of "NSFW" everywhere.
+    pub hidden_wording: bool,
+}
+
+impl CircleOptions {
+    pub const FAMILY: Self =
+        Self { allow_photos: true, allow_notes: true, allow_nsfw: false, show_members: true, hidden_wording: true };
+    pub const FRIENDS: Self =
+        Self { allow_photos: true, allow_notes: true, allow_nsfw: true, show_members: true, hidden_wording: false };
+
+    fn from_row(r: &Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            allow_photos: r.get::<_, i64>("allow_photos")? != 0,
+            allow_notes: r.get::<_, i64>("allow_notes")? != 0,
+            allow_nsfw: r.get::<_, i64>("allow_nsfw")? != 0,
+            show_members: r.get::<_, i64>("show_members")? != 0,
+            hidden_wording: r.get::<_, i64>("hidden_wording")? != 0,
+        })
+    }
+}
+
+/// A `CircleOptions` switch checked between two people.
+#[derive(Clone, Copy, PartialEq)]
+enum CircleFeature {
+    Photos,
+    Notes,
+    Nsfw,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -285,6 +328,10 @@ pub struct FriendFrameBrief {
     /// So a friend's photo is framed for this frame's shape, not the sender's.
     pub orientation: String,
     pub display_profile: String,
+    /// May the viewer leave notes on this frame?
+    pub notes_allowed: bool,
+    /// May the viewer send this frame a photo marked NSFW?
+    pub allow_nsfw: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1099,6 +1146,37 @@ impl Database {
                 )
                 .map_err(|e| e.to_string())?;
             }
+        }
+
+        // Per-circle options. The defaults match a Family circle (nothing NSFW).
+        let mut circle_cols = HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(circles)").map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1)).map_err(|e| e.to_string())?;
+            for c in rows.flatten() {
+                circle_cols.insert(c);
+            }
+        }
+        let first_time = !circle_cols.contains("hidden_wording");
+        for (col, ddl) in [
+            ("allow_photos", "ALTER TABLE circles ADD COLUMN allow_photos INTEGER NOT NULL DEFAULT 1"),
+            ("allow_notes", "ALTER TABLE circles ADD COLUMN allow_notes INTEGER NOT NULL DEFAULT 1"),
+            ("allow_nsfw", "ALTER TABLE circles ADD COLUMN allow_nsfw INTEGER NOT NULL DEFAULT 0"),
+            ("show_members", "ALTER TABLE circles ADD COLUMN show_members INTEGER NOT NULL DEFAULT 1"),
+            ("hidden_wording", "ALTER TABLE circles ADD COLUMN hidden_wording INTEGER NOT NULL DEFAULT 1"),
+        ] {
+            if !circle_cols.contains(col) {
+                conn.execute(ddl, []).map_err(|e| e.to_string())?;
+            }
+        }
+        if first_time {
+            // The wording used to be guessed from the circle's name; keep what people saw.
+            conn.execute(
+                "UPDATE circles SET hidden_wording = 0, allow_nsfw = 1
+                 WHERE lower(name) LIKE '%friend%' AND lower(name) NOT LIKE '%family%'",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
         }
 
         // Seed 3 starter frames on first boot
@@ -2425,17 +2503,60 @@ impl Database {
         Ok(())
     }
 
-    pub fn get_photo_is_sensitive_by_rel(&self, frame_id: &str, rel_path: &str) -> Result<bool, String> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let val: Option<i64> = conn
-            .query_row(
-                "SELECT is_sensitive FROM photos WHERE frame_id = ?1 AND (original_rel = ?2 OR preview_rel = ?2 OR bin_rel = ?2 OR gz_rel = ?2) LIMIT 1",
-                params![frame_id, rel_path],
-                |r| r.get(0),
+    /// May this frame member see this photo? `key` is the photo's id or one of its media paths.
+    /// Sensitive photos need the frame's permission. While one is still waiting for approval,
+    /// only people who share an NSFW-enabled circle with the sender may see it at all.
+    /// Unknown photos return true (the caller answers "not found").
+    pub fn can_user_see_photo(&self, frame_id: &str, key: &str, user_id: &str) -> Result<bool, String> {
+        let row: Option<(i64, String, Option<String>)> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.query_row(
+                "SELECT COALESCE(is_sensitive, 0), COALESCE(approval_status, 'approved'), sender_user_id FROM photos
+                 WHERE frame_id = ?1 AND (id = ?2 OR original_rel = ?2 OR preview_rel = ?2 OR bin_rel = ?2 OR gz_rel = ?2) LIMIT 1",
+                params![frame_id, key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
+            .map_err(|e| e.to_string())?
+        };
+        let Some((sensitive, status, sender)) = row else { return Ok(true) };
+        if sensitive == 0 {
+            return Ok(true);
+        }
+        if !self.can_user_view_sensitive(frame_id, user_id)? {
+            return Ok(false);
+        }
+        if status != "pending" || user_id == "local-admin" {
+            return Ok(true);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(sender.is_some_and(|s| Self::pair_allows_conn(&conn, &s, user_id, CircleFeature::Nsfw)))
+    }
+
+    /// People who may review an NSFW photo from `sender_id` on this frame: active owners and
+    /// editors allowed to see sensitive photos who share an NSFW-enabled circle with the sender.
+    pub fn nsfw_reviewer_ids(&self, frame_id: &str, sender_id: &str) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::nsfw_reviewer_ids_conn(&conn, frame_id, sender_id)
+    }
+
+    fn nsfw_reviewer_ids_conn(conn: &Connection, frame_id: &str, sender_id: &str) -> Result<Vec<String>, String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.user_id FROM frame_memberships m INNER JOIN users u ON u.id = m.user_id
+                 WHERE m.frame_id = ?1 AND u.is_active = 1 AND m.user_id != ?2
+                   AND (m.role = 'owner' OR (m.role = 'editor' AND COALESCE(m.can_view_sensitive, 0) = 1))",
+            )
             .map_err(|e| e.to_string())?;
-        Ok(val.unwrap_or(0) != 0)
+        let ids: Vec<String> = stmt
+            .query_map(params![frame_id, sender_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        Ok(ids
+            .into_iter()
+            .filter(|id| Self::pair_allows_conn(conn, sender_id, id, CircleFeature::Nsfw))
+            .collect())
     }
 
     pub fn can_user_view_sensitive(&self, frame_id: &str, user_id: &str) -> Result<bool, String> {
@@ -2454,32 +2575,22 @@ impl Database {
         Ok(matches!(row, Some((r, flag)) if r == "owner" || flag != 0))
     }
 
-    /// Context-aware terminology: family-friendly "Hidden" for anyone in a Family circle
-    /// (and by default); "NSFW" only for people who are in Friends and not Family.
+    /// "Hidden" for anyone in a circle that uses that wording (and by default); "NSFW" only
+    /// for people whose circles all say NSFW.
     pub fn user_sensitive_label(&self, user_id: &str) -> String {
         if user_id == "local-admin" {
             return "Hidden".to_string();
         }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = match conn.prepare(
-            "SELECT lower(c.name) FROM circles c
-             INNER JOIN user_circles uc ON uc.circle_id = c.id
-             WHERE uc.user_id = ?1",
-        ) {
-            Ok(s) => s,
-            Err(_) => return "Hidden".to_string(),
-        };
-        let names: Vec<String> = stmt
-            .query_map(params![user_id], |r| r.get(0))
-            .map(|rows| rows.flatten().collect())
-            .unwrap_or_default();
-        let has_friends = names.iter().any(|n| n.contains("friend"));
-        let has_family = names.iter().any(|n| n.contains("family"));
-        if has_friends && !has_family {
-            "NSFW".to_string()
-        } else {
-            "Hidden".to_string()
-        }
+        let (total, plain): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(c.hidden_wording), 0) FROM circles c
+                 INNER JOIN user_circles uc ON uc.circle_id = c.id WHERE uc.user_id = ?1",
+                params![user_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+        if total > 0 && plain == 0 { "NSFW" } else { "Hidden" }.to_string()
     }
 
     pub fn list_frame_members(&self, frame_id: &str) -> Result<Vec<FrameMemberDetail>, String> {
@@ -2522,7 +2633,12 @@ impl Database {
                  FROM users u
                  INNER JOIN user_circles uc_other ON uc_other.user_id = u.id
                  INNER JOIN user_circles uc_me ON uc_me.circle_id = uc_other.circle_id AND uc_me.user_id = ?1
+                 INNER JOIN circles c ON c.id = uc_me.circle_id
                  WHERE u.id != ?1 AND u.is_active = 1
+                   AND (c.show_members = 1 OR EXISTS (
+                     SELECT 1 FROM friendships f WHERE f.status = 'accepted'
+                       AND ((f.requester_id = ?1 AND f.addressee_id = u.id) OR (f.requester_id = u.id AND f.addressee_id = ?1))
+                   ))
                    AND NOT EXISTS (
                      SELECT 1 FROM frame_memberships fm WHERE fm.frame_id = ?2 AND fm.user_id = u.id
                    )
@@ -2948,7 +3064,7 @@ impl Database {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
             .prepare(
-                "SELECT c.id, c.name, c.created_at,
+                "SELECT c.*,
                         (SELECT COUNT(*) FROM user_circles uc WHERE uc.circle_id = c.id) AS member_count
                  FROM circles c ORDER BY c.name ASC",
             )
@@ -2956,10 +3072,11 @@ impl Database {
         let rows = stmt
             .query_map([], |r| {
                 Ok(CircleRow {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    created_at: r.get(2)?,
-                    member_count: r.get(3)?,
+                    id: r.get("id")?,
+                    name: r.get("name")?,
+                    created_at: r.get("created_at")?,
+                    member_count: r.get("member_count")?,
+                    options: CircleOptions::from_row(r)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -2970,40 +3087,39 @@ impl Database {
         Ok(out)
     }
 
+    /// New circles get the family-safe options.
     pub fn create_circle(&self, name: &str) -> Result<CircleRow, String> {
+        self.create_circle_with(name, CircleOptions::FAMILY)
+    }
+
+    /// Creates a circle, or returns the existing one (unchanged) if the name is taken.
+    pub fn create_circle_with(&self, name: &str, o: CircleOptions) -> Result<CircleRow, String> {
         let clean: String = name.trim().chars().take(50).collect();
-        let now = utc_now_iso();
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = conn
-            .query_row(
-                "SELECT id, name, created_at FROM circles WHERE lower(name) = lower(?1)",
-                params![clean],
-                |r| {
-                    Ok(CircleRow {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        created_at: r.get(2)?,
-                        member_count: 0,
-                    })
-                },
-            )
-            .optional()
-            .map_err(|e| e.to_string())?
-        {
+        if let Some(existing) = self.list_circles()?.into_iter().find(|c| c.name.to_lowercase() == clean.to_lowercase()) {
             return Ok(existing);
         }
-        let cid = Uuid::new_v4().to_string();
+        let id = Uuid::new_v4().to_string();
+        let created_at = utc_now_iso();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
-            "INSERT INTO circles (id, name, created_at) VALUES (?1, ?2, ?3)",
-            params![cid, clean, now],
+            "INSERT INTO circles (id, name, created_at, allow_photos, allow_notes, allow_nsfw, show_members, hidden_wording)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![id, clean, created_at, o.allow_photos, o.allow_notes, o.allow_nsfw, o.show_members, o.hidden_wording],
         )
         .map_err(|e| e.to_string())?;
-        Ok(CircleRow {
-            id: cid,
-            name: clean,
-            created_at: now,
-            member_count: 0,
-        })
+        Ok(CircleRow { id, name: clean, created_at, member_count: 0, options: o })
+    }
+
+    pub fn update_circle(&self, circle_id: &str, name: &str, o: CircleOptions) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let n = conn
+            .execute(
+                "UPDATE circles SET name = ?2, allow_photos = ?3, allow_notes = ?4, allow_nsfw = ?5,
+                        show_members = ?6, hidden_wording = ?7 WHERE id = ?1",
+                params![circle_id, name, o.allow_photos, o.allow_notes, o.allow_nsfw, o.show_members, o.hidden_wording],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
     }
 
     pub fn delete_circle(&self, circle_id: &str) -> Result<bool, String> {
@@ -3105,6 +3221,36 @@ impl Database {
         .is_some()
     }
 
+    /// Do these two people's shared circles allow this feature? An admin and someone they share
+    /// no circle with keep the basics (photos and notes), never NSFW.
+    fn pair_allows_conn(conn: &Connection, user_a: &str, user_b: &str, feature: CircleFeature) -> bool {
+        if !Self::users_share_circle_conn(conn, user_a, user_b) {
+            return false;
+        }
+        let col = match feature {
+            CircleFeature::Photos => "allow_photos",
+            CircleFeature::Notes => "allow_notes",
+            CircleFeature::Nsfw => "allow_nsfw",
+        };
+        let (shared, allowed): (i64, i64) = conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*), COALESCE(SUM(c.{col}), 0) FROM user_circles a
+                     INNER JOIN user_circles b ON b.circle_id = a.circle_id
+                     INNER JOIN circles c ON c.id = a.circle_id
+                     WHERE a.user_id = ?1 AND b.user_id = ?2"
+                ),
+                params![user_a, user_b],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((1, 0));
+        if shared == 0 {
+            feature != CircleFeature::Nsfw
+        } else {
+            allowed > 0
+        }
+    }
+
     pub fn create_friend_request(&self, requester_id: &str, target_email: &str) -> Result<bool, String> {
         let Some(target) = self.get_user_by_email(target_email)? else {
             return Ok(false);
@@ -3189,6 +3335,7 @@ impl Database {
         conn.query_row(
             "SELECT 1 FROM user_circles me
              INNER JOIN user_circles them ON them.circle_id = me.circle_id
+             INNER JOIN circles c ON c.id = me.circle_id AND c.show_members = 1
              INNER JOIN users u ON u.id = them.user_id
              INNER JOIN users v ON v.id = me.user_id
              WHERE me.user_id = ?1 AND them.user_id = ?2
@@ -3215,7 +3362,7 @@ impl Database {
                  FROM user_circles me
                  INNER JOIN user_circles them ON them.circle_id = me.circle_id AND them.user_id != me.user_id
                  INNER JOIN users u ON u.id = them.user_id
-                 INNER JOIN circles c ON c.id = me.circle_id
+                 INNER JOIN circles c ON c.id = me.circle_id AND c.show_members = 1
                  WHERE me.user_id = ?1
                    AND u.is_active = 1 AND u.social_enabled = 1 AND COALESCE(u.circle_hidden, 0) = 0
                  ORDER BY LOWER(COALESCE(NULLIF(u.name, ''), u.id)) ASC, c.name ASC",
@@ -3407,26 +3554,17 @@ impl Database {
                                 0 AS note_count,
                                 NULL AS latest_note_body,
                                 NULL AS latest_note_author,
-                                CASE
-                                  WHEN COALESCE(fr.friend_photo_mode, 'off') = 'off' THEN 'off'
-                                  WHEN rl.rule = 'block' THEN 'off'
-                                  WHEN rl.rule = 'auto' THEN 'auto'
-                                  ELSE fr.friend_photo_mode
-                                END AS friend_photo_mode,
                                 COALESCE(fr.orientation, 'landscape'),
                                 COALESCE(fr.display_profile, 'spectra6_73')
                          FROM frame_memberships fm
                          INNER JOIN frames fr ON fr.id = fm.frame_id
-                         LEFT JOIN frame_friend_rules rl ON rl.frame_id = fr.id AND rl.user_id = ?2
                          WHERE fm.user_id = ?1 AND fm.role IN ('owner', 'editor')
-                           AND (fr.allow_friend_notes = 1
-                                OR (COALESCE(fr.friend_photo_mode, 'off') != 'off' AND COALESCE(rl.rule, '') != 'block'))
                            AND fr.is_nsfw = 0
                          ORDER BY fr.name ASC",
                     )
                     .map_err(|e| e.to_string())?;
                 let mut frames: Vec<FriendFrameBrief> = fstmt
-                    .query_map(params![other_id, user_id], |r| {
+                    .query_map(params![other_id], |r| {
                         Ok(FriendFrameBrief {
                             id: r.get(0)?,
                             name: r.get(1)?,
@@ -3434,16 +3572,25 @@ impl Database {
                             note_count: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
                             latest_note_body: r.get(4)?,
                             latest_note_author: r.get(5)?,
-                            friend_photo_mode: r
-                                .get::<_, Option<String>>(6)?
-                                .unwrap_or_else(|| "off".to_string()),
-                            orientation: r.get(7)?,
-                            display_profile: r.get(8)?,
+                            friend_photo_mode: "off".to_string(),
+                            orientation: r.get(6)?,
+                            display_profile: r.get(7)?,
+                            notes_allowed: false,
+                            allow_nsfw: false,
                         })
                     })
                     .map_err(|e| e.to_string())?
                     .flatten()
                     .collect();
+                // The same checks that guard sending decide what this viewer is offered.
+                for fb in &mut frames {
+                    fb.notes_allowed = Self::is_friend_of_frame_editor_conn(&conn, &fb.id, user_id)?;
+                    if let Some(mode) = Self::can_friend_drop_photo_conn(&conn, &fb.id, user_id)? {
+                        fb.friend_photo_mode = mode;
+                        fb.allow_nsfw = !Self::nsfw_reviewer_ids_conn(&conn, &fb.id, user_id)?.is_empty();
+                    }
+                }
+                frames.retain(|fb| fb.notes_allowed || fb.friend_photo_mode != "off");
                 // Only notes this viewer may see count toward the preview and the badge.
                 let mut nstmt = conn
                     .prepare(
@@ -3451,7 +3598,7 @@ impl Database {
                          WHERE frame_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 40",
                     )
                     .map_err(|e| e.to_string())?;
-                for fb in &mut frames {
+                for fb in frames.iter_mut().filter(|fb| fb.notes_allowed) {
                     let rows: Vec<(String, String, String)> = nstmt
                         .query_map(params![fb.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                         .map_err(|e| e.to_string())?
@@ -3483,6 +3630,10 @@ impl Database {
 
     pub fn is_friend_of_frame_editor(&self, frame_id: &str, user_id: &str) -> Result<bool, String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::is_friend_of_frame_editor_conn(&conn, frame_id, user_id)
+    }
+
+    fn is_friend_of_frame_editor_conn(conn: &Connection, frame_id: &str, user_id: &str) -> Result<bool, String> {
         let allow: Option<i64> = conn
             .query_row(
                 "SELECT CASE WHEN COALESCE(is_nsfw, 0) = 1 THEN 0 ELSE allow_friend_notes END FROM frames WHERE id = ?1",
@@ -3504,7 +3655,7 @@ impl Database {
             .collect();
 
         for ed in editors {
-            if !Self::users_share_circle_conn(&conn, user_id, &ed) {
+            if !Self::pair_allows_conn(conn, user_id, &ed, CircleFeature::Notes) {
                 continue;
             }
             let accepted: Option<i64> = conn
@@ -3583,7 +3734,7 @@ impl Database {
                 if members.contains(&id) || !seen.insert(id.clone()) {
                     continue;
                 }
-                if !Self::users_share_circle_conn(&conn, &id, owner) {
+                if !Self::pair_allows_conn(&conn, &id, owner, CircleFeature::Photos) {
                     continue;
                 }
                 let rule = Self::friend_rule_conn(&conn, frame_id, &id).unwrap_or_else(|| "ask".to_string());
@@ -3626,6 +3777,10 @@ impl Database {
     /// of an owner/editor of `frame_id` and that frame accepts friend photo drops (and is not NSFW).
     pub fn can_friend_drop_photo(&self, frame_id: &str, user_id: &str) -> Result<Option<String>, String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::can_friend_drop_photo_conn(&conn, frame_id, user_id)
+    }
+
+    fn can_friend_drop_photo_conn(conn: &Connection, frame_id: &str, user_id: &str) -> Result<Option<String>, String> {
         let row: Option<(String, i64)> = conn
             .query_row(
                 "SELECT COALESCE(friend_photo_mode, 'off'), COALESCE(is_nsfw, 0) FROM frames WHERE id = ?1",
@@ -3641,7 +3796,7 @@ impl Database {
             return Ok(None);
         }
         // Per-friend override: "block" shuts this person out, "auto" skips approval for them.
-        let mode = match Self::friend_rule_conn(&conn, frame_id, user_id).as_deref() {
+        let mode = match Self::friend_rule_conn(conn, frame_id, user_id).as_deref() {
             Some("block") => return Ok(None),
             Some("auto") => "auto".to_string(),
             _ => mode,
@@ -3655,7 +3810,7 @@ impl Database {
             .flatten()
             .collect();
         for owner_id in owners {
-            if !Self::users_share_circle_conn(&conn, user_id, &owner_id) {
+            if !Self::pair_allows_conn(conn, user_id, &owner_id, CircleFeature::Photos) {
                 continue;
             }
             let accepted: Option<i64> = conn
@@ -4843,14 +4998,21 @@ impl Database {
         Ok(ids)
     }
 
-    pub fn count_pending_friend_photos(&self, frame_id: &str) -> Result<i64, String> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.query_row(
-            "SELECT COUNT(*) FROM photos WHERE frame_id = ?1 AND approval_status = 'pending'",
-            params![frame_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())
+    /// Friend photos waiting on this frame that `user_id` may see.
+    pub fn count_pending_friend_photos(&self, frame_id: &str, user_id: &str) -> Result<i64, String> {
+        let ids: Vec<String> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut stmt = conn
+                .prepare("SELECT id FROM photos WHERE frame_id = ?1 AND approval_status = 'pending'")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(params![frame_id], |r| r.get(0)).map_err(|e| e.to_string())?.flatten().collect();
+            rows
+        };
+        let mut n = 0;
+        for id in ids {
+            n += i64::from(self.can_user_see_photo(frame_id, &id, user_id)?);
+        }
+        Ok(n)
     }
 
     pub fn diary_until_secs(&self) -> i64 {

@@ -51,7 +51,7 @@ function isSocialEnabled() {
   return !state.user || state.user.social_enabled !== false;
 }
 
-// The server picks the word by circle: "Hidden" for anyone in Family (and by default),
+// The server picks the word from the person's circles (an admin setting): "Hidden" by default,
 // "NSFW" for friends-only people. Frame-level "18+" wording follows the same choice.
 function sensLabel() {
   return state.user?.sensitive_label || "Hidden";
@@ -1071,7 +1071,8 @@ function friendFrameCard({ frame, owners }) {
   note.setAttribute("aria-label", frame.note_count > 0 ? `Notes (${frame.note_count})` : "Leave a note");
   note.addEventListener("click", () => openNotesDrawer(frame.id, frame.name));
 
-  card.append(head, note);
+  card.append(head);
+  if (frame.notes_allowed !== false) card.append(note);
   // One button per card, so it never wraps and every card lines up.
   if (frame.friend_photo_mode && frame.friend_photo_mode !== "off") {
     const acts = document.createElement("div");
@@ -1435,21 +1436,23 @@ function renderStage() {
         img.alt = "";
         thumb.appendChild(img);
         const pendShield = (isNsfw && !nsfwRevealed) || (p.is_sensitive && !state.revealedSensitivePhotos.has(p.id));
+        const reveal = () => {
+          if (isNsfw && !nsfwRevealed) state.revealedNsfwFrames.add(frame.id);
+          if (p.is_sensitive) state.revealedSensitivePhotos.add(p.id);
+          renderStage();
+        };
         if (pendShield) {
           thumb.classList.add("is-shielded");
-          thumb.title = "Tap to reveal";
-          thumb.addEventListener("click", () => {
-            if (isNsfw && !nsfwRevealed) state.revealedNsfwFrames.add(frame.id);
-            else state.revealedSensitivePhotos.add(p.id);
-            renderStage();
-          });
+          thumb.title = "Tap to view";
+          thumb.addEventListener("click", reveal);
         }
 
         const body = document.createElement("div");
         body.className = "pending-drop-body";
         const cap = document.createElement("div");
         cap.className = "pending-drop-caption";
-        cap.textContent = p.caption || "Photo from a friend";
+        // Their caption stays covered with the photo.
+        cap.textContent = p.is_sensitive && pendShield ? `Marked ${sensLabel()}` : p.caption || "Photo from a friend";
         const pMeta = document.createElement("div");
         pMeta.className = "pending-drop-meta";
         const rem = fmtExpiresRemaining(p.expires_at);
@@ -1460,8 +1463,10 @@ function renderStage() {
         const appBtn = document.createElement("button");
         appBtn.type = "button";
         appBtn.className = "btn-primary-pill btn-sm";
-        appBtn.textContent = "Approve & show next";
-        appBtn.addEventListener("click", () => approveFriendPhoto(p, true));
+        // Nobody approves a marked photo without looking at it first. Decline always works.
+        const lookFirst = p.is_sensitive && pendShield;
+        appBtn.textContent = lookFirst ? "View photo" : "Approve & show next";
+        appBtn.addEventListener("click", () => (lookFirst ? reveal() : approveFriendPhoto(p, true)));
 
         const decBtn = document.createElement("button");
         decBtn.type = "button";
@@ -1472,7 +1477,8 @@ function renderStage() {
         acts.append(appBtn, decBtn);
         body.append(cap, pMeta, acts);
         // Quiet shortcut: trust this friend from now on. Doesn't touch this photo.
-        if (p.sender_user_id && isOwnerActiveFrame()) {
+        // (Marked photos always ask, so it isn't offered on those.)
+        if (p.sender_user_id && !p.is_sensitive && isOwnerActiveFrame()) {
           const first = (p.sender_name || "this friend").split(" ")[0];
           const trust = document.createElement("button");
           trust.type = "button";
@@ -1592,7 +1598,8 @@ async function approveFriendPhoto(photo, pinNext = true) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ pin_next: pinNext }),
     });
-    toast(pinNext ? "Approved & pinned to show next" : "Approved photo");
+    const guest = photo.is_sensitive && state.frames.find((f) => f.id === photo.frame_id)?.guest_mode;
+    toast(guest ? "Approved. It'll show once Guest Mode is off." : pinNext ? "Approved & pinned to show next" : "Approved photo");
     await loadPhotos(state.activeFrameId);
   } catch (err) {
     toast(err.message);
@@ -1671,22 +1678,29 @@ function openFriendDropModal(frame, friend) {
     friendName: friend.name || friend.email,
     mode: frame.friend_photo_mode || "approve",
     displayProfile: frame.display_profile || "spectra6_73",
+    allowNsfw: Boolean(frame.allow_nsfw),
   };
   // The server renders for the friend's frame shape, so crop for it too.
   setOrientation(frame.orientation === "portrait" ? "portrait" : "landscape");
   $("#uploadModalTitle").textContent = `Send photo to ${frame.name}`;
   $("#uploadTargetsGroup")?.classList.add("hidden");
   $("#pinImmediateLabel")?.classList.add("hidden");
-  $("#sensitivePhotoLabel")?.classList.add("hidden");
+  $("#sensitivePhotoLabel")?.classList.toggle("hidden", !crop.friendDropTarget.allowNsfw);
+  $("#sensitivePhotoText").textContent = `Mark as ${sensName()} (blurred until they tap to view it, and it always needs their OK)`;
   $("#friendDropDurationGroup")?.classList.remove("hidden");
-  const hint = $("#friendDropPrivacyHint");
-  if (hint) {
-    hint.textContent =
-      crop.friendDropTarget.mode === "auto"
-        ? `Displays briefly on ${crop.friendDropTarget.friendName}'s frame, then removes itself. Their album stays private.`
-        : `Sent to ${crop.friendDropTarget.friendName} for quick approval before appearing. Their album stays private.`;
-  }
+  renderFriendDropHint();
   $("#uploadModal").classList.remove("hidden");
+}
+
+function renderFriendDropHint() {
+  const hint = $("#friendDropPrivacyHint");
+  const t = crop.friendDropTarget;
+  if (!hint || !t) return;
+  const marked = t.allowNsfw && $("#sensitivePhotoCheckbox")?.checked;
+  hint.textContent =
+    t.mode === "auto" && !marked
+      ? `Displays briefly on ${t.friendName}'s frame, then removes itself. Their album stays private.`
+      : `Sent to ${t.friendName} for quick approval before appearing. Their album stays private.`;
 }
 
 function openUploadModal(preloadedFiles = null) {
@@ -1722,6 +1736,7 @@ function resetCropStudio() {
   $("#uploadTargetsGroup")?.classList.remove("hidden");
   $("#pinImmediateLabel")?.classList.remove("hidden");
   $("#sensitivePhotoLabel")?.classList.remove("hidden");
+  applySensitiveLabels(); // sending to a friend swaps in its own wording
   $("#friendDropDurationGroup")?.classList.add("hidden");
   $("#changeImageBtn")?.classList.remove("hidden");
   $("#zoomSlider").value = "1";
@@ -2345,6 +2360,7 @@ async function submitUpload() {
       form.append("file", crop.file);
       form.append("caption", $("#captionInput").value.trim());
       form.append("duration_hours", $("#friendDropDuration")?.value || "24");
+      if (target.allowNsfw && $("#sensitivePhotoCheckbox")?.checked) form.append("is_sensitive", "true");
       form.append("orientation", crop.orientation);
       form.append("rotate_deg", String(crop.rotateDeg));
       form.append("fit_mode", crop.fitMode);
@@ -5803,7 +5819,7 @@ async function loadFleetHealth() {
 }
 
 // ---------- Admin: People ----------
-const peopleUi = { circle: "all", open: null, inviteHow: "link", inviteCircle: "" };
+const peopleUi = { circle: "all", open: null, openCircle: null, inviteHow: "link", inviteCircle: "" };
 
 function adminApi(url, method, body) {
   return api(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -6268,6 +6284,60 @@ function renderAdminInvites(invites) {
   }
 }
 
+// What a circle's members can do together. [option, title, what it does]
+const CIRCLE_OPTIONS = [
+  ["allow_photos", "Send photos", "Friends can send photos to each other's frames."],
+  ["allow_notes", "Leave notes", "Friends can leave notes on each other's frames."],
+  ["allow_nsfw", "Photos marked NSFW", "Friends can mark a photo NSFW when they send it. It arrives blurred and always needs an OK."],
+  ["show_members", "See who's in the circle", "Members show up in each other's people list. When off, they can still add each other by email."],
+  ["hidden_wording", "Say “Hidden” instead of “NSFW”", "Family-friendly wording. Anyone in at least one circle with this on sees “Hidden” everywhere."],
+];
+
+function circleSummary(c) {
+  const can = [c.allow_photos && "photos", c.allow_notes && "notes", c.allow_photos && c.allow_nsfw && "NSFW"].filter(Boolean);
+  const n = c.member_count || 0;
+  return `${n} ${n === 1 ? "person" : "people"} · ${can.length ? can.join(", ") : "no photos or notes"}`;
+}
+
+function circleAdminDetail(c) {
+  const box = document.createElement("div");
+  box.className = "pa-detail circle-detail";
+  for (const [key, title, hint] of CIRCLE_OPTIONS) {
+    const row = document.createElement("label");
+    row.className = "switch-row";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.dataset.circleOption = key;
+    cb.checked = Boolean(c[key]);
+    // Marked photos are still photos: nothing to allow when sending is off.
+    if (key === "allow_nsfw" && !c.allow_photos) {
+      cb.disabled = true;
+      cb.checked = false;
+      row.classList.add("is-disabled");
+    }
+    const txt = document.createElement("span");
+    txt.append(
+      Object.assign(document.createElement("strong"), { textContent: title }),
+      Object.assign(document.createElement("span"), { className: "sub", textContent: hint }),
+    );
+    cb.addEventListener("change", async () => {
+      cb.disabled = true;
+      try {
+        const res = await adminApi(`/api/admin/circles/${c.id}`, "PATCH", { [key]: cb.checked });
+        Object.assign(c, res.circle, { member_count: c.member_count });
+        toast(`Saved for ${c.name}`);
+      } catch (err) {
+        toast(err.message);
+      }
+      renderAdminCircles(state.adminData?.circles || []);
+      $(`#adminCirclesList [data-circle-option="${key}"]`)?.focus();
+    });
+    row.append(cb, txt);
+    box.appendChild(row);
+  }
+  return box;
+}
+
 function renderAdminCircles(circles) {
   const wrap = $("#adminCirclesList");
   if (!wrap) return;
@@ -6279,42 +6349,64 @@ function renderAdminCircles(circles) {
   const users = state.adminData?.users || [];
   for (const c of circles) {
     const members = users.filter((u) => (u.circles || []).some((x) => x.id === c.id));
+    const open = peopleUi.openCircle === c.id;
     const row = document.createElement("div");
-    row.className = "pa-item pa-static";
+    row.className = `pa-item${open ? " open" : ""}`;
     const r = document.createElement("div");
-    r.className = "pa-row";
-    const main = document.createElement("span");
-    main.className = "pa-main";
+    r.className = "pa-row circle-row";
+    const main = document.createElement("button");
+    main.type = "button";
+    main.className = "pa-main circle-open";
+    main.setAttribute("aria-expanded", open ? "true" : "false");
     main.append(
       Object.assign(document.createElement("span"), { className: "pa-name", textContent: c.name }),
-      Object.assign(document.createElement("span"), { className: "pa-sub", textContent: `${c.member_count || members.length} ${(c.member_count || members.length) === 1 ? "person" : "people"}` }),
+      Object.assign(document.createElement("span"), { className: "pa-sub", textContent: circleSummary(c) }),
     );
+    main.addEventListener("click", () => {
+      peopleUi.openCircle = open ? null : c.id;
+      renderAdminCircles(circles);
+    });
     const faces = document.createElement("span");
     faces.className = "avatar-stack pa-faces";
     for (const m of members.slice(0, 5)) faces.appendChild(makeAvatarEl(m.name, m.email, m.avatar_url));
     if (members.length > 5) faces.appendChild(Object.assign(document.createElement("span"), { className: "pa-more", textContent: `+${members.length - 5}` }));
-    const see = document.createElement("button");
-    see.type = "button";
-    see.className = "link-btn";
-    see.textContent = "See people";
-    see.addEventListener("click", () => {
-      peopleUi.circle = c.id;
-      setAdminTab("users");
-      const d = state.adminData || {};
-      renderAdminUsers(d.users || [], d.frames || [], d.circles || []);
-    });
-    r.append(main, faces, see, rowMenu([{
-      label: "Delete circle",
-      danger: true,
-      run: async () => {
-        const n = c.member_count || members.length;
-        if (!confirm(`Delete the ${c.name} circle?${n ? ` ${n} ${n === 1 ? "person" : "people"} will no longer be connected through it.` : ""} Their accounts and frames stay.`)) return;
-        await api(`/api/admin/circles/${c.id}`, { method: "DELETE" });
-        toast(`Deleted the ${c.name} circle`);
-        await refreshAdminConsole();
+    const chev = Object.assign(document.createElement("span"), { className: "pa-chev", textContent: "›" });
+    chev.setAttribute("aria-hidden", "true");
+    r.append(main, faces, rowMenu([
+      {
+        label: "See people",
+        run: () => {
+          peopleUi.circle = c.id;
+          setAdminTab("users");
+          const d = state.adminData || {};
+          renderAdminUsers(d.users || [], d.frames || [], d.circles || []);
+        },
       },
-    }], `More options for ${c.name}`));
+      {
+        label: "Rename",
+        run: async () => {
+          const name = (prompt("New name for this circle", c.name) || "").trim();
+          if (!name || name === c.name) return;
+          await adminApi(`/api/admin/circles/${c.id}`, "PATCH", { name });
+          toast(`Renamed to ${name}`);
+          await refreshAdminConsole();
+        },
+      },
+      {
+        label: "Delete circle",
+        danger: true,
+        run: async () => {
+          const n = c.member_count || members.length;
+          if (!confirm(`Delete the ${c.name} circle?${n ? ` ${n} ${n === 1 ? "person" : "people"} will no longer be connected through it.` : ""} Their accounts and frames stay.`)) return;
+          await api(`/api/admin/circles/${c.id}`, { method: "DELETE" });
+          toast(`Deleted the ${c.name} circle`);
+          await refreshAdminConsole();
+        },
+      },
+    ], `More options for ${c.name}`), chev);
+    chev.addEventListener("click", () => main.click());
     row.appendChild(r);
+    if (open) row.appendChild(circleAdminDetail(c));
     wrap.appendChild(row);
   }
 }
@@ -6651,12 +6743,10 @@ function bindEvents() {
     e.preventDefault();
     try {
       const name = $("#circleNameInput").value.trim();
-      await api("/api/admin/circles", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name }),
-      });
+      const preset = $("#circlePreset").value;
+      const res = await adminApi("/api/admin/circles", "POST", { name, preset });
       $("#adminCircleForm").reset();
+      peopleUi.openCircle = res.circle?.id || null; // open it, so its options are right there
       toast(`Created circle "${name}"`);
       await refreshAdminConsole();
     } catch (err) {
@@ -6840,6 +6930,7 @@ function bindEvents() {
   $("#coachNextBtn")?.addEventListener("click", () => advanceTour(1));
   $("#tourModal")?.addEventListener("keydown", trapTourFocus);
   $("#setFriendPhotoMode")?.addEventListener("change", syncFriendSendersVisibility);
+  $("#sensitivePhotoCheckbox")?.addEventListener("change", renderFriendDropHint);
   bindFriendRuleControls();
 
   // Upload dropzone & file picker
