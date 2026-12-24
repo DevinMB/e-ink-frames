@@ -152,7 +152,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/admin/circles",
             get(routes::api_admin_list_circles).post(routes::api_admin_create_circle),
         )
-        .route("/api/admin/circles/:circle_id", delete(routes::api_admin_delete_circle))
+        .route(
+            "/api/admin/circles/:circle_id",
+            patch(routes::api_admin_update_circle).delete(routes::api_admin_delete_circle),
+        )
         .route("/api/admin/users/:user_id/circles", put(routes::api_admin_set_user_circles))
         .route(
             "/api/admin/users",
@@ -2389,6 +2392,168 @@ pub async fn run_self_tests() -> Result<(), String> {
             .unwrap();
         assert_ne!(card["latest_note_author"], "Kid", "{card}");
         assert_eq!(card["note_count"], 2, "{card}");
+    }
+
+    // 25c. Circle options, and friend photos marked NSFW.
+    {
+        crate::push::test_sink_enable();
+        let ck = |uid: &str| format!("{}={}", auth::SESSION_COOKIE, auth::create_session_cookie(&cfg, uid));
+        let mk = |n: &str| state.db.create_invited_user(&format!("{n}25c@example.com"), n, "user");
+        let boss = state.db.create_invited_user("boss25c@example.com", "Boss", "admin")?;
+        let (own, pal, gran, sis) = (mk("Olive")?, mk("Pat")?, mk("Gran")?, mk("Sis")?);
+        let call = |method: &'static str, uri: String, uid: &str, body: Value| {
+            let (app, cookie) = (app.clone(), ck(uid));
+            async move {
+                let (st, _, b) = send(
+                    &app,
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::COOKIE, cookie)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await;
+                (st, serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null))
+            }
+        };
+
+        // The built-in circles kept their behaviour; a new one starts from the chosen preset.
+        let circles = state.db.list_circles()?;
+        let opts = |n: &str| circles.iter().find(|c| c.name == n).unwrap().options;
+        assert_eq!(opts("Friends"), crate::db::CircleOptions::FRIENDS);
+        assert_eq!(opts("Family"), crate::db::CircleOptions::FAMILY);
+        let (st, v) = call("POST", "/api/admin/circles".into(), &boss.id, json!({ "name": "Crew", "preset": "friends" })).await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(v["circle"]["allow_nsfw"], true);
+        let crew = v["circle"]["id"].as_str().unwrap().to_string();
+        let kin = state.db.create_circle("Kin25c")?;
+        assert_eq!(kin.options, crate::db::CircleOptions::FAMILY);
+
+        // Olive's frame: Gran (family only) and Sis (crew, but may not see NSFW) co-edit it.
+        state.db.set_user_circles(&own.id, &[crew.clone(), kin.id.clone()])?;
+        state.db.set_user_circles(&pal.id, &[crew.clone()])?;
+        state.db.set_user_circles(&gran.id, &[kin.id.clone()])?;
+        state.db.set_user_circles(&sis.id, &[crew.clone()])?;
+        state.db.create_friend_request(&pal.id, "olive25c@example.com")?;
+        state.db.create_friend_request(&gran.id, "olive25c@example.com")?;
+        for inc in state.db.list_friendships_for_user(&own.id)?.incoming {
+            state.db.respond_friend_request(&inc.friendship_id, &own.id, "accept")?;
+        }
+        let f = state.db.create_frame("Olive Den", "", "landscape", 24, true, false, "spectra6_73", false)?;
+        state.db.grant_frame_owner(&f.id, &own.id, "test")?;
+        state.db.owner_upsert_frame_member(&f.id, &own.id, &gran.id, "editor", true)?;
+        state.db.owner_upsert_frame_member(&f.id, &own.id, &sis.id, "editor", false)?;
+        for u in [&own, &gran, &sis] {
+            state.db.upsert_push_subscription(&u.id, &format!("https://fcm.googleapis.com/fcm/send/c-{}", u.id), "k", "a")?;
+        }
+        let seen = |uid: &str| {
+            state.db.list_friendships_for_user(uid).unwrap().accepted.into_iter()
+                .flat_map(|p| p.frames.unwrap_or_default()).find(|x| x.id == f.id)
+        };
+        let v = seen(&pal.id).unwrap();
+        assert!(v.allow_nsfw && v.notes_allowed && v.friend_photo_mode == "approve");
+
+        let drop = |uid: &str, sensitive: bool| {
+            let (app, cookie) = (app.clone(), ck(uid));
+            let mut body = Vec::new();
+            if sensitive {
+                body.extend_from_slice(
+                    format!("--{bnd}\r\nContent-Disposition: form-data; name=\"is_sensitive\"\r\n\r\ntrue\r\n").as_bytes(),
+                );
+            }
+            body.extend_from_slice(&build_drop_mp(bnd, &jpg, "psst", "24"));
+            let uri = format!("/api/frames/{}/friend-drop", f.id);
+            async move {
+                let _ = crate::push::test_sink_take();
+                let (st, _, b) = send(
+                    &app,
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header(header::COOKIE, cookie)
+                        .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={bnd}"))
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await;
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                let got: std::collections::BTreeMap<String, Value> = crate::push::test_sink_take()
+                    .into_iter()
+                    .map(|(u, p)| (u, serde_json::from_str(&p).unwrap()))
+                    .collect();
+                (st, serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null), got)
+            }
+        };
+
+        // Even with "always allow" on, a marked photo waits. Only Olive hears about it.
+        state.db.set_frame_friend_rule(&f.id, &pal.id, "auto")?;
+        let (st, v, got) = drop(&pal.id, true).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+        assert_eq!(v["drop"]["approval_status"], "pending");
+        let pid = v["drop"]["id"].as_str().unwrap().to_string();
+        assert_eq!(got.keys().collect::<Vec<_>>(), [&own.id], "{got:?}");
+        // Olive is also in a circle that says "Hidden", so that's her word.
+        assert_eq!(got[&own.id]["title"], "Pat sent you a photo marked Hidden");
+        assert_eq!(state.db.user_sensitive_label(&pal.id), "NSFW");
+
+        // Olive can review it. Gran and Sis can't see, count, open, approve or delete it.
+        let photos_uri = format!("/api/frames/{}/photos", f.id);
+        let (_, v) = call("GET", photos_uri.clone(), &own.id, json!({})).await;
+        let p = v["photos"].as_array().unwrap().iter().find(|p| p["id"] == pid.as_str()).cloned().unwrap();
+        assert_eq!(p["is_sensitive"], true);
+        let media = p["preview_url"].as_str().unwrap().split('?').next().unwrap().to_string();
+        assert_eq!(call("GET", media.clone(), &own.id, json!({})).await.0, StatusCode::OK);
+        let pending = |v: &Value| {
+            v["frames"].as_array().unwrap().iter().find(|x| x["id"] == f.id.as_str()).unwrap()["pending_friend_photos"].clone()
+        };
+        assert_eq!(pending(&call("GET", "/api/frames".into(), &own.id, json!({})).await.1), 1);
+        for u in [&gran.id, &sis.id] {
+            let (_, v) = call("GET", photos_uri.clone(), u, json!({})).await;
+            assert!(v["photos"].as_array().unwrap().is_empty(), "marked photo leaked");
+            assert_eq!(pending(&call("GET", "/api/frames".into(), u, json!({})).await.1), 0);
+            assert_eq!(call("GET", media.clone(), u, json!({})).await.0, StatusCode::FORBIDDEN);
+            assert_eq!(call("POST", format!("{photos_uri}/{pid}/approve"), u, json!({})).await.0, StatusCode::FORBIDDEN);
+            assert_eq!(call("DELETE", format!("{photos_uri}/{pid}"), u, json!({})).await.0, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(call("POST", format!("{photos_uri}/{pid}/approve"), &own.id, json!({})).await.0, StatusCode::OK);
+
+        // Family can't send marked photos (refused, not silently unmarked); plain ones still work.
+        assert!(!seen(&gran.id).is_some_and(|v| v.allow_nsfw));
+        state.db.owner_remove_frame_member(&f.id, &gran.id)?;
+        assert_eq!(drop(&gran.id, true).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(drop(&gran.id, false).await.0, StatusCode::CREATED);
+
+        // Turning a circle's options off takes effect right away, for that circle only.
+        let patch = format!("/api/admin/circles/{crew}");
+        assert_eq!(call("PATCH", patch.clone(), &own.id, json!({ "allow_nsfw": false })).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call("PATCH", patch.clone(), &boss.id, json!({ "allow_nsfw": false })).await.0, StatusCode::OK);
+        assert!(!seen(&pal.id).unwrap().allow_nsfw);
+        assert_eq!(drop(&pal.id, true).await.0, StatusCode::FORBIDDEN);
+        let notes_uri = format!("/api/frames/{}/notes", f.id);
+        assert_eq!(call("POST", notes_uri.clone(), &pal.id, json!({ "body": "hi" })).await.0, StatusCode::CREATED);
+        call("PATCH", patch.clone(), &boss.id, json!({ "allow_notes": false })).await;
+        assert_eq!(call("POST", notes_uri.clone(), &pal.id, json!({ "body": "hi" })).await.0, StatusCode::FORBIDDEN);
+        let v = seen(&pal.id).unwrap();
+        assert!(!v.notes_allowed && v.latest_note_body.is_none() && v.friend_photo_mode == "auto");
+        call("PATCH", patch.clone(), &boss.id, json!({ "allow_photos": false })).await;
+        assert!(seen(&pal.id).is_none(), "nothing left to offer, so the frame isn't listed");
+        assert_eq!(drop(&pal.id, false).await.0, StatusCode::FORBIDDEN);
+        assert!(seen(&gran.id).unwrap().notes_allowed, "the other circle is untouched");
+
+        // Member list off: they no longer see each other. Wording follows the switch, not the name.
+        assert!(state.db.list_circle_directory(&pal.id)?.iter().any(|m| m.user_id == sis.id));
+        call("PATCH", patch.clone(), &boss.id, json!({ "show_members": false, "hidden_wording": true })).await;
+        assert!(state.db.list_circle_directory(&pal.id)?.is_empty());
+        assert!(state.db.request_friend_in_circle(&pal.id, &sis.id)?.is_none());
+        assert_eq!(state.db.user_sensitive_label(&pal.id), "Hidden");
+
+        // Renaming keeps members and options; duplicate and empty names are refused.
+        let (st, v) = call("PATCH", patch.clone(), &boss.id, json!({ "name": "Road Crew" })).await;
+        assert_eq!((st, &v["circle"]["name"], &v["circle"]["allow_photos"]), (StatusCode::OK, &json!("Road Crew"), &json!(false)));
+        assert_eq!(call("PATCH", patch.clone(), &boss.id, json!({ "name": "family" })).await.0, StatusCode::CONFLICT);
+        assert_eq!(call("PATCH", patch.clone(), &boss.id, json!({ "name": " " })).await.0, StatusCode::BAD_REQUEST);
     }
 
     // 25b. Notes and replies notify the right people, and never across circles.

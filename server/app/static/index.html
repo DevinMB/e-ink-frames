@@ -16,7 +16,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=68" />
+  <link rel="stylesheet" href="/static/styles.css?v=69" />
   <script type="module" src="/static/vendor/esp-web-tools-10.5.2/install-button.js"></script>
 </head>
 <body>
@@ -1369,10 +1369,14 @@
 
         <section id="adminTabCircles" class="admin-panel hidden">
           <p class="field-hint" style="margin-top:0;">
-            Circles keep groups apart. People can only find each other, become friends, or leave notes if they're in the same circle, so <strong>Family</strong> and <strong>Friends</strong> never mix unless someone is in both.
+            Circles keep groups apart. People can only find each other, become friends, or leave notes if they're in the same circle, so <strong>Family</strong> and <strong>Friends</strong> never mix unless someone is in both. Tap a circle to choose what its people can do together.
           </p>
           <form id="adminCircleForm" class="people-toolbar">
             <input type="text" id="circleNameInput" class="admin-filter-input" required maxlength="40" placeholder="New circle name (e.g. Road Trip Crew)" aria-label="New circle name" />
+            <select id="circlePreset" class="admin-filter-input circle-preset" aria-label="Start with the options of">
+              <option value="friends">Like Friends</option>
+              <option value="family">Like Family</option>
+            </select>
             <button class="btn-primary-pill btn-sm" type="submit">Create circle</button>
           </form>
           <div id="adminCirclesList" class="pa-list"></div>
@@ -1467,6 +1471,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=68"></script>
+  <script src="/static/app.js?v=69"></script>
 </body>
 </html>

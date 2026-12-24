@@ -6025,3 +6025,20 @@ button.pa-row {
 :root[data-theme="dark"] .btn-danger:hover,
 :root[data-theme="dark"] .wifi-remove-btn:hover { background: #3a1e1f; border-color: #4a2526; color: var(--danger); }
 :root[data-theme="dark"] .obs-error-msg { color: var(--danger); }
+
+/* Admin > Circles: a row that opens to its options */
+.circle-open { border: 0; background: none; font: inherit; color: inherit; text-align: left; padding: 0; cursor: pointer; }
+.circle-open:focus-visible { outline: 2px solid var(--ink); outline-offset: 4px; border-radius: 4px; }
+.circle-row .pa-chev { cursor: pointer; }
+.pa-detail.circle-detail { padding-left: 16px; padding-top: 10px; }
+.switch-row.is-disabled { opacity: 0.5; cursor: default; }
+.people-toolbar .circle-preset { flex: 0 0 auto; width: auto; }
+/* The ⋯ menu on the last circle must not be cut off by the list's rounded box. */
+#adminCirclesList { overflow: visible; }
+#adminCirclesList .pa-item:first-child > .pa-row { border-radius: 11px 11px 0 0; }
+#adminCirclesList .pa-item:last-child > :last-child { border-radius: 0 0 11px 11px; }
+#adminCirclesList .pa-item:first-child:last-child > .pa-row:last-child { border-radius: 11px; }
+@media (max-width: 640px) {
+  .people-toolbar #circleNameInput { flex: 1 1 100%; }
+  .people-toolbar .circle-preset { flex: 1 1 auto; }
+}
