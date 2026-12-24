@@ -2588,6 +2588,67 @@ pub async fn run_self_tests() -> Result<(), String> {
         };
         assert!(!titles(&v).iter().any(|t| t.contains("server error")), "{:?}", titles(&v));
 
+        // The settings form sends every setting on each save: only real changes are logged.
+        let porch = state.db.create_frame("Porch", "", "landscape", 24, false, false, "spectra6_73", false)?;
+        state.db.add_frame_membership_keep_higher(&porch.id, &boss.id, "owner", "test")?;
+        let save = |uid: &str, method: &str, path: &str, body: Value| {
+            let app = app.clone();
+            let req = Request::builder()
+                .method(method)
+                .uri(format!("/api/frames/{}{path}", porch.id))
+                .header(header::COOKIE, format!("{}={}", auth::SESSION_COOKIE, auth::create_session_cookie(&cfg, uid)))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            async move { send(&app, req).await.0 }
+        };
+        let logged = || -> Vec<String> {
+            let mut l: Vec<String> = state.db.ops_recent(&["admin"], 40).iter().map(|r| json!(r)["what"].as_str().unwrap().to_string())
+                .filter(|w| w.contains("Porch") || w.contains("Deck")).collect();
+            l.reverse();
+            l
+        };
+        let form = json!({
+            "name": "Porch", "subtitle": "", "orientation": "landscape", "refresh_hours": 24,
+            "checkin_minutes": porch.checkin_minutes, "shuffle": porch.shuffle, "guest_mode": porch.guest_mode,
+            "allow_friend_notes": porch.allow_friend_notes, "friend_photo_mode": porch.friend_photo_mode,
+            "is_nsfw": porch.is_nsfw, "firmware_channel": "stable", "display_profile": "spectra6_73",
+        });
+        assert_eq!(save(&boss.id, "PATCH", "", form.clone()).await, StatusCode::OK);
+        assert_eq!(logged(), Vec::<String>::new(), "saving without changes logs nothing");
+        let mut edit = form.clone();
+        for (k, v) in [
+            ("name", json!("Deck")), ("subtitle", json!("by the secret door")), ("refresh_hours", json!(12)),
+            ("checkin_minutes", json!(if porch.checkin_minutes == 60 { 15 } else { 60 })), ("shuffle", json!(!porch.shuffle)),
+        ] {
+            edit[k] = v;
+        }
+        assert_eq!(save(&boss.id, "PATCH", "", edit.clone()).await, StatusCode::OK);
+        let l = logged();
+        assert_eq!(l.len(), 5, "{l:#?}");
+        assert_eq!(l[0], "Renamed the frame Porch to Deck");
+        assert_eq!(l[1], "Changed the location text for Deck");
+        assert_eq!(l[2], "Set photo changes for Deck to every 12 hours (was daily)");
+        assert!(l[3].starts_with("Set checking for new photos for Deck to every"), "{l:#?}");
+        // A refused save changes and logs nothing.
+        let mut bad = edit.clone();
+        bad["checkin_minutes"] = json!(7);
+        bad["name"] = json!("Nope");
+        assert_eq!(save(&boss.id, "PATCH", "", bad).await, StatusCode::BAD_REQUEST);
+        assert_eq!(state.db.get_frame(&porch.id)?.unwrap().name, "Deck");
+        let wifi = json!({ "networks": [{ "ssid": "SecretNet", "password": "longenough" }], "allow_open_wifi": false });
+        assert_eq!(save(&boss.id, "PUT", "/wifi", wifi).await, StatusCode::OK);
+        assert_eq!(logged().last().unwrap(), "Saved Wi-Fi networks for Deck");
+        // An owner who isn't an admin: their settings are their business.
+        state.db.add_frame_membership_keep_higher(&porch.id, &pat.id, "owner", "test")?;
+        let n = logged().len();
+        assert_eq!(save(&pat.id, "PATCH", "", json!({ "refresh_hours": 48 })).await, StatusCode::OK);
+        assert_eq!(logged().len(), n);
+        assert_eq!(save(&boss.id, "PATCH", &format!("/members/{}", pat.id), json!({ "role": "viewer" })).await, StatusCode::OK);
+        assert_eq!(save(&boss.id, "DELETE", &format!("/members/{}", pat.id), json!({})).await, StatusCode::OK);
+        let l = logged();
+        assert_eq!(&l[n..], ["Changed Pat on Deck to: can view", "Turned off hidden photos for Pat on Deck", "Stopped sharing Deck with Pat"]);
+
         // Repeats of one error share a line but still count.
         for _ in 0..3 {
             state.db.ops_add("error", "", "GET /api/frames failed (500)");

@@ -2,7 +2,7 @@
 //! who changed what, server errors and restarts, and whether notifications are arriving.
 
 use crate::auth::SessionUser;
-use crate::db::{utc_now_iso, Database};
+use crate::db::{utc_now_iso, Database, FrameRow};
 use crate::AppState;
 use chrono::{Duration, Utc};
 use rusqlite::{params, OptionalExtension};
@@ -147,6 +147,83 @@ pub fn audit(state: &AppState, who: &SessionUser, what: impl AsRef<str>) {
         who.name.trim()
     };
     state.db.ops_add("admin", actor, what.as_ref());
+}
+
+/// Logs what an admin really changed on a frame: one line per setting, nothing for a save
+/// that left it alone. Owners who aren't admins keep their frame's settings to themselves.
+pub fn audit_frame(state: &AppState, who: &SessionUser, before: &FrameRow, after: &FrameRow) {
+    if who.is_admin() {
+        for line in frame_changes(before, after) {
+            audit(state, who, line);
+        }
+    }
+}
+
+/// The settings that differ, in the words the settings form uses. What someone typed as the
+/// location, and Wi-Fi names, are left out: only that they changed.
+pub fn frame_changes(before: &FrameRow, after: &FrameRow) -> Vec<String> {
+    let name = &after.name;
+    let mut out = Vec::new();
+    if before.name != *name {
+        out.push(format!("Renamed the frame {} to {name}", before.name));
+    }
+    if before.subtitle != after.subtitle {
+        out.push(format!("Changed the location text for {name}"));
+    }
+    let mut set = |label: &str, old: String, new: String| {
+        if old != new {
+            out.push(format!("Set {label} for {name} to {new} (was {old})"));
+        }
+    };
+    let board = |f: &FrameRow| crate::config::resolve_board_spec(f.board_id.as_deref()).short_name.to_string();
+    let display = |f: &FrameRow| crate::displays::get_profile(Some(&f.display_profile)).short_name.to_string();
+    set("the display", display(before), display(after));
+    set("the controller board", board(before), board(after));
+    set("the orientation", before.orientation.clone(), after.orientation.clone());
+    set("photo changes", photo_every(before.refresh_hours), photo_every(after.refresh_hours));
+    set("checking for new photos", check_every(before.checkin_minutes), check_every(after.checkin_minutes));
+    set("photos from friends", friend_mode(before), friend_mode(after));
+    set("the firmware channel", before.firmware_channel.clone(), after.firmware_channel.clone());
+    for (label, old, new) in [
+        ("shuffle", before.shuffle, after.shuffle),
+        ("Guest Mode", before.guest_mode, after.guest_mode),
+        ("notes from friends", before.allow_friend_notes, after.allow_friend_notes),
+        ("open Wi-Fi", before.allow_open_wifi, after.allow_open_wifi),
+    ] {
+        if old != new {
+            out.push(format!("Turned {} {label} for {name}", if new { "on" } else { "off" }));
+        }
+    }
+    if before.is_nsfw != after.is_nsfw {
+        out.push(format!("{} the whole frame {name}", if after.is_nsfw { "Hid" } else { "Stopped hiding" }));
+    }
+    out
+}
+
+fn photo_every(hours: i64) -> String {
+    match hours {
+        24 => "daily".into(),
+        168 => "weekly".into(),
+        h => format!("every {h} hours"),
+    }
+}
+
+fn check_every(mins: i64) -> String {
+    match mins {
+        0 => "only when the photo changes".into(),
+        60 => "every hour".into(),
+        m if m < 60 => format!("every {m} minutes"),
+        m => format!("every {} hours", m / 60),
+    }
+}
+
+fn friend_mode(f: &FrameRow) -> String {
+    match f.friend_photo_mode.as_str() {
+        "approve" => "ask first",
+        "auto" => "always allow",
+        _ => "off",
+    }
+    .into()
 }
 
 /// (free, total) bytes on the disk holding `path`.

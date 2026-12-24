@@ -1444,7 +1444,7 @@ pub async fn api_update_frame(
     Json(body): Json<FrameUpdateIn>,
 ) -> Result<Json<Value>, ApiError> {
     let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
-    let _existing = state
+    let before = state
         .db
         .get_frame(&frame_id)
         .map_err(db_err)?
@@ -1503,6 +1503,9 @@ pub async fn api_update_frame(
             return Err(err(StatusCode::BAD_REQUEST, "Frame name must be 1..60 chars"));
         }
     }
+    if body.checkin_minutes.is_some_and(|m| !CHECKIN_STEPS.contains(&m)) {
+        return Err(err(StatusCode::BAD_REQUEST, "Unsupported check-in interval"));
+    }
     let new_token = if body.rotate_token {
         Some(crypto::random_token_urlsafe(24))
     } else {
@@ -1532,17 +1535,7 @@ pub async fn api_update_frame(
     if body.rotate_token {
         crate::ops::audit(&state, &user, format!("Made a new device token for {}", updated.name));
     }
-    if let Some(ref ch) = body.firmware_channel {
-        crate::ops::audit(&state, &user, format!("Set {}'s firmware channel to {ch}", updated.name));
-    }
-    if eff_role == "admin" && body.is_nsfw.is_some() {
-        let what = if updated.is_nsfw { "Marked {} as 18+" } else { "Unmarked {} as 18+" };
-        crate::ops::audit(&state, &user, what.replace("{}", &updated.name));
-    }
     if let Some(m) = body.checkin_minutes {
-        if !CHECKIN_STEPS.contains(&m) {
-            return Err(err(StatusCode::BAD_REQUEST, "Unsupported check-in interval"));
-        }
         updated = state
             .db
             .set_frame_checkin_minutes(&frame_id, m)
@@ -1571,6 +1564,7 @@ pub async fn api_update_frame(
         }
     }
 
+    crate::ops::audit_frame(&state, &user, &before, &updated);
     Ok(Json(json!({
         "frame": serialize_frame(&updated, user.is_admin(), !fleet_ops_only, Some(&eff_role))
     })))
@@ -1656,19 +1650,29 @@ pub async fn api_set_friend_sender_rule(
     Json(body): Json<FriendSenderRuleIn>,
 ) -> Result<Json<Value>, ApiError> {
     let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
-    if state.db.get_frame(&frame_id).map_err(db_err)?.is_none() {
-        return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
-    }
+    let frame = state
+        .db
+        .get_frame(&frame_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
     auth::require_frame_access(&user, &frame_id, "owner", &state.db).map_err(from_auth_err)?;
     let rule = match body.rule.as_str() {
         "ask" | "auto" | "block" => body.rule.as_str(),
         _ => return Err(err(StatusCode::BAD_REQUEST, "Rule must be ask, auto, or block")),
     };
     let senders = state.db.list_frame_friend_senders(&frame_id).map_err(db_err)?;
-    if !senders.iter().any(|s| s.user_id == target_id) {
+    let Some(sender) = senders.iter().find(|s| s.user_id == target_id) else {
         return Err(err(StatusCode::NOT_FOUND, "That person isn't a friend who can send to this frame"));
-    }
+    };
     state.db.set_frame_friend_rule(&frame_id, &target_id, rule).map_err(db_err)?;
+    if user.is_admin() && sender.rule != rule {
+        let what = match rule {
+            "auto" => "Always allow",
+            "block" => "Block",
+            _ => "Follow the usual setting for",
+        };
+        crate::ops::audit(&state, &user, format!("{what} photos from {} on {}", sender.name, frame.name));
+    }
     Ok(Json(json!({ "user_id": target_id, "rule": rule })))
 }
 
@@ -1687,6 +1691,45 @@ pub struct FrameMemberPatchIn {
     pub can_view_sensitive: Option<bool>,
 }
 
+/// Logs who an admin shared a frame with, or stopped sharing it with.
+fn audit_sharing(
+    state: &AppState,
+    who: &auth::SessionUser,
+    frame_id: &str,
+    before: &[crate::db::FrameMemberDetail],
+    after: &[crate::db::FrameMemberDetail],
+) {
+    let Ok(Some(frame)) = state.db.get_frame(frame_id) else { return };
+    if !who.is_admin() {
+        return;
+    }
+    let name = |m: &crate::db::FrameMemberDetail| {
+        if m.name.trim().is_empty() { m.email.clone() } else { m.name.clone() }
+    };
+    let can = |role: &str| match role {
+        "owner" => "owner",
+        "viewer" => "can view",
+        _ => "can view and upload",
+    };
+    for m in after {
+        match before.iter().find(|b| b.user_id == m.user_id) {
+            None => crate::ops::audit(state, who, format!("Shared {} with {} ({})", frame.name, name(m), can(&m.role))),
+            Some(b) => {
+                if b.role != m.role {
+                    crate::ops::audit(state, who, format!("Changed {} on {} to: {}", name(m), frame.name, can(&m.role)));
+                }
+                if b.can_view_sensitive != m.can_view_sensitive {
+                    let turned = if m.can_view_sensitive { "on" } else { "off" };
+                    crate::ops::audit(state, who, format!("Turned {turned} hidden photos for {} on {}", name(m), frame.name));
+                }
+            }
+        }
+    }
+    for m in before.iter().filter(|b| !after.iter().any(|m| m.user_id == b.user_id)) {
+        crate::ops::audit(state, who, format!("Stopped sharing {} with {}", frame.name, name(m)));
+    }
+}
+
 pub async fn api_add_frame_member(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1703,6 +1746,7 @@ pub async fn api_add_frame_member(
         "owner" => "owner",
         _ => "editor",
     };
+    let before = state.db.list_frame_members(&frame_id).map_err(db_err)?;
     let ok = state
         .db
         .owner_upsert_frame_member(&frame_id, &user.id, &body.user_id, role, body.can_view_sensitive)
@@ -1714,6 +1758,7 @@ pub async fn api_add_frame_member(
         ));
     }
     let members = state.db.list_frame_members(&frame_id).map_err(db_err)?;
+    audit_sharing(&state, &user, &frame_id, &before, &members);
     let eligible_peers = state
         .db
         .list_eligible_circle_peers(&user.id, &frame_id)
@@ -1735,6 +1780,7 @@ pub async fn api_update_frame_member(
         return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
     }
     auth::require_frame_access(&user, &frame_id, "owner", &state.db).map_err(from_auth_err)?;
+    let before = state.db.list_frame_members(&frame_id).map_err(db_err)?;
     match state.db.owner_update_frame_member(
         &frame_id,
         &target_user_id,
@@ -1746,6 +1792,7 @@ pub async fn api_update_frame_member(
         Err(msg) => return Err(err(StatusCode::BAD_REQUEST, msg)),
     }
     let members = state.db.list_frame_members(&frame_id).map_err(db_err)?;
+    audit_sharing(&state, &user, &frame_id, &before, &members);
     let eligible_peers = state
         .db
         .list_eligible_circle_peers(&user.id, &frame_id)
@@ -1766,12 +1813,14 @@ pub async fn api_remove_frame_member(
         return Err(err(StatusCode::NOT_FOUND, "Frame not found"));
     }
     auth::require_frame_access(&user, &frame_id, "owner", &state.db).map_err(from_auth_err)?;
+    let before = state.db.list_frame_members(&frame_id).map_err(db_err)?;
     match state.db.owner_remove_frame_member(&frame_id, &target_user_id) {
         Ok(true) => {}
         Ok(false) => return Err(err(StatusCode::NOT_FOUND, "Member not found")),
         Err(msg) => return Err(err(StatusCode::BAD_REQUEST, msg)),
     }
     let members = state.db.list_frame_members(&frame_id).map_err(db_err)?;
+    audit_sharing(&state, &user, &frame_id, &before, &members);
     let eligible_peers = state
         .db
         .list_eligible_circle_peers(&user.id, &frame_id)
@@ -1837,7 +1886,7 @@ pub async fn api_put_frame_wifi(
     Json(body): Json<FrameWifiUpdateIn>,
 ) -> Result<Json<Value>, ApiError> {
     let user = auth::require_user(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
-    let _frame = state
+    let before = state
         .db
         .get_frame(&frame_id)
         .map_err(db_err)?
@@ -1853,6 +1902,10 @@ pub async fn api_put_frame_wifi(
         .db
         .set_frame_wifi(&frame_id, &items, body.allow_open_wifi, user.is_admin())
         .map_err(db_err)?;
+    crate::ops::audit_frame(&state, &user, &before, &updated);
+    if user.is_admin() && updated.wifi_version != before.wifi_version {
+        crate::ops::audit(&state, &user, format!("Saved Wi-Fi networks for {}", updated.name));
+    }
     Ok(Json(json!({
         "frame": serialize_frame(&updated, user.is_admin(), true, Some(&eff_role)),
         "networks": nets,
