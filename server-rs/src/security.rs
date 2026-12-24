@@ -280,7 +280,8 @@ pub async fn security_middleware(
         .record_request(method.as_str(), &path, status_u16, elapsed_ms);
 
     // Server errors are kept in the database so they're still there after a restart.
-    if status_u16 >= 500 {
+    // 503 is our own "not set up" answer (no Google sign-in, no firmware built), not a failure.
+    if status_u16 >= 500 && status_u16 != 503 {
         let group = crate::metrics::MetricsCollector::normalize_route(&path);
         state.db.ops_add("error", "", &format!("{method} {group} failed ({status_u16})"));
     }
