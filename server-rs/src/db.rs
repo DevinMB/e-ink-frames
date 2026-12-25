@@ -3619,6 +3619,10 @@ impl Database {
             } else if !is_req {
                 incoming.push(peer);
             } else {
+                // They haven't said yes: the circle list doesn't show emails, so neither does this.
+                if !peer.name.trim().is_empty() {
+                    peer.email.clear();
+                }
                 outgoing.push(peer);
             }
         }

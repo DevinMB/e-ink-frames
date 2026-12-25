@@ -161,6 +161,11 @@ fn serialize_frame(
         "created_at": f.created_at,
     });
 
+    // Fleet views (no cover) are for running the frames, not for reading people's notes.
+    if !include_cover {
+        obj["latest_note_body"] = Value::Null;
+        obj["latest_note_author"] = Value::Null;
+    }
     if eff_role == "owner" || eff_role == "admin" || include_admin_secrets {
         if let Some(m) = obj.as_object_mut() {
             m.insert("token".to_string(), json!(f.token));
@@ -1607,8 +1612,14 @@ pub async fn api_list_frame_members(
     }
     let eff_role =
         auth::require_frame_access(&user, &frame_id, "viewer", &state.db).map_err(from_auth_err)?;
-    let members = state.db.list_frame_members(&frame_id).map_err(db_err)?;
-    let eligible_peers = if eff_role == "owner" || eff_role == "admin" {
+    let can_manage = eff_role == "owner" || eff_role == "admin";
+    let mut members = state.db.list_frame_members(&frame_id).map_err(db_err)?;
+    if !can_manage {
+        // Two people a frame is shared with may be from different circles, so they don't get
+        // each other's names from here.
+        members.retain(|m| m.user_id == user.id);
+    }
+    let eligible_peers = if can_manage {
         state
             .db
             .list_eligible_circle_peers(&user.id, &frame_id)
@@ -1619,7 +1630,7 @@ pub async fn api_list_frame_members(
     Ok(Json(json!({
         "members": members,
         "eligible_peers": eligible_peers,
-        "can_manage": eff_role == "owner" || eff_role == "admin",
+        "can_manage": can_manage,
     })))
 }
 
@@ -1842,7 +1853,7 @@ pub async fn api_get_frame_wifi(
         .get_frame(&frame_id)
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
-    auth::require_frame_access(&user, &frame_id, "viewer", &state.db).map_err(from_auth_err)?;
+    auth::require_frame_access(&user, &frame_id, "editor", &state.db).map_err(from_auth_err)?;
     let nets = state.db.list_frame_wifi(&frame_id, false).map_err(db_err)?;
     // What the board itself reported at its last check-in: names only, never passwords.
     let on_frame_ssids: Vec<String> = frame
@@ -3034,12 +3045,19 @@ pub async fn api_create_frame_note(
     }
 
     let overlay = frame_draws_note_overlay(&frame);
+    // A note only ever goes on an approved photo its author may see: older firmware shows
+    // that photo on the screen along with the note.
+    let can_use = |p: &PhotoRow| {
+        p.approval_status == "approved"
+            && (!p.is_sensitive || state.db.can_user_see_photo(&frame_id, &p.id, &user.id).unwrap_or(false))
+    };
     let mut target_photo = None;
     if let Some(ref pid) = body.photo_id {
-        target_photo = state.db.get_photo(&frame_id, pid).map_err(db_err)?;
+        target_photo = state.db.get_photo(&frame_id, pid).map_err(db_err)?.filter(can_use);
     }
     if target_photo.is_none() && !overlay {
-        let photos = state.db.list_photos(&frame_id).map_err(db_err)?;
+        let mut photos = state.db.list_photos(&frame_id).map_err(db_err)?;
+        photos.retain(can_use);
         if let Some(ref pinned) = frame.pinned_photo_id {
             target_photo = photos.iter().find(|p| &p.id == pinned).cloned();
         }
@@ -3924,6 +3942,7 @@ pub async fn api_pin_photo(
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
     let eff_role =
         auth::require_frame_access(&user, &frame_id, "editor", &state.db).map_err(from_auth_err)?;
+    require_photo_visible(&state, &frame_id, &photo_id, &user.id)?;
     if state
         .db
         .get_photo(&frame_id, &photo_id)
@@ -3978,6 +3997,7 @@ pub async fn api_get_photo_render_opts(
         .map_err(db_err)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
     auth::require_frame_access(&user, &frame_id, "editor", &state.db).map_err(from_auth_err)?;
+    require_photo_visible(&state, &frame_id, &photo_id, &user.id)?;
     let photo = state
         .db
         .get_photo(&frame_id, &photo_id)
