@@ -186,7 +186,7 @@ pub async fn notify_users(db: &Database, cfg: &AppConfig, user_ids: &[String], n
         }
     };
     let subject = push_subject(cfg);
-    let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build() {
+    let client = match push_client() {
         Ok(c) => c,
         Err(_) => return,
     };
@@ -227,6 +227,14 @@ pub async fn notify_users(db: &Database, cfg: &AppConfig, user_ids: &[String], n
             }
         }
     }
+}
+
+/// Never follows redirects: `endpoint_allowed` only vouches for the address it checked.
+fn push_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
 }
 
 /// Posts one encrypted message. Services differ in how strictly they check the optional
@@ -432,5 +440,27 @@ mod tests {
         assert!(!endpoint_allowed("https://fcm.googleapis.com:8443/x"));
         assert!(!endpoint_allowed("https://user@fcm.googleapis.com/x"));
         assert!(!endpoint_allowed("https://localhost/x"));
+    }
+
+    /// Only known push services are allowed, so a redirect must not lead anywhere else.
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        use axum::{response::Redirect, routing::{any, post}, Router};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let reached = Arc::new(AtomicBool::new(false));
+        let flag = reached.clone();
+        let app = Router::new()
+            .route("/push", post(|| async { Redirect::temporary("/elsewhere") }))
+            .route("/elsewhere", any(move || {
+                flag.store(true, Ordering::SeqCst);
+                async { "ok" }
+            }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let r = deliver(&push_client().unwrap(), &format!("{base}/push"), "vapid x", b"x", "t").await.unwrap();
+        assert_eq!(r.status().as_u16(), 307);
+        assert!(!reached.load(Ordering::SeqCst), "the redirect was followed");
     }
 }
