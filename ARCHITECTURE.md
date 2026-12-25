@@ -5,7 +5,7 @@ Three 7.3" E Ink Spectra 6 DIY battery-powered frames backed by a lightweight se
 
 ---
 
-## 1. Self-Hosted Photo Hub (Docker / FastAPI + SQLite)
+## 1. Self-Hosted Photo Hub (Docker / Rust + SQLite)
 - **Web Upload UI (Mobile-friendly):**
   - Separate album/feed for each frame (e.g., `living-room`, `travel-frame`, `kitchen`), plus multi-select checkboxes to push one photo to multiple frames at once.
   - Interactive **crop + Spectra 6 dithering preview** before saving, so faces/colors look great on the 6-color e-ink screen.

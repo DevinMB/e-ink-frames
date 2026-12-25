@@ -6,7 +6,7 @@ Three battery-powered **7.3" E Ink Spectra 6** full-color photo frames — inclu
 - **Hardware:** Waveshare ESP32-S3-PhotoPainter 7.3" Spectra 6 (16 MB Flash, 8 MB PSRAM, AXP2101 PMIC, 4-bit SDIO microSD, 800×480 6-color E Ink)
 
 ## What's Inside
-- **[`server/`](server/README.md)** — Self-hosted FastAPI + SQLite web app (**FrameHub**):
+- **[`server-rs/`](server/README.md)** — Self-hosted Rust (Axum) + SQLite web app (**FrameHub**), with the web pages in `server/app/static/`:
   - Separate albums & Bearer-token feeds per frame (`Living Room`, `Travel Frame`, `Kitchen`, or any custom frames you add)
   - Single-photo interactive pan/zoom crop studio with live 6-color Floyd-Steinberg Spectra 6 preview + multi-photo batch uploader
   - Optional `ADMIN_PASSWORD` session login for public HTTPS deployment + Home Assistant low-battery webhook alerts
@@ -19,7 +19,7 @@ Three battery-powered **7.3" E Ink Spectra 6** full-color photo frames — inclu
   - Ornate baroque filigree front bezel (`filigree_front_bezel.stl`)
   - Magnetic core backplate with 6× 12×3 mm N52 magnet pockets & 6× silicone anti-slip recesses (`photopainter_magnetic_backplate.stl`)
   - Snap-in desk kickstand, optional stock wood-frame magnet adapter plate, and 15-minute tolerance test coupon
-- **CI/CD & Security:** Automated GitHub Actions (`.github/workflows/ci.yml`: build → `pytest` inside image → `HEALTHCHECK` smoke test → Trivy CVE scan → GHCR push) + Dependabot updates.
+- **CI/CD & Security:** Automated GitHub Actions (`.github/workflows/ci.yml`: build and `cargo test` → self-test inside the image → `HEALTHCHECK` smoke test → Trivy CVE scan → GHCR push) + Dependabot updates.
 
 ## Privacy & Security
 - **Private by default:** only people you give access to a frame can see its photos. Friends can send a photo but never see your album, and their photos wait for your OK.
@@ -34,6 +34,13 @@ The same list is in the app at `/privacy`.
 
 ## Quick Start (Local)
 ```bash
-docker compose -f server/docker-compose.yml up -d --build
+docker build -t framehub .
+docker run -d --name framehub -p 127.0.0.1:8088:8088 \
+  -e ADMIN_PASSWORD='choose-a-long-password' \
+  -v framehub-data:/data framehub
 ```
 Open `http://localhost:8088` (use `localhost` or HTTPS in Chrome/Edge for browser USB flashing).
+
+- **Always set `ADMIN_PASSWORD` or Google sign-in.** With neither, anyone who can reach the server is an admin.
+- Restarting signs you out. To stay signed in, set `AUTH_SECRET` to a long random value from the start and keep it: it also protects saved Wi-Fi passwords.
+- The password only works from the home network. For access from anywhere, set up Google sign-in and HTTPS.

@@ -8,14 +8,13 @@ A lightweight, self-hosted Docker web app for curating separate photo albums for
 - **Server-side Spectra 6 binary encoding:** Outputs exact 4-bit packed Spectra 6 E6 payloads (`192,000` bytes raw + `gzip`-compressed `~70–120 KB`) so the XIAO ESP32-S3 Plus stores ~60–140 photos right in its 16 MB internal flash with zero SD card.
 - **Offline-first ESP32 sync API & telemetry:** Tracks battery %, last check-in time, flash storage budget, and "pin next" priority photo.
 
-## Quick Start (Docker)
+## What's in this folder
+The server itself is written in Rust and lives in [`server-rs/`](../server-rs). This folder holds what it serves:
 
-```bash
-cd server
-docker compose up -d --build
-```
+- `app/static/` — the web app
+- `app/firmware_dist/` — the built firmware that frames download
 
-Open **http://localhost:8088** (or your server IP on port `8088`). All data (SQLite DB + processed photos) is persisted in `./data/`.
+To run it, see [Quick Start](../README.md#quick-start-local).
 
 ## ESP32-S3 Device Sync Endpoints
 
