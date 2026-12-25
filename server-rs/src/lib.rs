@@ -1552,10 +1552,10 @@ pub async fn run_self_tests() -> Result<(), String> {
     assert_eq!(serde_json::from_slice::<Value>(&cb2).unwrap()["public_key"], pk.as_str(), "one key for the site");
     {
         use base64::Engine;
-        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        use p256::elliptic_curve::sec1::ToSec1Point;
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        let ua = p256::SecretKey::random(&mut rand::rngs::OsRng);
-        let p256dh = b64.encode(ua.public_key().to_encoded_point(false).as_bytes());
+        let ua = crate::push::new_secret_key();
+        let p256dh = b64.encode(ua.public_key().to_sec1_point(false).as_bytes());
         let auth = b64.encode([7u8; 16]);
         let sub = |ep: &str| json!({ "endpoint": ep, "keys": { "p256dh": p256dh, "auth": auth } }).to_string();
         // Only real push services are accepted (no making the server call arbitrary URLs).

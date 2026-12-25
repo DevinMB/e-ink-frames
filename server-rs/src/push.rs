@@ -12,7 +12,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine;
 use hkdf::Hkdf;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::{PublicKey, SecretKey};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -51,6 +51,18 @@ pub fn keys_valid(p256dh: &str, auth: &str) -> bool {
     pk.len() == 65 && au.len() == 16 && PublicKey::from_sec1_bytes(&pk).is_ok()
 }
 
+/// A fresh P-256 private key from the operating system's random source. Almost any 32 bytes
+/// are a valid key; the rare ones that aren't are drawn again.
+pub fn new_secret_key() -> SecretKey {
+    loop {
+        let mut raw = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut raw);
+        if let Ok(sk) = SecretKey::from_slice(&raw) {
+            return sk;
+        }
+    }
+}
+
 fn load_or_create_key(db: &Database, cfg: &AppConfig) -> Result<SecretKey, String> {
     if let Some(enc) = db.setting_get(VAPID_SETTING) {
         let stored = crate::crypto::decrypt_secret(&enc, cfg)
@@ -66,7 +78,7 @@ fn load_or_create_key(db: &Database, cfg: &AppConfig) -> Result<SecretKey, Strin
         tracing::warn!("push: stored VAPID key unreadable (secret changed?); generating a new one");
         let _ = db.delete_all_push_subscriptions();
     }
-    let sk = SecretKey::random(&mut rand::rngs::OsRng);
+    let sk = new_secret_key();
     let enc = crate::crypto::encrypt_secret(&B64.encode(sk.to_bytes()), cfg)?;
     db.setting_set(VAPID_SETTING, Some(&enc))?;
     Ok(sk)
@@ -75,7 +87,7 @@ fn load_or_create_key(db: &Database, cfg: &AppConfig) -> Result<SecretKey, Strin
 /// The public "application server key" the browser needs to subscribe (base64url, 65 bytes).
 pub fn public_key(db: &Database, cfg: &AppConfig) -> Result<String, String> {
     let sk = load_or_create_key(db, cfg)?;
-    Ok(B64.encode(sk.public_key().to_encoded_point(false).as_bytes()))
+    Ok(B64.encode(sk.public_key().to_sec1_point(false).as_bytes()))
 }
 
 /// RFC 8291 payload encryption. Returns the request body (header + one record).
@@ -84,8 +96,8 @@ pub fn encrypt_payload(p256dh: &str, auth: &str, plaintext: &[u8]) -> Result<Vec
     let auth_secret = B64.decode(auth.trim_end_matches('=')).map_err(|_| "bad auth")?;
     let ua_pub = PublicKey::from_sec1_bytes(&ua_pub_bytes).map_err(|_| "bad p256dh")?;
 
-    let as_secret = SecretKey::random(&mut rand::rngs::OsRng);
-    let as_pub = as_secret.public_key().to_encoded_point(false);
+    let as_secret = new_secret_key();
+    let as_pub = as_secret.public_key().to_sec1_point(false);
     let shared = p256::ecdh::diffie_hellman(as_secret.to_nonzero_scalar(), ua_pub.as_affine());
 
     let mut salt = [0u8; 16];
@@ -130,7 +142,7 @@ pub fn vapid_header(sk: &SecretKey, endpoint: &str, subject: &str) -> Result<Str
     let claims = B64.encode(serde_json::json!({ "aud": aud, "exp": exp, "sub": subject }).to_string());
     let signing_input = format!("{header}.{claims}");
     let sig: Signature = SigningKey::from(sk).sign(signing_input.as_bytes());
-    let k = B64.encode(sk.public_key().to_encoded_point(false).as_bytes());
+    let k = B64.encode(sk.public_key().to_sec1_point(false).as_bytes());
     Ok(format!("vapid t={signing_input}.{}, k={k}", B64.encode(sig.to_bytes())))
 }
 
@@ -329,7 +341,7 @@ mod tests {
         let ct = &body[21 + idlen..];
         let as_pub = PublicKey::from_sec1_bytes(as_pub_bytes).unwrap();
         let shared = p256::ecdh::diffie_hellman(ua_secret.to_nonzero_scalar(), as_pub.as_affine());
-        let ua_pub = ua_secret.public_key().to_encoded_point(false);
+        let ua_pub = ua_secret.public_key().to_sec1_point(false);
         let mut info = b"WebPush: info\0".to_vec();
         info.extend_from_slice(ua_pub.as_bytes());
         info.extend_from_slice(as_pub_bytes);
@@ -347,10 +359,10 @@ mod tests {
 
     #[test]
     fn payload_round_trips_through_browser_decryption() {
-        let ua = SecretKey::random(&mut rand::rngs::OsRng);
+        let ua = new_secret_key();
         let mut auth = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut auth);
-        let p256dh = B64.encode(ua.public_key().to_encoded_point(false).as_bytes());
+        let p256dh = B64.encode(ua.public_key().to_sec1_point(false).as_bytes());
         let auth_b64 = B64.encode(auth);
         assert!(keys_valid(&p256dh, &auth_b64));
         let msg = br#"{"title":"Hi","body":"A photo is waiting"}"#;
@@ -361,7 +373,7 @@ mod tests {
     #[test]
     fn vapid_jwt_verifies_with_public_key() {
         use p256::ecdsa::{signature::Verifier, VerifyingKey};
-        let sk = SecretKey::random(&mut rand::rngs::OsRng);
+        let sk = new_secret_key();
         let h = vapid_header(&sk, "https://fcm.googleapis.com/fcm/send/abc", "https://example.com").unwrap();
         let t = h.strip_prefix("vapid t=").unwrap().split(", k=").next().unwrap();
         let (input, sig) = t.rsplit_once('.').unwrap();
@@ -462,5 +474,18 @@ mod tests {
         let r = deliver(&push_client().unwrap(), &format!("{base}/push"), "vapid x", b"x", "t").await.unwrap();
         assert_eq!(r.status().as_u16(), 307);
         assert!(!reached.load(Ordering::SeqCst), "the redirect was followed");
+    }
+
+    /// Every phone's sign-up is tied to the server's key pair, so a library update must read
+    /// the stored bytes back as the same pair. Key pair from RFC 8291, section 5.
+    #[test]
+    fn a_stored_key_keeps_its_public_key() {
+        let stored = "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw";
+        let sk = SecretKey::from_slice(&B64.decode(stored).unwrap()).unwrap();
+        assert_eq!(
+            B64.encode(sk.public_key().to_sec1_point(false).as_bytes()),
+            "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8"
+        );
+        assert_eq!(B64.encode(sk.to_bytes()), stored);
     }
 }
