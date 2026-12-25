@@ -1,5 +1,12 @@
 version: 2
 updates:
+  - package-ecosystem: cargo
+    directory: /server-rs
+    schedule: { interval: weekly, day: monday }
+    cooldown: { default-days: 14 }
+    groups:
+      updates:
+        update-types: [patch]
   - package-ecosystem: docker
     directory: /
     schedule: { interval: weekly, day: monday }
