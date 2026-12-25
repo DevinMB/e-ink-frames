@@ -19,7 +19,7 @@ sha2 = "0.10"
 hex = "0.4"
 p256 = { version = "0.14", features = ["ecdh", "ecdsa"] }
 base64 = "0.22"
-rand = "0.8"
+rand = "0.10"
 subtle = "2.6"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
