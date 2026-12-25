@@ -14,7 +14,6 @@ use hkdf::Hkdf;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::{PublicKey, SecretKey};
-use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 
@@ -56,7 +55,7 @@ pub fn keys_valid(p256dh: &str, auth: &str) -> bool {
 pub fn new_secret_key() -> SecretKey {
     loop {
         let mut raw = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut raw);
+        crate::crypto::fill_random(&mut raw);
         if let Ok(sk) = SecretKey::from_slice(&raw) {
             return sk;
         }
@@ -101,7 +100,7 @@ pub fn encrypt_payload(p256dh: &str, auth: &str, plaintext: &[u8]) -> Result<Vec
     let shared = p256::ecdh::diffie_hellman(as_secret.to_nonzero_scalar(), ua_pub.as_affine());
 
     let mut salt = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut salt);
+    crate::crypto::fill_random(&mut salt);
 
     let mut key_info = b"WebPush: info\0".to_vec();
     key_info.extend_from_slice(&ua_pub_bytes);
@@ -121,7 +120,7 @@ pub fn encrypt_payload(p256dh: &str, auth: &str, plaintext: &[u8]) -> Result<Vec
     padded.push(0x02); // last-record delimiter
     let ct = Aes128Gcm::new_from_slice(&cek)
         .map_err(|_| "aes")?
-        .encrypt(Nonce::from_slice(&nonce), padded.as_slice())
+        .encrypt(&Nonce::from(nonce), padded.as_slice())
         .map_err(|_| "aes")?;
 
     let mut body = Vec::with_capacity(86 + ct.len());
@@ -352,7 +351,7 @@ mod tests {
         let mut nonce = [0u8; 12];
         prk.expand(b"Content-Encoding: aes128gcm\0", &mut cek).unwrap();
         prk.expand(b"Content-Encoding: nonce\0", &mut nonce).unwrap();
-        let mut pt = Aes128Gcm::new_from_slice(&cek).unwrap().decrypt(Nonce::from_slice(&nonce), ct).unwrap();
+        let mut pt = Aes128Gcm::new_from_slice(&cek).unwrap().decrypt(&Nonce::from(nonce), ct).unwrap();
         assert_eq!(pt.pop(), Some(0x02));
         pt
     }
@@ -361,7 +360,7 @@ mod tests {
     fn payload_round_trips_through_browser_decryption() {
         let ua = new_secret_key();
         let mut auth = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut auth);
+        crate::crypto::fill_random(&mut auth);
         let p256dh = B64.encode(ua.public_key().to_sec1_point(false).as_bytes());
         let auth_b64 = B64.encode(auth);
         assert!(keys_valid(&p256dh, &auth_b64));
