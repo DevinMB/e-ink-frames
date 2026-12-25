@@ -1,7 +1,6 @@
 //! Parameterized SQLite WAL database layer (100% drop-in compatible with existing FrameHub DBs).
 
 use chrono::Utc;
-use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -459,10 +458,11 @@ pub fn slugify(value: &str) -> String {
 }
 
 pub fn generate_adoption_code() -> String {
-    let mut rng = rand::rngs::OsRng;
-    let chars: String = (0..6)
-        .map(|_| ADOPTION_ALPHABET[rng.gen_range(0..ADOPTION_ALPHABET.len())] as char)
-        .collect();
+    // 32 characters divide 256 evenly, so every character is equally likely.
+    const _: () = assert!(ADOPTION_ALPHABET.len() == 32);
+    let mut raw = [0u8; 6];
+    crate::crypto::fill_random(&mut raw);
+    let chars: String = raw.iter().map(|b| ADOPTION_ALPHABET[*b as usize % 32] as char).collect();
     format!("{}-{}", &chars[0..3], &chars[3..6])
 }
 
@@ -5112,7 +5112,7 @@ impl Database {
         use base64::Engine;
         use sha2::{Digest, Sha256};
         let mut raw = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw);
+        crate::crypto::fill_random(&mut raw);
         let tok = format!(
             "{}{}",
             Self::DIARY_TOKEN_PREFIX,

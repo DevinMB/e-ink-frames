@@ -141,7 +141,7 @@ impl AppConfig {
             .to_string();
 
         let mut rng_bytes = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut rng_bytes);
+        crate::crypto::fill_random(&mut rng_bytes);
         let fallback_secret = hex::encode(rng_bytes);
 
         let media_dir = data_dir.join("media");

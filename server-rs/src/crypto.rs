@@ -7,7 +7,6 @@ use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use rand::RngCore;
 use sha2::Sha256;
 use std::fs;
 use std::path::Path;
@@ -63,7 +62,7 @@ fn get_wifi_key(cfg: &AppConfig) -> Result<[u8; 32], String> {
 
     // New key files are hex text, so trimming can never change them.
     let mut fresh = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut fresh);
+    fill_random(&mut fresh);
     let hex: String = fresh.iter().map(|b| format!("{b:02x}")).collect();
     write_secret_file(&key_file, hex.as_bytes())?;
     Ok(derive_key(hex.as_bytes()))
@@ -114,10 +113,10 @@ pub fn encrypt_secret(plaintext: &str, cfg: &AppConfig) -> Result<String, String
     let key = get_wifi_key(cfg)?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
     let mut nonce_bytes = [0u8; 12];
-    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    fill_random(&mut nonce_bytes);
+    let nonce = Nonce::from(nonce_bytes);
     let ct = cipher
-        .encrypt(nonce, plaintext.as_bytes())
+        .encrypt(&nonce, plaintext.as_bytes())
         .map_err(|_| "Encryption failure".to_string())?;
     let mut combined = Vec::with_capacity(12 + ct.len());
     combined.extend_from_slice(&nonce_bytes);
@@ -139,11 +138,11 @@ pub fn decrypt_secret(ciphertext: &str, cfg: &AppConfig) -> Result<String, Strin
     if raw.len() < 28 {
         return Err("Truncated encrypted secret".to_string());
     }
-    let (nonce_bytes, ct) = raw.split_at(12);
+    let (nonce_bytes, ct) = raw.split_first_chunk::<12>().ok_or("Truncated encrypted secret")?;
     let key = get_wifi_key(cfg)?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
     let pt = cipher
-        .decrypt(Nonce::from_slice(nonce_bytes), ct)
+        .decrypt(&Nonce::from(*nonce_bytes), ct)
         .map_err(|_| "Decryption failed".to_string())?;
     String::from_utf8(pt).map_err(|_| "Invalid UTF-8 secret".to_string())
 }
@@ -156,13 +155,46 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 pub fn hmac_sha256_hex(secret: &[u8], data: &[u8]) -> String {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(secret).expect("HMAC key length unrestricted");
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC key length unrestricted");
     mac.update(data);
     hex::encode(mac.finalize().into_bytes())
 }
 
+/// Fills `buf` from the operating system's random source. Every key, token and code in the
+/// app comes from here. Without randomness nothing safe can be made, so failing stops the request.
+pub fn fill_random(buf: &mut [u8]) {
+    getrandom::fill(buf).expect("the operating system's random source is unavailable");
+}
+
 pub fn random_token_urlsafe(num_bytes: usize) -> String {
     let mut buf = vec![0u8; num_bytes];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
+    fill_random(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Saved Wi-Fi passwords and the notification key must stay readable after a library
+    /// update. The stored value was made by a separate implementation (Python `cryptography`).
+    #[test]
+    fn stored_secrets_stay_readable() {
+        let raw = URL_SAFE
+            .decode("AAECAwQFBgcICQoLTeTtVTOWaG6DI-aoRqazZt_wwTXOef9JwELs4j-V2Bzb0sOpNA==")
+            .unwrap();
+        let key = derive_key(b"example-secret-for-tests");
+        let (nonce, ct) = raw.split_first_chunk::<12>().unwrap();
+        let pt = Aes256Gcm::new_from_slice(&key).unwrap().decrypt(&Nonce::from(*nonce), ct).unwrap();
+        assert_eq!(pt, b"correct horse battery");
+    }
+
+    /// Sign-in cookies are checked with this, so a change would sign everyone out. RFC 4231, case 2.
+    #[test]
+    fn signatures_match_the_standard() {
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
 }
