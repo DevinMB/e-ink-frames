@@ -4073,12 +4073,14 @@ function updatePowerSays() {
   const mins = POWER_STEPS[parseInt($("#setPower").value, 10)] ?? 0;
   const hours = parseInt($("#setRefreshHours").value, 10) || 24;
   const change = hours === 168 ? "once a week" : `every ${hours} hours`;
+  // Every photo change redraws the screen, so the shortest interval gets a battery note.
+  const often = hours <= 3 ? " Changing the photo this often uses more battery." : "";
   if (mins === 0) {
-    out.textContent = `Only when the photo changes (${change}). A “show next” or a new note waits until then, or until someone presses the button.`;
+    out.textContent = `Only when the photo changes (${change}). A “show next” or a new note waits until then, or until someone presses the button.${often}`;
   } else if (mins >= hours * 60) {
-    out.textContent = `Every ${fmtEvery(mins)}, but the photo already changes ${change}, so this works the same as the left end.`;
+    out.textContent = `Every ${fmtEvery(mins)}, but the photo already changes ${change}, so this works the same as the left end.${often}`;
   } else {
-    const cost = mins <= 15 ? " Uses the most battery." : mins <= 60 ? " Uses a little more battery." : "";
+    const cost = mins <= 15 ? " Uses the most battery." : often || (mins <= 60 ? " Uses a little more battery." : "");
     out.textContent = `Every ${fmtEvery(mins)}. A “show next” or a new note shows up within ${mins === 60 ? "an hour" : fmtEvery(mins)}.${cost}`;
   }
 }
