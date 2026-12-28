@@ -71,7 +71,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Static UI, PWA & Health
         .route("/", get(routes::serve_index))
         .route("/privacy", get(routes::serve_privacy))
-        .route("/static/*path", get(routes::serve_static))
+        .route("/static/{*path}", get(routes::serve_static))
         .route("/manifest.webmanifest", get(routes::serve_manifest))
         .route("/sw.js", get(routes::serve_sw))
         .route("/health", get(routes::health))
@@ -79,9 +79,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/metrics", get(routes::serve_prometheus_metrics))
         .route("/api/displays", get(routes::api_displays))
         // Auth & Google SSO (invite-only)
-        .route("/invite/:token", get(routes::auth_invite_landing))
+        .route("/invite/{token}", get(routes::auth_invite_landing))
         .route("/api/auth/status", get(routes::auth_status))
-        .route("/api/device/:slug/note-overlay.bin", get(routes::device_note_overlay))
+        .route("/api/device/{slug}/note-overlay.bin", get(routes::device_note_overlay))
         .route("/api/auth/google/start", get(routes::auth_google_start))
         .route("/api/auth/google/callback", get(routes::auth_google_callback))
         .route("/api/auth/login", post(routes::auth_login))
@@ -92,44 +92,44 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/push/unsubscribe", post(routes::api_push_unsubscribe))
         .route("/api/push/test", post(routes::api_push_test))
         // Protected Media
-        .route("/media/*rel_path", get(routes::serve_media))
+        .route("/media/{*rel_path}", get(routes::serve_media))
         // Frames & Encrypted Wi-Fi
         .route("/api/frames", get(routes::api_list_frames).post(routes::api_create_frame))
         .route("/api/frames/adopt", post(routes::api_adopt_frame))
         .route(
-            "/api/frames/:frame_id",
+            "/api/frames/{frame_id}",
             patch(routes::api_update_frame).delete(routes::api_delete_frame),
         )
         .route(
-            "/api/frames/:frame_id/members",
+            "/api/frames/{frame_id}/members",
             get(routes::api_list_frame_members).post(routes::api_add_frame_member),
         )
         .route(
-            "/api/frames/:frame_id/members/:user_id",
+            "/api/frames/{frame_id}/members/{user_id}",
             patch(routes::api_update_frame_member).delete(routes::api_remove_frame_member),
         )
         .route(
-            "/api/frames/:frame_id/friend-senders",
+            "/api/frames/{frame_id}/friend-senders",
             get(routes::api_list_friend_senders),
         )
         .route(
-            "/api/frames/:frame_id/friend-senders/:user_id",
+            "/api/frames/{frame_id}/friend-senders/{user_id}",
             put(routes::api_set_friend_sender_rule),
         )
         .route(
-            "/api/frames/:frame_id/friend-drop",
+            "/api/frames/{frame_id}/friend-drop",
             post(routes::api_friend_drop_photo),
         )
         .route(
-            "/api/frames/:frame_id/wifi",
+            "/api/frames/{frame_id}/wifi",
             get(routes::api_get_frame_wifi).put(routes::api_put_frame_wifi),
         )
         .route(
             "/api/wifi/presets",
             get(routes::api_list_wifi_presets).post(routes::api_create_wifi_preset),
         )
-        .route("/api/wifi/presets/:preset_id", delete(routes::api_delete_wifi_preset))
-        .route("/api/wifi/presets/:preset_id/secret", get(routes::api_wifi_preset_secret))
+        .route("/api/wifi/presets/{preset_id}", delete(routes::api_delete_wifi_preset))
+        .route("/api/wifi/presets/{preset_id}/secret", get(routes::api_wifi_preset_secret))
         // Admin Console & Usage Diary
         .route("/api/admin/overview", get(routes::api_admin_overview))
         .route("/api/admin/metrics", get(routes::api_admin_metrics))
@@ -148,78 +148,78 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/admin/invites",
             get(routes::api_admin_list_invites).post(routes::api_admin_create_invite),
         )
-        .route("/api/admin/invites/:invite_id", delete(routes::api_admin_delete_invite))
+        .route("/api/admin/invites/{invite_id}", delete(routes::api_admin_delete_invite))
         .route(
             "/api/admin/circles",
             get(routes::api_admin_list_circles).post(routes::api_admin_create_circle),
         )
         .route(
-            "/api/admin/circles/:circle_id",
+            "/api/admin/circles/{circle_id}",
             patch(routes::api_admin_update_circle).delete(routes::api_admin_delete_circle),
         )
-        .route("/api/admin/users/:user_id/circles", put(routes::api_admin_set_user_circles))
+        .route("/api/admin/users/{user_id}/circles", put(routes::api_admin_set_user_circles))
         .route(
             "/api/admin/users",
             get(routes::api_admin_list_users).post(routes::api_admin_create_user),
         )
-        .route("/api/admin/users/:user_id", patch(routes::api_admin_update_user))
-        .route("/api/admin/users/:user_id/frames", put(routes::api_admin_set_user_frames))
-        .route("/api/admin/frames/:frame_id/adoptable", post(routes::api_admin_toggle_adoptable))
-        .route("/api/admin/frames/:frame_id/watch", put(routes::api_admin_watch_frame))
+        .route("/api/admin/users/{user_id}", patch(routes::api_admin_update_user))
+        .route("/api/admin/users/{user_id}/frames", put(routes::api_admin_set_user_frames))
+        .route("/api/admin/frames/{frame_id}/adoptable", post(routes::api_admin_toggle_adoptable))
+        .route("/api/admin/frames/{frame_id}/watch", put(routes::api_admin_watch_frame))
         .route("/api/client-errors", post(routes::api_client_error))
         // Segregated Friends, Board Notes & Threaded Comments
         .route("/api/circle", get(routes::api_circle_directory))
         .route("/api/me/social", put(routes::api_update_my_social))
         .route("/api/friends", get(routes::api_list_friends))
         .route("/api/friends/request", post(routes::api_request_friend))
-        .route("/api/friends/:friendship_id/respond", post(routes::api_respond_friend))
-        .route("/api/friends/:friendship_id", delete(routes::api_delete_friend))
+        .route("/api/friends/{friendship_id}/respond", post(routes::api_respond_friend))
+        .route("/api/friends/{friendship_id}", delete(routes::api_delete_friend))
         .route(
-            "/api/frames/:frame_id/notes",
+            "/api/frames/{frame_id}/notes",
             get(routes::api_list_frame_notes).post(routes::api_create_frame_note),
         )
-        .route("/api/frames/:frame_id/notes/:note_id", delete(routes::api_delete_frame_note))
-        .route("/api/notes/:note_id/comments", post(routes::api_add_note_comment))
+        .route("/api/frames/{frame_id}/notes/{note_id}", delete(routes::api_delete_frame_note))
+        .route("/api/notes/{note_id}/comments", post(routes::api_add_note_comment))
         // Photos Studio
-        .route("/api/frames/:frame_id/photos", get(routes::api_list_photos))
+        .route("/api/frames/{frame_id}/photos", get(routes::api_list_photos))
         .route("/api/photos/preview", post(routes::api_preview_photo))
         .route("/api/photos/upload", post(routes::api_upload_photo))
-        .route("/api/frames/:frame_id/photos/:photo_id/pin", post(routes::api_pin_photo))
+        .route("/api/frames/{frame_id}/photos/{photo_id}/pin", post(routes::api_pin_photo))
         .route(
-            "/api/frames/:frame_id/photos/:photo_id/approve",
+            "/api/frames/{frame_id}/photos/{photo_id}/approve",
             post(routes::api_approve_photo),
         )
         .route(
-            "/api/frames/:frame_id/photos/:photo_id/keep",
+            "/api/frames/{frame_id}/photos/{photo_id}/keep",
             post(routes::api_keep_photo),
         )
         .route(
-            "/api/frames/:frame_id/photos/:photo_id",
+            "/api/frames/{frame_id}/photos/{photo_id}",
             put(routes::api_edit_photo).delete(routes::api_delete_photo),
         )
         .route(
-            "/api/frames/:frame_id/photos/:photo_id/render-opts",
+            "/api/frames/{frame_id}/photos/{photo_id}/render-opts",
             get(routes::api_get_photo_render_opts),
         )
         // ESP32 Device Sync API
-        .route("/api/device/:slug/manifest", get(routes::device_manifest))
-        .route("/api/device/:slug/photos/:file_name", get(routes::device_photo_file))
-        .route("/api/device/:slug/firmware.bin", get(routes::device_firmware_ota))
-        .route("/api/device/:slug/telemetry", post(routes::device_telemetry))
+        .route("/api/device/{slug}/manifest", get(routes::device_manifest))
+        .route("/api/device/{slug}/photos/{file_name}", get(routes::device_photo_file))
+        .route("/api/device/{slug}/firmware.bin", get(routes::device_firmware_ota))
+        .route("/api/device/{slug}/telemetry", post(routes::device_telemetry))
         // Browser USB Flasher (multi-board)
         .route("/api/firmware/status", get(routes::firmware_status))
         .route("/api/firmware/manifest.json", get(routes::firmware_manifest))
         .route(
-            "/api/firmware/files/:filename",
+            "/api/firmware/files/{filename}",
             get(routes::firmware_file).route_layer(axum::middleware::from_fn(noop_layer)),
         )
-        .route("/api/firmware/files/:filename", head(routes::firmware_file))
+        .route("/api/firmware/files/{filename}", head(routes::firmware_file))
         .route(
-            "/api/firmware/files/:board_key/:filename",
+            "/api/firmware/files/{board_key}/{filename}",
             get(routes::firmware_board_file).route_layer(axum::middleware::from_fn(noop_layer)),
         )
         .route(
-            "/api/firmware/files/:board_key/:filename",
+            "/api/firmware/files/{board_key}/{filename}",
             head(routes::firmware_board_file),
         )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES + 256 * 1024))

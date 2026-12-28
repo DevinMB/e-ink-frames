@@ -552,16 +552,19 @@ pub struct AuthStatusQuery {
 pub async fn auth_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
-    q: Option<Query<AuthStatusQuery>>,
+    extensions: axum::http::Extensions,
+    q: Result<Query<AuthStatusQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Json<Value> {
     let user = auth::resolve_user(&headers, &state.cfg, &state.db);
     if let Some(u) = user.as_ref().filter(|u| u.id != "local-admin") {
         let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
-        let homescreen = q.as_ref().and_then(|q| q.app.as_deref()) == Some("1");
+        let homescreen = q.as_ref().ok().and_then(|q| q.app.as_deref()) == Some("1");
         let _ = state.db.note_client_kind(&u.id, is_inapp_browser(ua), homescreen);
     }
-    let home = security::is_home_network(&headers, peer.map(|c| c.0));
+    let peer = extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    let home = security::is_home_network(&headers, peer);
     Json(json!({
         "auth_required": state.cfg.auth_required(),
         "google_enabled": state.cfg.google_enabled(),
@@ -772,11 +775,14 @@ pub struct LoginIn {
 pub async fn auth_login(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    extensions: axum::http::Extensions,
     Json(body): Json<LoginIn>,
 ) -> Result<Response, ApiError> {
     let expected = state.cfg.admin_password();
-    if !expected.is_empty() && !security::is_home_network(&headers, peer.map(|c| c.0)) {
+    let peer = extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    if !expected.is_empty() && !security::is_home_network(&headers, peer) {
         return Err(err(
             StatusCode::FORBIDDEN,
             "The admin password only works on the home network. Use Continue with Google.",
