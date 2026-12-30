@@ -1557,6 +1557,11 @@ function renderStage() {
       </div>
     `;
 
+    // Landscape photos keep their screen's own shape (5:3 on most panels, 4:3 on the 7.09").
+    if (!isPort && photo.width > 0 && photo.height > 0) {
+      card.querySelector(".photo-frame-wrap").style.aspectRatio = `${photo.width} / ${photo.height}`;
+    }
+
     const capEl = card.querySelector(".photo-caption");
     capEl.textContent = photo.caption || "Untitled memory";
     if (photo.is_sensitive) {
