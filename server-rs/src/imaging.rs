@@ -9,10 +9,9 @@
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
-use image::{ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Rgb, RgbImage};
+use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Cursor, Write};
@@ -174,10 +173,14 @@ pub fn process_photo_bytes(raw_bytes: &[u8], opts: &ProcessOptions) -> Result<Pr
     // Auto-apply camera/phone EXIF orientation so sideways phone photos import upright!
     dyn_img.apply_orientation(exif_orient);
 
-    // Save clean EXIF-stripped, upright, UNCROPPED source JPEG (max 1600px) so users can
-    // always re-crop, reposition, or rotate the photo later without losing edges.
-    let source_for_save = if dyn_img.width() > 1600 || dyn_img.height() > 1600 {
-        dyn_img.resize(1600, 1600, FilterType::Lanczos3).to_rgb8()
+    let profile = displays::get_profile(Some(&opts.display_profile));
+
+    // Save clean EXIF-stripped, upright, UNCROPPED source JPEG so users can always re-crop,
+    // reposition, or rotate the photo later without losing edges. Kept larger for sharp
+    // panels, so a later crop still has enough detail to fill the screen.
+    let max_side = (profile.width.max(profile.height) * 3 / 2).max(1600);
+    let source_for_save = if dyn_img.width() > max_side || dyn_img.height() > max_side {
+        dyn_img.resize(max_side, max_side, FilterType::Lanczos3).to_rgb8()
     } else {
         dyn_img.to_rgb8()
     };
@@ -202,7 +205,6 @@ pub fn process_photo_bytes(raw_bytes: &[u8], opts: &ProcessOptions) -> Result<Pr
     };
     let rgb = rotated.to_rgb8();
 
-    let profile = displays::get_profile(Some(&opts.display_profile));
     let is_portrait = opts.orientation == "portrait";
     let (target_w, target_h) = if is_portrait {
         (profile.height, profile.width)
@@ -254,22 +256,11 @@ pub fn process_photo_bytes(raw_bytes: &[u8], opts: &ProcessOptions) -> Result<Pr
     );
 
     if !opts.note_text.trim().is_empty() {
-        render_note_placard(&mut tuned, &opts.note_text);
+        render_note_placard(&mut tuned, &opts.note_text, profile.note_scale);
     }
 
-    let (indices, preview_img) = dither_for_profile(&tuned, profile);
-
-    let mut preview_png = Vec::new();
-    {
-        let enc = PngEncoder::new(&mut preview_png);
-        enc.write_image(
-            preview_img.as_raw(),
-            preview_img.width(),
-            preview_img.height(),
-            ColorType::Rgb8.into(),
-        )
-        .map_err(|e| format!("PNG encode error: {e}"))?;
-    }
+    let indices = dither_for_profile(&tuned, profile);
+    let preview_png = encode_preview(&indices, target_w, target_h, profile.preview_palette)?;
 
     let eink_bin = displays::pack_indices(
         &indices,
@@ -296,6 +287,27 @@ pub fn process_photo_bytes(raw_bytes: &[u8], opts: &ProcessOptions) -> Result<Pr
         width: target_w,
         height: target_h,
     })
+}
+
+/// The app's preview: the panel's few inks as a 4-bit palette PNG, a fraction of the size of
+/// full colour with exactly the same pixels.
+fn encode_preview(indices: &[u8], w: u32, h: u32, palette: &[[u8; 3]]) -> Result<Vec<u8>, String> {
+    let fail = |e: png::EncodingError| format!("PNG encode error: {e}");
+    let mut packed = Vec::with_capacity(indices.len() / 2 + h as usize);
+    for row in indices.chunks(w as usize) {
+        packed.extend(row.chunks(2).map(|p| (p[0] << 4) | p.get(1).copied().unwrap_or(0)));
+    }
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, w, h);
+    enc.set_color(png::ColorType::Indexed);
+    enc.set_depth(png::BitDepth::Four);
+    enc.set_palette(palette.concat());
+    enc.set_compression(png::Compression::High);
+    enc.set_filter(png::Filter::NoFilter);
+    let mut writer = enc.write_header().map_err(fail)?;
+    writer.write_image_data(&packed).map_err(fail)?;
+    writer.finish().map_err(fail)?;
+    Ok(out)
 }
 
 fn crop_and_resize(
@@ -445,7 +457,7 @@ fn linear_to_oklab(r: f32, g: f32, b: f32) -> [f32; 3] {
 ///   on-glass test: it scatters sparse saturated dots through skin and highlights.)
 /// - Serpentine (boustrophedon) scan avoids the directional "worm" artifacts of
 ///   left-to-right Floyd-Steinberg.
-fn dither_for_profile(img: &RgbImage, profile: &DisplayProfile) -> (Vec<u8>, RgbImage) {
+fn dither_for_profile(img: &RgbImage, profile: &DisplayProfile) -> Vec<u8> {
     let w = img.width() as usize;
     let h = img.height() as usize;
 
@@ -458,7 +470,6 @@ fn dither_for_profile(img: &RgbImage, profile: &DisplayProfile) -> (Vec<u8>, Rgb
     }
 
     let quant = profile.quant_palette;
-    let prev = profile.preview_palette;
     let pal_srgb: Vec<[f32; 3]> = quant
         .iter()
         .map(|c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0])
@@ -469,7 +480,6 @@ fn dither_for_profile(img: &RgbImage, profile: &DisplayProfile) -> (Vec<u8>, Rgb
         .collect();
 
     let mut indices = vec![0u8; w * h];
-    let mut preview = RgbImage::new(img.width(), img.height());
 
     for y in 0..h {
         let forward = y % 2 == 0;
@@ -500,8 +510,6 @@ fn dither_for_profile(img: &RgbImage, profile: &DisplayProfile) -> (Vec<u8>, Rgb
             }
 
             indices[y * w + x] = best as u8;
-            let pp = prev[best];
-            preview.put_pixel(x as u32, y as u32, Rgb([pp[0], pp[1], pp[2]]));
 
             let er = r0 - pal_srgb[best][0];
             let eg = g0 - pal_srgb[best][1];
@@ -527,11 +535,11 @@ fn dither_for_profile(img: &RgbImage, profile: &DisplayProfile) -> (Vec<u8>, Rgb
         }
     }
 
-    (indices, preview)
+    indices
 }
 
 /// Render a clean museum-placard caption bar along the bottom edge using a built-in crisp 5x7 bitmap font.
-pub fn render_note_placard(img: &mut RgbImage, note_text: &str) {
+pub fn render_note_placard(img: &mut RgbImage, note_text: &str, note_scale: Option<u32>) {
     let clean: String = note_text
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -546,8 +554,10 @@ pub fn render_note_placard(img: &mut RgbImage, note_text: &str) {
 
     let w = img.width();
     let h = img.height();
-    let scale = if h >= 900 { 3u32 } else { 2u32 };
-    let bar_h = (h / 10).clamp(36, 76);
+    let (scale, bar_h) = match note_scale {
+        Some(s) => (s, 21 * s),
+        None => (if h >= 900 { 3u32 } else { 2u32 }, (h / 10).clamp(36, 76)),
+    };
     let y0 = h.saturating_sub(bar_h);
 
     let bg = Rgb([244, 241, 234]);
@@ -664,7 +674,7 @@ pub fn render_note_overlay(note_text: &str, display_profile: &str, orientation: 
     let (w, h) = if portrait { (profile.height, profile.width) } else { (profile.width, profile.height) };
     const SEE_THROUGH: Rgb<u8> = Rgb([255, 0, 255]);
     let mut canvas = RgbImage::from_pixel(w, h, SEE_THROUGH);
-    render_note_placard(&mut canvas, note_text);
+    render_note_placard(&mut canvas, note_text, profile.note_scale);
 
     // Map to panel codes: see-through stays transparent, everything else snaps to the
     // nearest panel ink (the placard only uses near-white and near-black).

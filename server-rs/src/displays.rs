@@ -14,6 +14,12 @@ pub struct DisplayProfile {
     pub quant_palette: &'static [[u8; 3]],
     pub preview_palette: &'static [[u8; 3]],
     pub supports_color: bool,
+    /// The panel scans its short side first, so portrait pictures go out as they are and
+    /// landscape ones are turned. All other panels are the reverse.
+    pub native_portrait: bool,
+    /// Text size of the on-screen note, for panels with much smaller pixels than the rest.
+    /// None picks a size from the picture height.
+    pub note_scale: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -106,6 +112,24 @@ pub static PROFILES: &[DisplayProfile] = &[
         quant_palette: SPECTRA6_QUANT,
         preview_palette: SPECTRA6_PREVIEW,
         supports_color: true,
+        native_portrait: false,
+        note_scale: None,
+    },
+    DisplayProfile {
+        // Two controllers side by side, 1200 across and 1600 down. width/height stay in
+        // landscape terms like every other profile. 11 px/mm against 5 on the 7.3".
+        id: "spectra6_709",
+        name: "7.09\" E Ink Spectra 6 (1600×1200)",
+        short_name: "7.09\" Spectra 6",
+        width: 1600,
+        height: 1200,
+        bpp: 4,
+        codes: SPECTRA6_CODES,
+        quant_palette: SPECTRA6_QUANT,
+        preview_palette: SPECTRA6_PREVIEW,
+        supports_color: true,
+        native_portrait: true,
+        note_scale: Some(4),
     },
     DisplayProfile {
         id: "spectra6_133",
@@ -118,6 +142,8 @@ pub static PROFILES: &[DisplayProfile] = &[
         quant_palette: SPECTRA6_QUANT,
         preview_palette: SPECTRA6_PREVIEW,
         supports_color: true,
+        native_portrait: false,
+        note_scale: None,
     },
     DisplayProfile {
         id: "spectra6_40",
@@ -130,6 +156,8 @@ pub static PROFILES: &[DisplayProfile] = &[
         quant_palette: SPECTRA6_QUANT,
         preview_palette: SPECTRA6_PREVIEW,
         supports_color: true,
+        native_portrait: false,
+        note_scale: None,
     },
     DisplayProfile {
         id: "acep_73",
@@ -142,6 +170,8 @@ pub static PROFILES: &[DisplayProfile] = &[
         quant_palette: ACEP_QUANT,
         preview_palette: ACEP_PREVIEW,
         supports_color: true,
+        native_portrait: false,
+        note_scale: None,
     },
     DisplayProfile {
         id: "mono_75",
@@ -154,6 +184,8 @@ pub static PROFILES: &[DisplayProfile] = &[
         quant_palette: MONO_QUANT,
         preview_palette: MONO_PREVIEW,
         supports_color: false,
+        native_portrait: false,
+        note_scale: None,
     },
     DisplayProfile {
         id: "tricolor_75",
@@ -166,6 +198,8 @@ pub static PROFILES: &[DisplayProfile] = &[
         quant_palette: TRICOLOR_QUANT,
         preview_palette: TRICOLOR_PREVIEW,
         supports_color: true,
+        native_portrait: false,
+        note_scale: None,
     },
 ];
 
@@ -183,8 +217,7 @@ pub fn list_profiles() -> Vec<PublicDisplayProfile> {
 }
 
 /// Pack quantized palette indices into hardware-native binary format.
-/// If orientation == "portrait" (indices shaped portrait: width=profile.height, height=profile.width),
-/// rotates 90° CCW into the panel's native landscape scan order.
+/// See `pack_codes` for how pictures are turned into the panel's scan order.
 pub fn pack_indices(
     indices: &[u8],
     img_w: u32,
@@ -199,23 +232,37 @@ pub fn pack_indices(
     pack_codes(codes, img_w, img_h, profile, orientation)
 }
 
-/// Pack raw panel codes (one per pixel, row-major) into the device .bin layout,
-/// rotating portrait images 90 degrees CCW into the panel's native orientation.
+/// Pack raw panel codes (one per pixel, row-major) into the device .bin layout.
+///
+/// Landscape-native panels: portrait pictures are turned 90 degrees CCW.
+/// Portrait-native panels: landscape pictures are turned 90 degrees CW, so the picture's
+/// bottom edge lands on the panel's left side (the edge the case stands on sideways).
 pub fn pack_codes(codes: Vec<u8>, img_w: u32, img_h: u32, profile: &DisplayProfile, orientation: &str) -> Vec<u8> {
     let w = img_w as usize;
     let h = img_h as usize;
-    let codes: Vec<u8> = if orientation == "portrait" && img_w == profile.height && img_h == profile.width {
-        // Rotate 90 degrees CCW to match numpy.rot90(indices, k=1)
-        let mut rotated = Vec::with_capacity(w * h);
-        for new_y in 0..w {
-            let old_x = w - 1 - new_y;
-            for old_y in 0..h {
-                rotated.push(codes[old_y * w + old_x]);
+    let is_portrait = orientation == "portrait" && img_w == profile.height && img_h == profile.width;
+    let codes: Vec<u8> = match (profile.native_portrait, is_portrait) {
+        (false, true) => {
+            // Rotate 90 degrees CCW to match numpy.rot90(indices, k=1)
+            let mut rotated = Vec::with_capacity(w * h);
+            for new_y in 0..w {
+                let old_x = w - 1 - new_y;
+                for old_y in 0..h {
+                    rotated.push(codes[old_y * w + old_x]);
+                }
             }
+            rotated
         }
-        rotated
-    } else {
-        codes
+        (true, false) => {
+            let mut rotated = Vec::with_capacity(w * h);
+            for old_x in 0..w {
+                for old_y in (0..h).rev() {
+                    rotated.push(codes[old_y * w + old_x]);
+                }
+            }
+            rotated
+        }
+        _ => codes,
     };
 
     if profile.bpp == 1 {
@@ -236,5 +283,40 @@ pub fn pack_codes(codes: Vec<u8>, img_w: u32, img_h: u32, profile: &DisplayProfi
             out.push((pair[0] << 4) | (pair[1] & 0x0F));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Panel code at (x, y) of a packed 1200x1600 file.
+    fn at(bin: &[u8], x: usize, y: usize) -> u8 {
+        let b = bin[(y * 1200 + x) / 2];
+        if x % 2 == 0 { b >> 4 } else { b & 0x0F }
+    }
+
+    #[test]
+    fn portrait_native_panel_scan_order() {
+        let p = get_profile(Some("spectra6_709"));
+        assert_eq!(p.id, "spectra6_709");
+
+        // Portrait goes out untouched: top-left stays top-left.
+        let mut codes = vec![1u8; 1200 * 1600];
+        codes[0] = 3;
+        codes[1199] = 5;
+        let bin = pack_codes(codes, 1200, 1600, p, "portrait");
+        assert_eq!(bin.len(), 960_000);
+        assert_eq!((at(&bin, 0, 0), at(&bin, 1199, 0)), (3, 5));
+
+        // Landscape: with the panel's left side down, the picture must read upright, so its
+        // top-left is the panel's top-right and its bottom-left the panel's top-left.
+        let mut codes = vec![1u8; 1600 * 1200];
+        codes[0] = 3;
+        codes[1199 * 1600] = 5;
+        codes[1599] = 6;
+        let bin = pack_codes(codes, 1600, 1200, p, "landscape");
+        assert_eq!(bin.len(), 960_000);
+        assert_eq!((at(&bin, 1199, 0), at(&bin, 0, 0), at(&bin, 1199, 1599)), (3, 5, 6));
     }
 }

@@ -386,6 +386,7 @@ fn rerender_photo(state: &AppState, frame: &FrameRow, photo: &PhotoRow, note_tex
     fs::write(state.cfg.media_dir.join(&photo.gz_rel), &processed.eink_gz).map_err(|e| e.to_string())?;
     state.db.update_photo_rendered(
         &photo.id,
+        (processed.width as i64, processed.height as i64),
         &processed.sha256,
         processed.eink_bin.len() as i64,
         processed.eink_gz.len() as i64,
@@ -401,7 +402,10 @@ fn rerender_photo_with_note(state: &AppState, frame: &FrameRow, photo: &PhotoRow
 /// One-time upgrade: re-render every photo produced by an older pipeline version so
 /// existing albums get the current image quality. Frames notice the new SHA-256 and
 /// re-download on their next sync. Runs in the background at startup.
+/// Also run when a frame's screen type changes, for that frame's photos.
 pub fn rerender_stale_photos(state: &AppState) -> (usize, usize) {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _running = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let stale = state.db.photos_needing_render(imaging::RENDER_VERSION).unwrap_or_default();
     let (mut ok, mut failed) = (0usize, 0usize);
     for (photo_id, frame_id) in stale {
@@ -411,7 +415,15 @@ pub fn rerender_stale_photos(state: &AppState) -> (usize, usize) {
         };
         let note = active_note_text(state, &frame_id, &photo_id);
         match rerender_photo(state, &frame, &photo, &note) {
-            Ok(()) => ok += 1,
+            Ok(()) => {
+                ok += 1;
+                // Screen type changed again while this one was rendering: leave it queued for
+                // the run that change started.
+                let now = state.db.get_frame(&frame_id).ok().flatten();
+                if now.is_some_and(|f| f.display_profile != frame.display_profile) {
+                    let _ = state.db.mark_frame_photos_stale(&frame_id);
+                }
+            }
             Err(e) => {
                 failed += 1;
                 tracing::warn!("re-render of photo {photo_id} failed: {e}");
@@ -1573,6 +1585,13 @@ pub async fn api_update_frame(
                 .map_err(db_err)?
                 .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
         }
+    }
+
+    // Photos are stored at the screen's exact size, so a new screen type needs new renders.
+    if updated.display_profile != before.display_profile {
+        state.db.mark_frame_photos_stale(&frame_id).map_err(db_err)?;
+        let st = state.clone();
+        tokio::task::spawn_blocking(move || rerender_stale_photos(&st));
     }
 
     crate::ops::audit_frame(&state, &user, &before, &updated);

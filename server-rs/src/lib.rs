@@ -929,6 +929,19 @@ pub async fn run_self_tests() -> Result<(), String> {
     assert_eq!(legacy_opts.fit_mode, "auto");
     assert!(state.db.photos_needing_render(imaging::RENDER_VERSION)?.is_empty());
 
+    // 13a-2. Changing the frame's screen type re-renders its photos at the new size, and
+    // changing back gives exactly the old render.
+    for (screen, size, bytes) in [("spectra6_709", (1600, 1200), 960_000), ("spectra6_73", (800, 480), 192_000)] {
+        state.db.update_frame(&frame.id, None, None, None, None, None, None, None, None, None, Some(screen), None, None)?;
+        state.db.mark_frame_photos_stale(&frame.id)?;
+        assert_eq!(routes::rerender_stale_photos(&state).1, 0);
+        let p = state.db.get_photo(&frame.id, &pid)?.unwrap();
+        assert_eq!((p.width, p.height), size);
+        assert_eq!(p.bytes_raw, bytes);
+        assert_eq!(std::fs::metadata(cfg.media_dir.join(&p.bin_rel)).unwrap().len() as i64, bytes);
+    }
+    assert_eq!(state.db.get_photo(&frame.id, &pid)?.unwrap().sha256, matted.sha256);
+
     // 13b. A photo still on the untouched v2 defaults (contrast 1.0 / saturation 1.1)
     // moves to the current defaults on upgrade; a hand-tuned photo keeps its settings.
     let v2_defaults = imaging::ProcessOptions {

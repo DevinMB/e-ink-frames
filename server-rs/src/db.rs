@@ -2065,6 +2065,15 @@ impl Database {
     }
 
     /// (photo_id, frame_id) for every photo rendered by an older pipeline version.
+    /// Queue every photo on a frame for `rerender_stale_photos` (its screen type changed).
+    /// Kept in the database, so a restart part-way through picks up where it left off.
+    pub fn mark_frame_photos_stale(&self, frame_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("UPDATE photos SET render_version = 0 WHERE frame_id = ?1", params![frame_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn photos_needing_render(&self, version: i64) -> Result<Vec<(String, String)>, String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
@@ -2079,14 +2088,15 @@ impl Database {
     pub fn update_photo_rendered(
         &self,
         photo_id: &str,
+        (width, height): (i64, i64),
         sha256: &str,
         bytes_raw: i64,
         bytes_gz: i64,
     ) -> Result<(), String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
-            "UPDATE photos SET sha256 = ?1, bytes_raw = ?2, bytes_gz = ?3 WHERE id = ?4",
-            params![sha256, bytes_raw, bytes_gz, photo_id],
+            "UPDATE photos SET sha256 = ?1, bytes_raw = ?2, bytes_gz = ?3, width = ?5, height = ?6 WHERE id = ?4",
+            params![sha256, bytes_raw, bytes_gz, photo_id, width, height],
         )
         .map_err(|e| e.to_string())?;
         Ok(())

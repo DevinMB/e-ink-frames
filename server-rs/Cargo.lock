@@ -538,6 +538,7 @@ dependencies = [
  "libc",
  "mime_guess",
  "p256",
+ "png",
  "reqwest",
  "rusqlite",
  "serde",
