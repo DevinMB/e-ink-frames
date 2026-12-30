@@ -82,6 +82,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/invite/{token}", get(routes::auth_invite_landing))
         .route("/api/auth/status", get(routes::auth_status))
         .route("/api/device/{slug}/note-overlay.bin", get(routes::device_note_overlay))
+        .route("/api/device/{slug}/note-overlay.bin.gz", get(routes::device_note_overlay_gz))
         .route("/api/auth/google/start", get(routes::auth_google_start))
         .route("/api/auth/google/callback", get(routes::auth_google_callback))
         .route("/api/auth/login", post(routes::auth_login))
@@ -1864,6 +1865,28 @@ pub async fn run_self_tests() -> Result<(), String> {
     assert_eq!(ob.len(), 192_000, "full 800x480 4-bit overlay");
     let see_through = ob.iter().filter(|&&b| b == 0xFF).count();
     assert!(see_through > 150_000 && see_through < 192_000, "mostly transparent with a caption bar: {see_through}");
+    // The 7.09" board gets the same kind of overlay at its own size, gzipped.
+    let before_709 = state.db.get_frame(&frame.id)?.unwrap();
+    assert_eq!(send(&app, set_board("feathers3d_709")).await.0, StatusCode::OK);
+    state.db.update_frame(&frame.id, None, None, None, None, None, None, None, None, None, Some("spectra6_709"), None, None)?;
+    let (st, _, gz) = send(
+        &app,
+        Request::builder()
+            .uri(format!("/api/device/{}/note-overlay.bin.gz", frame.slug))
+            .header(header::AUTHORIZATION, format!("Bearer {}", frame.token))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(&gz[..4], &[0x1F, 0x8B, 8, 0], "the frame expects a bare gzip header");
+    assert!(gz.len() < 20_000, "{}", gz.len());
+    let mut big = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&gz[..]), &mut big).unwrap();
+    assert_eq!(big.len(), 960_000);
+    state.db.update_frame(&frame.id, None, None, None, None, None, None, None, None, None, Some(&before_709.display_profile), None, None)?;
+    assert_eq!(send(&app, set_board("photopainter_73")).await.0, StatusCode::OK);
+
     let shas_after: Vec<(String, String)> = state.db.list_photos(&frame.id)?.into_iter().map(|p| (p.id, p.sha256)).collect();
     assert_eq!(shas_before, shas_after, "no photo was re-rendered");
     assert_eq!(state.db.get_frame(&frame.id)?.unwrap().pinned_photo_id, pinned_before, "nothing got pinned");

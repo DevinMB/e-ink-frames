@@ -270,11 +270,7 @@ pub fn process_photo_bytes(raw_bytes: &[u8], opts: &ProcessOptions) -> Result<Pr
         if is_portrait { "portrait" } else { "landscape" },
     );
 
-    let mut gz_enc = GzEncoder::new(Vec::new(), Compression::best());
-    gz_enc
-        .write_all(&eink_bin)
-        .map_err(|e| format!("Gzip error: {e}"))?;
-    let eink_gz = gz_enc.finish().map_err(|e| format!("Gzip finish: {e}"))?;
+    let eink_gz = gzip(&eink_bin)?;
 
     let sha256 = hex::encode(Sha256::digest(&eink_bin));
 
@@ -287,6 +283,14 @@ pub fn process_photo_bytes(raw_bytes: &[u8], opts: &ProcessOptions) -> Result<Pr
         width: target_w,
         height: target_h,
     })
+}
+
+/// Gzip for frames that unpack files themselves. They expect the bare 10-byte header this
+/// writes (no file name), so keep it that way.
+pub fn gzip(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(data).map_err(|e| format!("Gzip error: {e}"))?;
+    enc.finish().map_err(|e| format!("Gzip finish: {e}"))
 }
 
 /// The app's preview: the panel's few inks as a 4-bit palette PNG, a fraction of the size of
@@ -667,7 +671,7 @@ pub const OVERLAY_TRANSPARENT: u8 = 0x0F;
 /// be re-rendered or re-downloaded. Returns None for displays that can't take an overlay.
 pub fn render_note_overlay(note_text: &str, display_profile: &str, orientation: &str) -> Option<Vec<u8>> {
     let profile = displays::get_profile(Some(display_profile));
-    if profile.bpp != 4 || profile.id != "spectra6_73" || note_text.trim().is_empty() {
+    if profile.bpp != 4 || !matches!(profile.id, "spectra6_73" | "spectra6_709") || note_text.trim().is_empty() {
         return None;
     }
     let portrait = orientation == "portrait";

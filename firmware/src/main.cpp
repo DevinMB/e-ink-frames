@@ -18,7 +18,10 @@
 #include <HTTPClient.h>
 #include <LittleFS.h>
 #include <Preferences.h>
-#ifndef BOARD_INKY_FEATHER_S2
+#if defined(BOARD_INKY_FEATHER_S2) || defined(BOARD_FEATHERS3D_709)
+#define BOARD_IS_FEATHER  // no AXP2101 power chip and no SD card slot
+#endif
+#ifndef BOARD_IS_FEATHER
 #include <SD_MMC.h>
 #include <XPowersLib.h>
 #endif
@@ -35,12 +38,19 @@
 #include <vector>
 
 #include "root_cas.h"
+#ifdef BOARD_FEATHERS3D_709
+#include "spectra6_709_epd.h"
+#else
 #include "spectra6_epd.h"
+#endif
 
 static constexpr const char *FW_VERSION = "2.4.9";
 #ifdef BOARD_INKY_FEATHER_S2
 static constexpr const char *BOARD_ID   = "inky-impression-73-feather-s2";
 static constexpr size_t MAX_PHOTOS_LITTLEFS = 4;  // 4MB flash dual-OTA layout (~896KB LittleFS)
+#elif defined(BOARD_FEATHERS3D_709)
+static constexpr const char *BOARD_ID   = "waveshare-709-feathers3d";
+static constexpr size_t MAX_PHOTOS_LITTLEFS = 36;  // gzipped, about 300 KB each in 12.5 MB
 #else
 static constexpr const char *BOARD_ID   = "waveshare-photopainter-73";
 static constexpr size_t MAX_PHOTOS_LITTLEFS = 56;
@@ -94,14 +104,72 @@ String g_nextPhotoId;
 // unless a "show next" is waiting, so that's what telemetry must report.
 static bool g_checkinOnly = false;
 bool hasPendingPinnedPhoto();
+bool isConfigured();
 String pickNextPhotoId();
-#ifndef BOARD_INKY_FEATHER_S2
+#ifndef BOARD_IS_FEATHER
 XPowersAXP2101 pmu;
 #endif
 bool pmuOk = false;
 photopainter::Spectra6Display display;
 
-#ifdef BOARD_INKY_FEATHER_S2
+#ifdef BOARD_FEATHERS3D_709
+// ---------- FeatherS3[D] HAL: blue LED, MAX17048 fuel gauge, USB sense, LDO2 for the screen ----------
+
+// The RGB LED shares LDO2 with the screen, so status uses the blue LED: on while charging or
+// in setup, off once full.
+void setLeds(bool green, bool red) {
+  pinMode(photopainter::PIN_LED_BLUE, OUTPUT);
+  digitalWrite(photopainter::PIN_LED_BLUE, (red || (green && !isConfigured())) ? HIGH : LOW);
+}
+
+static bool gaugeRead16(uint8_t reg, uint16_t &out) {
+  Wire.beginTransmission(0x36);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(static_cast<uint8_t>(0x36), static_cast<uint8_t>(2)) != 2) return false;
+  const uint8_t msb = Wire.read();
+  out = static_cast<uint16_t>(msb << 8) | static_cast<uint8_t>(Wire.read());
+  return true;
+}
+
+void setEpdPower(bool on) {
+  pinMode(photopainter::PIN_LDO2, OUTPUT);
+  digitalWrite(photopainter::PIN_LDO2, on ? HIGH : LOW);
+  if (on) delay(100);  // let the HAT's own regulators settle before reset/init
+}
+
+bool initPmu() {
+  setEpdPower(false);
+  pinMode(photopainter::PIN_VBUS, INPUT);
+  Wire.begin(photopainter::PIN_I2C_SDA, photopainter::PIN_I2C_SCL, 100000);
+  uint16_t ver = 0;
+  for (int i = 0; i < 3; i++) {
+    if (gaugeRead16(0x08, ver)) return true;
+    delay(20);
+  }
+  Serial.println("[pmu] No answer from the battery gauge (is a battery plugged in?).");
+  return false;
+}
+
+BatteryReading readBattery() {
+  const bool usb = digitalRead(photopainter::PIN_VBUS) == HIGH;
+  uint16_t rawV = 0, rawSoc = 0;
+  // The gauge runs off the battery, so no answer means no battery: unknown, never 0%.
+  if (!pmuOk || !gaugeRead16(0x02, rawV) || !gaugeRead16(0x04, rawSoc)) return {0, -1, usb, false};
+  const int mv = static_cast<int>(static_cast<uint32_t>(rawV) * 78125UL / 1000000UL);
+  if (mv < 2500) return {0, -1, usb, false};
+  const int pct = min(static_cast<int>(rawSoc >> 8), 100);
+  return {mv, pct, usb, usb && (pct >= 98 || mv >= 4170)};
+}
+
+bool isLowBattery(const BatteryReading &bat) {
+  return !bat.usbCharging && bat.mv > 2500 && bat.pct <= LOW_BATTERY_PCT;
+}
+
+void preparePmuForDeepSleep() {
+  setEpdPower(false);
+}
+#elif defined(BOARD_INKY_FEATHER_S2)
 // ---------- Feather S2 HAL: Onboard NeoPixel LED + MAX17048 I2C Fuel Gauge ----------
 
 void setLeds(bool green, bool red) {
@@ -466,7 +534,7 @@ bool isConfigured() {
 // ---------- Local Photo Storage (MicroSD SDIO if present, else 16MB LittleFS) ----------
 
 void initPhotoStorage() {
-#ifndef BOARD_INKY_FEATHER_S2
+#ifndef BOARD_IS_FEATHER
   // Try 4-bit SDIO microSD card first (gives 500+ offline cached photos for van life!)
   SD_MMC.setPins(
       photopainter::PIN_SD_CLK,
@@ -509,7 +577,11 @@ std::vector<String> listCachedPhotoIds() {
       String name = String(entry.name());
       int slash = name.lastIndexOf('/');
       if (slash >= 0) name = name.substring(slash + 1);
+#ifdef BOARD_FEATHERS3D_709
+      if (name.endsWith(".bin") && entry.size() > 0) {  // gzipped, so sizes vary
+#else
       if (name.endsWith(".bin") && entry.size() == photopainter::E6_BIN_BYTES) {
+#endif
         ids.push_back(name.substring(0, name.length() - 4));
       }
     }
@@ -807,6 +879,73 @@ bool performOtaUpdate(const String &url, const String &expectedSha256, size_t ex
   return true;
 }
 
+#ifdef BOARD_FEATHERS3D_709
+// Set when the next photo doesn't fit, so a wake stops asking for more it can't store.
+static bool g_storageFull = false;
+
+// Fetch a gzipped screen into `finalPath`, replacing it only once the whole file has arrived.
+bool downloadGz(const String &path, const String &tmpPath, const String &finalPath) {
+  String url = cfg.serverUrl;
+  while (url.endsWith("/")) url.remove(url.length() - 1);
+  url += "/api/device/" + cfg.slug + path;
+
+  WiFiClient plainClient;
+  WiFiClientSecure tlsClient;
+  HTTPClient http;
+  beginHttp(http, plainClient, tlsClient, url);
+  const int code = http.GET();
+  const int size = http.getSize();
+  if (code != 200 || size < 20 || size > static_cast<int>(photopainter::E6_BIN_BYTES + 4096)) {
+    Serial.printf("[sync] %s: HTTP %d, %d bytes\n", path.c_str(), code, size);
+    http.end();
+    return false;
+  }
+  const size_t want = static_cast<size_t>(size);
+  if (LittleFS.totalBytes() - LittleFS.usedBytes() < want + 65536) {
+    Serial.println("[sync] Photo storage is full.");
+    g_storageFull = true;
+    http.end();
+    return false;
+  }
+  File f = photoFs->open(tmpPath, FILE_WRITE);
+  if (!f) {
+    http.end();
+    return false;
+  }
+  WiFiClient *stream = http.getStreamPtr();
+  static uint8_t gzIoBuf[4096];
+  size_t written = 0;
+  uint32_t lastData = millis();
+  while (written < want && (millis() - lastData) < 15000) {
+    const size_t avail = stream->available();
+    if (avail > 0) {
+      const size_t n = stream->readBytes(gzIoBuf, min(min(avail, sizeof(gzIoBuf)), want - written));
+      if (f.write(gzIoBuf, n) != n) break;
+      written += n;
+      lastData = millis();
+    } else if (!http.connected()) {
+      break;
+    } else {
+      delay(2);
+    }
+  }
+  f.close();
+  http.end();
+  if (written != want) {
+    photoFs->remove(tmpPath);
+    return false;
+  }
+  if (photoFs->exists(finalPath)) photoFs->remove(finalPath);
+  return photoFs->rename(tmpPath, finalPath);
+}
+
+bool downloadPhotoBin(const String &photoId, const String &sha) {
+  if (!downloadGz("/photos/" + photoId + ".bin.gz", "/photos/" + photoId + ".tmp", photoPath(photoId))) return false;
+  writeCachedSha(photoId, sha);
+  Serial.printf("[sync] Cached %s\n", photoId.c_str());
+  return true;
+}
+#else
 bool downloadPhotoBin(const String &photoId, const String &sha) {
   String url = cfg.serverUrl;
   while (url.endsWith("/")) url.remove(url.length() - 1);
@@ -872,6 +1011,7 @@ bool downloadPhotoBin(const String &photoId, const String &sha) {
   photoFs->remove(tmpPath);
   return false;
 }
+#endif
 
 // ---------- Power baseline (reported with telemetry, firmware 2.4.6+) ----------
 // The previous battery wake's totals survive deep sleep in RTC memory; this wake's
@@ -939,7 +1079,7 @@ void postTelemetry(const BatteryReading &bat, size_t cachedCount, const String &
   }
   // Photo storage so the app can show "room for N more photos".
   uint64_t totalB = 0, usedB = 0;
-#ifndef BOARD_INKY_FEATHER_S2
+#ifndef BOARD_IS_FEATHER
   if (usingSdCard) {
     totalB = SD_MMC.totalBytes();
     usedB = SD_MMC.usedBytes();
@@ -996,6 +1136,9 @@ void syncNoteOverlay(bool present, const String &sha, const String &url) {
   }
   if (haveSha == sha && photoFs->exists(NOTE_OVERLAY_PATH)) return;
 
+#ifdef BOARD_FEATHERS3D_709
+  if (!downloadGz("/note-overlay.bin.gz", NOTE_OVERLAY_TMP, NOTE_OVERLAY_PATH)) return;
+#else
   WiFiClient plainClient;
   WiFiClientSecure tlsClient;
   HTTPClient http;
@@ -1035,6 +1178,7 @@ void syncNoteOverlay(bool present, const String &sha, const String &url) {
   }
   if (photoFs->exists(NOTE_OVERLAY_PATH)) photoFs->remove(NOTE_OVERLAY_PATH);
   photoFs->rename(NOTE_OVERLAY_TMP, NOTE_OVERLAY_PATH);
+#endif
   prefs.begin("framehub", false);
   prefs.putString("ov_sha", sha);
   prefs.end();
@@ -1219,6 +1363,9 @@ bool syncWithServer(const BatteryReading &bat) {
   // the downloads succeed, so a failing server or full card can't keep the radio on.
   int maxBatch = bat.usbCharging ? static_cast<int>(maxCachedPhotos) : 12;
   uint32_t dlStart = millis();
+#ifdef BOARD_FEATHERS3D_709
+  g_storageFull = false;
+#endif
   int attempts = 0;
   int downloaded = 0;
   int refreshed = 0;
@@ -1236,6 +1383,9 @@ bool syncWithServer(const BatteryReading &bat) {
         if (stale) refreshed++;
       }
       if (attempts >= maxBatch) break;
+#ifdef BOARD_FEATHERS3D_709
+      if (g_storageFull) break;
+#endif
       if (!bat.usbCharging && millis() - dlStart > 90000) {
         Serial.println("[sync] Download time budget used; the rest next wake.");
         break;
@@ -1315,7 +1465,18 @@ bool renderPhotoById(const String &photoId, bool showLowBat) {
   uint32_t drawStart = millis();
   setEpdPower(true);
   display.begin();
+#ifdef BOARD_FEATHERS3D_709
+  bool fileOk = true;
+  bool ok = display.displayBinFile(f, cfg.rotate180, showLowBat, cfg.portrait, ov ? &ov : nullptr, fileOk);
+  if (!fileOk) {
+    Serial.println("[display] Saved photo is damaged; it will be fetched again.");
+    f.close();
+    photoFs->remove(photoPath(photoId));
+    photoFs->remove(photoShaPath(photoId));
+  }
+#else
   bool ok = display.displayBinFile(f, cfg.rotate180, showLowBat, cfg.portrait, ov ? &ov : nullptr);
+#endif
   f.close();
   if (ov) ov.close();
   display.endAndLowPowerPins();
@@ -1531,7 +1692,19 @@ void goToDeepSleepFor(uint64_t seconds) {
 
   // Wake on RTC timer + button (and AXP2101 VBUS IRQ on PhotoPainter)
   esp_sleep_enable_timer_wakeup(sleepUs);
-#ifdef BOARD_INKY_FEATHER_S2
+#ifdef BOARD_FEATHERS3D_709
+  // Neither button has a pull-up of its own, so keep the RTC pull-ups powered while asleep.
+  // USB sense isn't a wake-capable pin: plugging in is noticed at the next wake.
+  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+  for (int p : {photopainter::PIN_BTN_KEY, photopainter::PIN_BTN_BOOT}) {
+    rtc_gpio_init(static_cast<gpio_num_t>(p));
+    rtc_gpio_set_direction(static_cast<gpio_num_t>(p), RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pulldown_dis(static_cast<gpio_num_t>(p));
+    rtc_gpio_pullup_en(static_cast<gpio_num_t>(p));
+  }
+  esp_sleep_enable_ext1_wakeup((1ULL << photopainter::PIN_BTN_KEY) | (1ULL << photopainter::PIN_BTN_BOOT),
+                               ESP_EXT1_WAKEUP_ANY_LOW);
+#elif defined(BOARD_INKY_FEATHER_S2)
   esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(photopainter::PIN_BTN_BOOT), 0);
 #else
   uint64_t wakeMask = (1ULL << photopainter::PIN_BTN_KEY) | (1ULL << photopainter::PIN_BTN_BOOT);
@@ -1681,15 +1854,19 @@ void monitorUsbCharging() {
 
 void setup() {
   Serial.begin(115200);
-#ifndef BOARD_INKY_FEATHER_S2
+#ifndef BOARD_IS_FEATHER
   rtc_gpio_deinit(static_cast<gpio_num_t>(photopainter::PIN_PMU_IRQ));
+#endif
+#ifdef BOARD_FEATHERS3D_709
+  rtc_gpio_deinit(static_cast<gpio_num_t>(photopainter::PIN_BTN_KEY));
+  rtc_gpio_deinit(static_cast<gpio_num_t>(photopainter::PIN_BTN_BOOT));
 #endif
   pinMode(photopainter::PIN_BTN_BOOT, INPUT_PULLUP);
   pinMode(photopainter::PIN_BTN_KEY, INPUT_PULLUP);
   setLeds(false, false);
 
   auto wakeCause = esp_sleep_get_wakeup_cause();
-#ifndef BOARD_INKY_FEATHER_S2
+#ifndef BOARD_IS_FEATHER
   uint64_t ext1Status = (wakeCause == ESP_SLEEP_WAKEUP_EXT1) ? esp_sleep_get_ext1_wakeup_status() : 0;
   bool wokeFromPmuIrq = (ext1Status & (1ULL << photopainter::PIN_PMU_IRQ)) != 0;
 #else
@@ -1706,7 +1883,7 @@ void setup() {
   }
 
   pmuOk = initPmu();
-#ifndef BOARD_INKY_FEATHER_S2
+#ifndef BOARD_IS_FEATHER
   if (pmuOk) {
     pmu.clearIrqStatus();
   }
