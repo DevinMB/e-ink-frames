@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::auth::{self, SessionUser};
 use crate::config::{
-    resolve_board_spec, BoardFirmwareSpec, BOARD_SPECS, FIRMWARE_VERSION, MAX_UPLOAD_BYTES,
+    resolve_board_spec, BoardFirmwareSpec, BOARD_ID_709, BOARD_SPECS, FIRMWARE_VERSION, MAX_UPLOAD_BYTES,
 };
 use crate::crypto;
 use crate::db::{FrameRow, PhotoRow};
@@ -331,6 +331,10 @@ fn parse_semver(v: &str) -> Option<(u32, u32, u32)> {
 }
 
 fn frame_draws_note_overlay(frame: &FrameRow) -> bool {
+    // The 7.09" board has drawn notes itself since its first release.
+    if frame.board_id.as_deref() == Some(BOARD_ID_709) {
+        return frame.display_profile == "spectra6_709" && frame.firmware_version.is_some();
+    }
     // PhotoPainter boards only: the Feather S2 has no room for an extra screen-sized file.
     let photopainter = frame.board_id.as_deref().map(|b| b.starts_with("waveshare-photopainter")).unwrap_or(true);
     photopainter
@@ -4156,6 +4160,26 @@ pub async fn device_manifest(
         "photos": photos_json,
         "note_overlay": overlay_json,
     })))
+}
+
+/// The note overlay, gzipped (a few KB) for frames that keep their files packed.
+pub async fn device_note_overlay_gz(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Query(q): Query<TokenQuery>,
+) -> Result<Response, ApiError> {
+    let frame = auth_device(&state, &slug, &headers, q.token.as_deref())?;
+    let bytes = note_overlay_bytes(&state, &frame).ok_or_else(|| err(StatusCode::NOT_FOUND, "No note on screen"))?;
+    let packed = imaging::gzip(&bytes).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/gzip")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        packed,
+    )
+        .into_response())
 }
 
 /// The on-screen note as a transparent full-screen overlay (see imaging::render_note_overlay).

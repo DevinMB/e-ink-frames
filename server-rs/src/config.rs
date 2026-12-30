@@ -35,6 +35,8 @@ pub const FIRMWARE_PARTS_S2: &[(&str, u32)] = &[
     ("firmware.bin", 0x10000),
 ];
 
+pub const BOARD_ID_709: &str = "waveshare-709-feathers3d";
+
 pub const BOARD_SPECS: &[BoardFirmwareSpec] = &[
     BoardFirmwareSpec {
         key: "photopainter_73",
@@ -59,6 +61,18 @@ pub const BOARD_SPECS: &[BoardFirmwareSpec] = &[
         usb_vendor_ids: &[0x239A, 0x303A],
         usb_product_ids: &[0x80EB, 0x80EC, 0x00EB, 0x0002],
         parts: FIRMWARE_PARTS_S2,
+    },
+    BoardFirmwareSpec {
+        key: "feathers3d_709",
+        board_id: BOARD_ID_709,
+        name: "Waveshare 7.09\" HAT+ (E) + FeatherS3[D] (16MB + MAX17048)",
+        short_name: "7.09\" + FeatherS3[D] (16MB)",
+        chip_family: "ESP32-S3",
+        subdir: "feathers3d_709",
+        flash_budget_bytes: 11_500_000,
+        usb_vendor_ids: &[0x303A],
+        usb_product_ids: &[0x80D6],
+        parts: FIRMWARE_PARTS_S3,
     },
 ];
 

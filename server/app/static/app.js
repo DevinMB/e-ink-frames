@@ -3029,6 +3029,9 @@ function matchBoardFromUsbInfo(info) {
   }
   // Espressif ESP32-S3 native USB-JTAG (0x303A:0x1001 / 0x0009) or WCH CH343/CH340 (0x1A86) / CP210x (0x10C4)
   if ((vid === 0x303A && (pid === 0x1001 || pid === 0x0009)) || vid === 0x1A86 || vid === 0x10C4) {
+    // The 7.09" board shows the same USB ID, so trust the choice in the board list.
+    const picked = state.boards.find((b) => b.key === $("#flashBoardSelect")?.value);
+    if (vid === 0x303A && picked?.key === "feathers3d_709") return picked;
     return state.boards.find((b) => b.key === "photopainter_73") || { key: "photopainter_73", board_id: "waveshare-photopainter-73", name: "Waveshare ESP32-S3-PhotoPainter 7.3\"" };
   }
   // Generic fallback against server-supplied USB VID/PID registry
