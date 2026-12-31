@@ -20,6 +20,11 @@ const CHARGE_JUMP_MV: i64 = 40;
 /// A drop this large between two nearby readings, on battery, is worth a look.
 const SUDDEN_DROP_MV: i64 = 150;
 const SUDDEN_DROP_WINDOW_H: f64 = 6.0;
+/// A battery reads too high for a while after charging and then settles; readings this soon
+/// after a charge would look like real drain, so the rate leaves them out.
+const SETTLE_HOURS: i64 = 12;
+/// The rate looks at this much recent history, so it follows changed settings.
+const RATE_WINDOW_DAYS: i64 = 14;
 /// Need at least this much time on battery before quoting a drain rate.
 const MIN_BATTERY_HOURS: f64 = 12.0;
 /// Draining this fast (about two weeks per charge, or worse) is never normal.
@@ -33,7 +38,9 @@ pub struct BatteryHealth {
     pub summary: String,
     pub pct_per_day: Option<f64>,
     pub mv_per_day: Option<f64>,
+    /// Days until the battery reaches `low_pct`, when it should be charged.
     pub days_left: Option<f64>,
+    pub low_pct: i64,
     pub wakes_per_day: Option<f64>,
     pub hours_on_battery: f64,
     pub last_charged_at: Option<String>,
@@ -46,19 +53,29 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
+/// How much a line fitted through (day, value) points falls per day. One odd reading at
+/// either end moves this far less than comparing just the first and last would.
+fn fall_per_day(pts: &[(f64, f64)]) -> Option<f64> {
+    let n = pts.len() as f64;
+    let (mx, my) = (pts.iter().map(|p| p.0).sum::<f64>() / n, pts.iter().map(|p| p.1).sum::<f64>() / n);
+    let var: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+    (var > 0.0).then(|| -pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum::<f64>() / var)
+}
+
 /// `samples` in any order; `low_threshold` is the low-battery percentage.
 pub fn analyze(samples: &[BatSample], low_threshold: i64, now: chrono::DateTime<chrono::Utc>) -> BatteryHealth {
     let mut s: Vec<&BatSample> = samples.iter().collect();
     s.sort_by_key(|x| x.at);
-    let mut h = BatteryHealth { status: "unknown".into(), ..Default::default() };
+    let mut h = BatteryHealth { status: "unknown".into(), low_pct: low_threshold, ..Default::default() };
     let Some(last) = s.last() else {
         h.summary = "No battery readings yet".into();
         return h;
     };
 
-    // Walk the history; a charge resets the "since last charge" counters so the rate
-    // reflects how the frame behaves now, not before its last top-up.
-    let (mut hours, mut mv_drop, mut pct_drop, mut wakes) = (0.0f64, 0i64, 0i64, 0usize);
+    // Walk the history; a charge restarts the count so the rate reflects how the frame
+    // behaves now, not before its last top-up.
+    let recent = last.at - chrono::Duration::days(RATE_WINDOW_DAYS);
+    let mut hours = 0.0f64;
     let mut last_charge: Option<chrono::DateTime<chrono::Utc>> = None;
     for w in s.windows(2) {
         let (a, b) = (w[0], w[1]);
@@ -67,19 +84,11 @@ pub fn analyze(samples: &[BatSample], low_threshold: i64, now: chrono::DateTime<
         if charging {
             last_charge = Some(b.at);
             hours = 0.0;
-            mv_drop = 0;
-            pct_drop = 0;
-            wakes = 0;
             h.sudden_drop_at = None;
             continue;
         }
         hours += dt_h.max(0.0);
-        mv_drop += a.mv - b.mv;
-        if let (Some(pa), Some(pb)) = (a.pct, b.pct) {
-            pct_drop += pa - pb;
-        }
-        wakes += 1;
-        if a.mv - b.mv >= SUDDEN_DROP_MV && dt_h <= SUDDEN_DROP_WINDOW_H {
+        if b.at >= recent && a.mv - b.mv >= SUDDEN_DROP_MV && dt_h <= SUDDEN_DROP_WINDOW_H {
             h.sudden_drop_at = Some(b.at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
         }
     }
@@ -87,18 +96,21 @@ pub fn analyze(samples: &[BatSample], low_threshold: i64, now: chrono::DateTime<
     h.on_usb = last.usb_power == Some(true);
     h.last_charged_at = last_charge.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     h.hours_on_battery = round1(hours);
-    if hours >= MIN_BATTERY_HOURS {
-        let days = hours / 24.0;
-        h.mv_per_day = Some(round1(mv_drop.max(0) as f64 / days));
-        h.wakes_per_day = Some(round1(wakes as f64 / days));
+    let from = last_charge.map_or(recent, |t| recent.max(t + chrono::Duration::hours(SETTLE_HOURS)));
+    let settled: Vec<&BatSample> = s.iter().copied().filter(|x| x.at >= from).collect();
+    let days = settled.first().map_or(0.0, |x| (last.at - x.at).num_seconds() as f64 / 86400.0);
+    if days * 24.0 >= MIN_BATTERY_HOURS {
+        let since = |x: &BatSample| (x.at - settled[0].at).num_seconds() as f64 / 86400.0;
+        let mv: Vec<_> = settled.iter().map(|x| (since(x), x.mv as f64)).collect();
+        h.mv_per_day = fall_per_day(&mv).map(|r| round1(r.max(0.0)));
+        h.wakes_per_day = Some(round1((settled.len() - 1) as f64 / days));
+        let pct: Vec<_> = settled.iter().filter_map(|x| x.pct.map(|p| (since(x), p as f64))).collect();
+        let (lo, hi) = pct.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.1), hi.max(p.1)));
         // Percent readings are coarse near full; only quote a rate once they've moved.
-        if pct_drop >= 2 {
-            let rate = pct_drop as f64 / days;
-            h.pct_per_day = Some(round1(rate));
-            if let Some(p) = last.pct {
-                if rate > 0.05 {
-                    h.days_left = Some(round1(p as f64 / rate));
-                }
+        if hi - lo >= 2.0 {
+            if let Some(rate) = fall_per_day(&pct).filter(|r| *r > 0.05) {
+                h.pct_per_day = Some(round1(rate));
+                h.days_left = last.pct.map(|p| round1((p - low_threshold).max(0) as f64 / rate));
             }
         }
     }
@@ -118,7 +130,7 @@ pub fn analyze(samples: &[BatSample], low_threshold: i64, now: chrono::DateTime<
         )
     } else if let Some(r) = h.pct_per_day {
         let left = h.days_left.map(fmt_days).unwrap_or_default();
-        ("ok", if left.is_empty() { format!("{r}%/day") } else { format!("{r}%/day · ~{left} left") })
+        ("ok", if left.is_empty() { format!("{r}%/day") } else { format!("~{left} left · {r}%/day") })
     } else {
         ("learning", "Learning — needs a day or two on battery".to_string())
     };
@@ -128,7 +140,7 @@ pub fn analyze(samples: &[BatSample], low_threshold: i64, now: chrono::DateTime<
 }
 
 fn fmt_days(d: f64) -> String {
-    if d >= 60.0 {
+    if d >= 90.0 {
         format!("{} months", (d / 30.0).round() as i64)
     } else if d >= 14.0 {
         format!("{} weeks", (d / 7.0).round() as i64)
@@ -157,8 +169,8 @@ mod tests {
         assert_eq!(h.status, "ok", "{h:?}");
         assert_eq!(h.pct_per_day, Some(1.0));
         assert_eq!(h.wakes_per_day, Some(2.0));
-        assert_eq!(h.days_left, Some(90.0));
-        assert!(h.summary.contains("3 months"), "{}", h.summary);
+        assert_eq!(h.days_left, Some(70.0), "counts down to 20%, not to empty");
+        assert!(h.summary.contains("10 weeks"), "{}", h.summary);
     }
 
     #[test]
@@ -187,6 +199,19 @@ mod tests {
 
         let low = vec![smp(0, 25, 3600), smp(12, 19, 3550)];
         assert_eq!(analyze(&low, 20, t0() + Duration::hours(13)).status, "low");
+    }
+
+    #[test]
+    fn high_readings_just_after_charging_are_not_drain() {
+        // Off the charger at 100%, settles to 91% within hours, then loses 1% a day.
+        let mut s = vec![smp(0, 86, 4019), smp(1, 93, 4170), smp(4, 100, 4180), smp(7, 91, 4052), smp(10, 90, 4046)];
+        s[1].usb_power = Some(true);
+        s[2].usb_power = Some(false);
+        s.extend((0..=8).map(|i| smp(16 + i * 12, 88 - i / 2, 4035 - i * 3)));
+        let h = analyze(&s, 20, t0() + Duration::hours(113));
+        assert_eq!(h.status, "ok", "{h:?}");
+        assert!(h.pct_per_day.is_some_and(|r| (0.8..=1.2).contains(&r)), "{h:?}");
+        assert!(h.last_charged_at.is_some());
     }
 
     #[test]

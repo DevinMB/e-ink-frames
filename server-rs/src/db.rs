@@ -3,6 +3,7 @@
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,18 @@ use crate::crypto;
 
 pub const MAX_WIFI_NETWORKS: usize = 5;
 const ADOPTION_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+/// Enough history for the drain rate (14 days, plus the settling time after a charge). Used
+/// for every check-in and the frame list; only a frame's own page looks back further.
+const BATTERY_RATE_DAYS: i64 = 15;
+
+/// Keeps at most about `max` evenly spaced points, always including the newest. A frame that
+/// lives on USB power reports often enough to pile up tens of thousands.
+fn thin<T>(points: Vec<T>, max: usize) -> Vec<T> {
+    let step = points.len().div_ceil(max).max(1);
+    let last = points.len().saturating_sub(1);
+    points.into_iter().enumerate().filter(|(i, _)| (last - i) % step == 0).map(|(_, p)| p).collect()
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct TelemetrySample {
@@ -4544,7 +4557,7 @@ impl Database {
                 allow_open_wifi: f.allow_open_wifi,
                 history,
                 battery: crate::battery::analyze(
-                    &Self::battery_samples_conn(&conn, &f.id, 14),
+                    &Self::battery_samples_conn(&conn, &f.id, BATTERY_RATE_DAYS),
                     self.cfg.low_battery_threshold,
                     Utc::now(),
                 ),
@@ -4842,9 +4855,96 @@ impl Database {
         .unwrap_or_default()
     }
 
+    /// Everything the admin's page about one frame draws: battery for 90 days, Wi-Fi and
+    /// time awake for 7 days, and the latest check-ins.
+    pub fn frame_insights(&self, frame_id: &str) -> Result<Value, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let ago = |days| (Utc::now() - chrono::Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let week = ago(7);
+        let points = |col: &str, extra: &str, since: &str| -> Result<Vec<Value>, String> {
+            let sql = format!(
+                "SELECT recorded_at, {col} FROM telemetry_history
+                 WHERE frame_id = ?1 AND {col} IS NOT NULL AND recorded_at >= ?2{extra} ORDER BY recorded_at, id"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![frame_id, since], |r| Ok(json!([r.get::<_, String>(0)?, r.get::<_, i64>(1)?])))
+                .map_err(|e| e.to_string())?;
+            Ok(thin(rows.flatten().collect(), 1000))
+        };
+        // A frame with no battery connected reports about 0 V and 0%; that isn't an empty battery.
+        let battery_points = points("battery_pct", " AND battery_mv > 2500", &ago(90))?;
+        let wifi_points = points("rssi", "", &week)?;
+
+        let awake = |redrew: bool| -> Result<Value, String> {
+            let cond = if redrew { "> 0" } else { "= 0" };
+            conn.query_row(
+                &format!(
+                    "SELECT COUNT(*), COALESCE(SUM(awake_ms), 0) FROM telemetry_history
+                     WHERE frame_id = ?1 AND recorded_at >= ?2 AND awake_ms IS NOT NULL AND COALESCE(refresh_ms, 0) {cond}"
+                ),
+                params![frame_id, week],
+                |r| Ok(json!({ "n": r.get::<_, i64>(0)?, "secs": r.get::<_, i64>(1)? / 1000 })),
+            )
+            .map_err(|e| e.to_string())
+        };
+
+        // Longest silence in the last week, counting the one still going on.
+        let mut stmt = conn
+            .prepare("SELECT recorded_at FROM telemetry_history WHERE frame_id = ?1 AND recorded_at >= ?2 ORDER BY recorded_at")
+            .map_err(|e| e.to_string())?;
+        let mut seen: Vec<chrono::DateTime<Utc>> = stmt
+            .query_map(params![frame_id, week], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .filter_map(|t| Some(chrono::DateTime::parse_from_rfc3339(&t).ok()?.with_timezone(&Utc)))
+            .collect();
+        let longest_gap_hours = (!seen.is_empty()).then(|| {
+            seen.push(Utc::now());
+            seen.windows(2).map(|w| (w[1] - w[0]).num_minutes()).max().unwrap_or(0) as f64 / 60.0
+        });
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT recorded_at, wake_reason, battery_pct, rssi, awake_ms, usb_power FROM telemetry_history
+                 WHERE frame_id = ?1 AND (battery_mv IS NOT NULL OR wake_reason IS NOT NULL)
+                 ORDER BY recorded_at DESC, id DESC LIMIT 8",
+            )
+            .map_err(|e| e.to_string())?;
+        let recent: Vec<Value> = stmt
+            .query_map(params![frame_id], |r| {
+                Ok(json!({
+                    "at": r.get::<_, String>(0)?,
+                    "why": r.get::<_, Option<String>>(1)?,
+                    "battery_pct": r.get::<_, Option<i64>>(2)?,
+                    "rssi": r.get::<_, Option<i64>>(3)?,
+                    "awake_ms": r.get::<_, Option<i64>>(4)?,
+                    "usb": r.get::<_, Option<i64>>(5)?.map(|v| v != 0),
+                }))
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+
+        Ok(json!({
+            "battery": crate::battery::analyze(
+                &Self::battery_samples_conn(&conn, frame_id, 90),
+                self.cfg.low_battery_threshold,
+                Utc::now(),
+            ),
+            "power": Self::power_stats_conn(&conn, frame_id),
+            "battery_points": battery_points,
+            "wifi_points": wifi_points,
+            "awake_redraw": awake(true)?,
+            "awake_quick": awake(false)?,
+            "longest_gap_hours": longest_gap_hours,
+            "recent": recent,
+        }))
+    }
+
     pub fn battery_health(&self, frame_id: &str) -> crate::battery::BatteryHealth {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        crate::battery::analyze(&Self::battery_samples_conn(&conn, frame_id, 14), self.cfg.low_battery_threshold, Utc::now())
+        crate::battery::analyze(&Self::battery_samples_conn(&conn, frame_id, BATTERY_RATE_DAYS), self.cfg.low_battery_threshold, Utc::now())
     }
 
     fn power_stats_conn(conn: &Connection, frame_id: &str) -> PowerStats {

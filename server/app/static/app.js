@@ -362,7 +362,9 @@ async function openDeepLink(href, cleanUrl) {
   if (u.origin !== window.location.origin) return;
   const adminTab = u.searchParams.get("admin");
   if (adminTab && adminTab !== "frames" && ADMIN_TABS.includes(adminTab) && isAdminUser()) {
+    const adminFrame = u.searchParams.get("frame");
     await openAdminConsole(adminTab);
+    if (adminTab === "fleet" && adminFrame) await openFramePage(adminFrame);
     return;
   }
   if (adminTab === "frames" && isAdminUser()) {
@@ -4718,6 +4720,7 @@ function setAdminTab(tab) {
   if (group !== "people") closeInvitePanel();
   $$("[data-admin-tab]").forEach((b) => b.classList.toggle("active", b.dataset.adminTab === tab));
   $("#adminModal").scrollTop = 0;
+  closeFramePage();
   $("#adminTabFleet").classList.toggle("hidden", tab !== "fleet");
   $("#adminTabMetrics").classList.toggle("hidden", tab !== "metrics");
   $("#adminTabDiary").classList.toggle("hidden", tab !== "diary");
@@ -4760,6 +4763,7 @@ async function refreshAdminQuietly() {
     renderAdminKpis(data.stats);
     renderAdminFleet(data.frames);
     loadFleetHealth();
+    loadFramePage();
     renderAdminUsers(data.users, data.frames, data.circles || []);
     renderAdminInvites(data.invites || []);
     renderAdminCircles(data.circles || []);
@@ -5618,7 +5622,7 @@ async function refreshAdminConsole() {
 }
 
 // ---------- Admin: Frames ----------
-const fleetUi = { filter: "all", health: {} };
+const fleetUi = { filter: "all", health: {}, open: null, detail: null, range: "charge" };
 
 function fleetAgo(iso) {
   return fmtRelative(iso).replace(/^Synced /, "");
@@ -5636,33 +5640,11 @@ function batteryOdd(f) {
   return BATTERY_ODD.has(fleetUi.health?.[f.id]?.battery?.status);
 }
 
-// Short line under the battery % ("1%/day · ~3 months left", "Plugged in", "Learning…").
+// Short line under the battery % ("~9 weeks left · 1%/day", "Plugged in", "Learning…").
 function batteryLine(b) {
   if (!b || b.status === "unknown") return "";
   if (b.status === "learning") return "Learning…";
   return b.summary || "";
-}
-
-// Hover/long-press detail: the numbers behind the line, in plain words.
-function batteryDetail(b, p) {
-  const out = [];
-  if (b?.pct_per_day != null) out.push(`Drains ${b.pct_per_day}% a day on battery`);
-  if (b?.days_left != null) out.push(`About ${Math.round(b.days_left)} days left`);
-  if (b?.wakes_per_day != null) out.push(`Wakes ${b.wakes_per_day}× a day`);
-  if (b?.last_charged_at) out.push(`Last charged ${fleetAgo(b.last_charged_at)}`);
-  if (b?.sudden_drop_at) out.push(`Sudden drop ${fleetAgo(b.sudden_drop_at)}`);
-  if (p?.samples) {
-    const parts = [];
-    if (p.avg_awake_s != null) parts.push(`awake ${p.avg_awake_s}s`);
-    if (p.avg_wifi_s != null) parts.push(`Wi-Fi ${p.avg_wifi_s}s`);
-    if (p.avg_refresh_s != null) parts.push(`screen ${p.avg_refresh_s}s`);
-    if (parts.length) out.push(`Each wake: ${parts.join(", ")}`);
-    const reasons = Object.entries(p.wake_reasons || {}).map(([k, v]) => `${v} ${k === "key" ? "button" : k}`);
-    if (reasons.length) out.push(`This week: ${reasons.join(", ")}`);
-  }
-  const bad = Object.entries(p?.bad_resets || {}).map(([k, v]) => `${v} ${k}`);
-  if (bad.length) out.push(`Unexpected restarts this week: ${bad.join(", ")}`);
-  return out.join("\n");
 }
 
 const FLEET_FILTERS = [
@@ -5737,6 +5719,21 @@ async function fleetToggleNsfw(f) {
   await loadFrames(true);
 }
 
+function fleetMenu(f) {
+  const h = fleetUi.health[f.id] || {};
+  return rowMenu(
+    [
+      f.adoptable
+        ? { label: "Copy claim code", run: async () => { await navigator.clipboard?.writeText(f.adoption_code); toast(`Copied claim code ${f.adoption_code}`); } }
+        : { label: "Make claimable", run: () => fleetSetAdoptable(f, true) },
+      ...(f.adoptable ? [{ label: "Stop claim code", run: () => fleetSetAdoptable(f, false) }] : []),
+      { label: f.is_nsfw ? "Unmark 18+" : "Mark as 18+", run: () => fleetToggleNsfw(f) },
+      { label: h.watch_offline ? "Stop alerting me if it goes quiet" : "Alert me if it goes quiet", run: () => fleetToggleWatch(f, !h.watch_offline) },
+    ],
+    `More options for ${f.name}`,
+  );
+}
+
 function fleetRow(f, latestFw) {
   const h = fleetUi.health[f.id] || {};
   const online = fleetIsOnline(f);
@@ -5752,7 +5749,17 @@ function fleetRow(f, latestFw) {
   main.className = "fleet-main";
   const nm = document.createElement("div");
   nm.className = "fleet-name";
-  nm.textContent = f.name;
+  const open = document.createElement("button");
+  open.type = "button";
+  open.className = "fleet-open";
+  open.dataset.frame = f.id;
+  open.textContent = f.name;
+  nm.appendChild(open);
+  // The whole row opens the frame; its own buttons keep doing their own thing.
+  row.addEventListener("click", (e) => {
+    if (e.target.closest("button:not(.fleet-open), .row-menu")) return;
+    openFramePage(f.id);
+  });
   if (f.is_nsfw) {
     const t = document.createElement("span");
     t.className = "fleet-tag";
@@ -5808,8 +5815,6 @@ function fleetRow(f, latestFw) {
     sm.textContent = bLine;
     batt.querySelector(".fleet-cell-v").after(sm);
   }
-  const bTip = batteryDetail(h.battery, h.power);
-  if (bTip) batt.title = bTip;
   const ww = wifiWord(h.rssi);
   const wifi = cell("c-wifi", "Wi-Fi", ww || "—");
   if (ww === "Weak") wifi.classList.add("warn");
@@ -5822,32 +5827,22 @@ function fleetRow(f, latestFw) {
   }
   const mem = cell("c-mem", "People", String(f.member_count || 0));
 
-  const menu = rowMenu(
-    [
-      f.adoptable
-        ? { label: "Copy claim code", run: async () => { await navigator.clipboard?.writeText(f.adoption_code); toast(`Copied claim code ${f.adoption_code}`); } }
-        : { label: "Make claimable", run: () => fleetSetAdoptable(f, true) },
-      ...(f.adoptable ? [{ label: "Stop claim code", run: () => fleetSetAdoptable(f, false) }] : []),
-      { label: f.is_nsfw ? "Unmark 18+" : "Mark as 18+", run: () => fleetToggleNsfw(f) },
-      { label: h.watch_offline ? "Stop alerting me if it goes quiet" : "Alert me if it goes quiet", run: () => fleetToggleWatch(f, !h.watch_offline) },
-    ],
-    `More options for ${f.name}`,
-  );
+  const menu = fleetMenu(f);
   // Phones: one quiet summary line instead of columns.
   const meta = document.createElement("div");
   meta.className = "fleet-meta";
   const bits = [f.last_seen_at ? `Checked in ${fleetAgo(f.last_seen_at)}` : "Not set up yet"];
-  if (f.battery_pct != null) bits.push(BATTERY_ODD.has(h.battery?.status) ? `${f.battery_pct}% · ${batteryLine(h.battery)}` : `${f.battery_pct}%`);
+  if (f.battery_pct != null) bits.push(BATTERY_ODD.has(h.battery?.status) ? `${f.battery_pct}% · ${bLine}` : h.battery?.days_left != null ? `${f.battery_pct}%, ${bLine.split(" · ")[0]}` : `${f.battery_pct}%`);
   if (ww) bits.push(`Wi-Fi ${ww.toLowerCase()}`);
   if (f.firmware_version) bits.push(fw.querySelector(".fleet-cell-v").textContent);
   meta.textContent = bits.join(" · ");
   if ((f.last_seen_at && !online) || lowBatt || ww === "Weak" || BATTERY_ODD.has(h.battery?.status)) meta.classList.add("warn");
-  if (bTip) meta.title = bTip;
   row.append(dot, main, seen, batt, wifi, fw, mem, menu, meta);
   return row;
 }
 
 function renderAdminFleet(frames) {
+  if (fleetUi.open) renderFramePage();
   const list = $("#adminFleetBody");
   list.textContent = "";
   const q = ($("#adminFleetSearch")?.value || "").trim().toLowerCase();
@@ -5892,9 +5887,342 @@ async function loadFleetHealth() {
     latestMetricsData = data;
     fleetUi.health = Object.fromEntries((data.db?.frame_health || []).map((h) => [h.id, h]));
     // Don't yank an open ⋯ menu out from under someone.
-    if (state.adminData && !$("#adminFleetBody .row-menu-list:not(.hidden)")) renderAdminFleet(state.adminData.frames || []);
+    if (state.adminData && !$("#adminTabFleet .row-menu-list:not(.hidden)")) renderAdminFleet(state.adminData.frames || []);
   } catch (_) {}
 }
+
+// ---------- Admin: one frame's page ----------
+const WAKE_WORDS = { timer: "Scheduled photo", checkin: "Check-in", key: "Button pressed", boot: "Restarted", usb: "Plugged in" };
+
+function mk(tag, cls, text) {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text != null) el.textContent = text;
+  return el;
+}
+
+const fmtDay = (t) => new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+const fmtDayTime = (t) => new Date(t).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+
+function daysInWords(d) {
+  const n = (v, unit) => `${v} ${unit}${v === 1 ? "" : "s"}`;
+  if (d >= 90) return n(Math.round(d / 30), "month");
+  if (d >= 14) return n(Math.round(d / 7), "week");
+  return n(Math.max(1, Math.round(d)), "day");
+}
+
+function every(minutes) {
+  if (minutes < 60) return `Every ${minutes} minutes`;
+  const h = minutes / 60;
+  return h === 1 ? "Every hour" : h === 24 ? "Once a day" : `Every ${h} hours`;
+}
+
+async function openFramePage(id) {
+  fleetUi.open = id;
+  fleetUi.detail = null;
+  fleetUi.range = "charge";
+  $("#fleetListView").classList.add("hidden");
+  $("#framePage").classList.remove("hidden");
+  $("#adminModal").scrollTop = 0;
+  window.history.replaceState({}, "", `/?admin=fleet&frame=${encodeURIComponent(id)}`);
+  renderFramePage();
+  $("#framePage .fp-back")?.focus({ preventScroll: true });
+  await loadFramePage();
+}
+
+function closeFramePage() {
+  const id = fleetUi.open;
+  fleetUi.open = null;
+  fleetUi.detail = null;
+  $("#framePage").classList.add("hidden");
+  $("#framePage").textContent = "";
+  $("#fleetListView").classList.remove("hidden");
+  return id;
+}
+
+async function loadFramePage() {
+  const id = fleetUi.open;
+  if (!id) return;
+  try {
+    const d = await api(`/api/admin/frames/${encodeURIComponent(id)}/insights`);
+    // They may have gone back, or opened another frame, while this was loading.
+    if (fleetUi.open !== id) return;
+    fleetUi.detail = d;
+    renderFramePage();
+  } catch (err) {
+    if (fleetUi.open !== id) return;
+    if (!fleetUi.detail) $("#framePage .fp-body")?.replaceChildren(mk("p", "fp-note", "Couldn't load this frame's history. Go back and try again."));
+  }
+}
+
+// Headline and explanation for the battery card, in plain words.
+function batteryStory(f, b) {
+  const pct = f.battery_pct;
+  if (!b || b.status === "unknown" || pct == null) return ["No battery readings yet", "They start once the frame checks in."];
+  if (b.status === "charging") return [`Plugged in, at ${pct}%`, "It isn't running on its battery right now."];
+  if (pct <= b.low_pct) return ["Time to charge", `It's down to ${pct}%.`];
+  if (b.pct_per_day == null) return [`${pct}% left`, "Still learning how fast it drains. That takes a day or two on battery."];
+  const when = fmtDay(Date.now() + b.days_left * 86400000);
+  const odd = b.status === "fast_drain" ? " That's much faster than normal." : b.status === "sudden_drop" ? ` It also dropped suddenly ${fleetAgo(b.sudden_drop_at)}.` : "";
+  return [
+    `About ${daysInWords(b.days_left)} until it needs charging`,
+    `At ${pct}% and using about ${b.pct_per_day}% a day. It should reach ${b.low_pct}% around ${when}.${odd}`,
+  ];
+}
+
+// A line over time with a reading on hover, touch or arrow keys. Drawn at its real width so text keeps its size.
+function timeChart(box, { points, from, to, lo, hi, height, left, grid, ticks, label, tip, decorate }) {
+  box.textContent = "";
+  const W = Math.max(240, Math.floor(box.clientWidth));
+  const [right, top, bottom] = [12, 14, 26];
+  const x = (t) => left + ((t - from) / Math.max(1, to - from)) * (W - left - right);
+  const y = (v) => top + ((hi - Math.max(lo, Math.min(hi, v))) / (hi - lo)) * (height - top - bottom);
+  const svg = createSvgEl("svg", { viewBox: `0 0 ${W} ${height}`, class: "fp-chart", role: "img", tabindex: "0", "aria-label": label });
+  const text = (tx, ty, str, anchor, cls = "") => {
+    const t = createSvgEl("text", { x: tx, y: ty, "text-anchor": anchor, class: cls });
+    t.textContent = str;
+    svg.appendChild(t);
+  };
+  for (const [v, name] of grid) {
+    svg.appendChild(createSvgEl("line", { x1: left, x2: W - right, y1: y(v), y2: y(v), class: "fp-grid" }));
+    text(left - 8, y(v) + 4, name, "end");
+  }
+  for (let i = 0; i <= ticks; i++) {
+    const t = from + ((to - from) * i) / ticks;
+    text(x(t), height - 6, fmtDay(t), i === 0 ? "start" : i === ticks ? "end" : "middle");
+  }
+  svg.appendChild(createSvgEl("polyline", { points: points.map((p) => `${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join(" "), class: "fp-line" }));
+  decorate?.({ svg, x, y, W, right, text });
+  const last = points[points.length - 1];
+  svg.appendChild(createSvgEl("circle", { cx: x(last[0]), cy: y(last[1]), r: 5, class: "fp-dot" }));
+  const cross = createSvgEl("line", { y1: top, y2: height - bottom, class: "fp-cross hidden" });
+  const mark = createSvgEl("circle", { r: 4, class: "fp-dot hidden" });
+  svg.append(cross, mark);
+  const bubble = mk("div", "fp-tip hidden");
+  bubble.setAttribute("aria-live", "polite");
+  let at = points.length - 1;
+  const show = (i) => {
+    at = i;
+    const [t, v] = points[i];
+    for (const [k, val] of [["x1", x(t)], ["x2", x(t)]]) cross.setAttribute(k, val);
+    mark.setAttribute("cx", x(t));
+    mark.setAttribute("cy", y(v));
+    bubble.replaceChildren(mk("strong", "", tip(v)), mk("span", "", fmtDayTime(t)));
+    for (const el of [cross, mark, bubble]) el.classList.remove("hidden");
+    bubble.style.left = `${Math.max(60, Math.min(W - 60, x(t)))}px`;
+  };
+  const hide = () => [cross, mark, bubble].forEach((el) => el.classList.add("hidden"));
+  svg.addEventListener("pointermove", (e) => {
+    const r = svg.getBoundingClientRect();
+    const px = ((e.clientX - r.left) / r.width) * W;
+    let best = 0;
+    points.forEach((p, i) => {
+      if (Math.abs(x(p[0]) - px) < Math.abs(x(points[best][0]) - px)) best = i;
+    });
+    show(best);
+  });
+  svg.addEventListener("pointerleave", hide);
+  svg.addEventListener("blur", hide);
+  svg.addEventListener("keydown", (e) => {
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    show(Math.max(0, Math.min(points.length - 1, at + step)));
+  });
+  box.append(svg, bubble);
+}
+
+function drawFrameCharts() {
+  const d = fleetUi.detail;
+  if (!d || !fleetUi.open) return;
+  const b = d.battery;
+  const toPoints = (list) => (list || []).map(([t, v]) => [new Date(t).getTime(), v]);
+  const all = toPoints(d.battery_points);
+  const box = $("#fpBattery");
+  if (box) {
+    const since = fleetUi.range === "charge" && b.last_charged_at ? new Date(b.last_charged_at).getTime() : 0;
+    const pts = all.filter((p) => p[0] >= since);
+    if (pts.length < 2) {
+      box.replaceChildren(mk("p", "fp-note", "The chart starts after a few more check-ins."));
+    } else {
+      const last = pts[pts.length - 1];
+      const forecast = fleetUi.range === "charge" && b.status !== "charging" && b.days_left > 0 ? last[0] + b.days_left * 86400000 : null;
+      const to = forecast ? forecast + (forecast - pts[0][0]) * 0.05 : last[0];
+      timeChart(box, {
+        points: pts, from: pts[0][0], to, lo: 0, hi: 100, height: box.clientWidth < 520 ? 210 : 240, left: 44,
+        grid: [[0, "0%"], [50, "50%"], [100, "100%"]],
+        ticks: box.clientWidth < 520 ? 2 : 5,
+        label: `Battery level from ${fmtDay(pts[0][0])} to ${fmtDay(last[0])}, now ${last[1]}%`,
+        tip: (v) => `${v}%`,
+        decorate: ({ svg, x, y, W, right, text }) => {
+          svg.appendChild(createSvgEl("line", { x1: 44, x2: W - right, y1: y(b.low_pct), y2: y(b.low_pct), class: "fp-low" }));
+          text(50, y(b.low_pct) - 6, `Time to charge (${b.low_pct}%)`, "start");
+          if (!forecast) return;
+          svg.appendChild(createSvgEl("line", { x1: x(last[0]), y1: y(last[1]), x2: x(forecast), y2: y(b.low_pct), class: "fp-ahead" }));
+          svg.appendChild(createSvgEl("circle", { cx: x(forecast), cy: y(b.low_pct), r: 4, class: "fp-goal" }));
+          // Only label where the words have room to sit clear of the lines.
+          if (x(last[0]) < W - 110) text(x(last[0]) + 9, y(last[1]) - 7, `Now ${last[1]}%`, "start", "strong");
+          if (x(forecast) - x(last[0]) > 120 && last[1] - b.low_pct > 25) text(x(forecast), y(b.low_pct) + 18, fmtDay(forecast), "end", "strong");
+        },
+      });
+    }
+  }
+  const wbox = $("#fpWifi");
+  const wifi = toPoints(d.wifi_points);
+  if (wbox && wifi.length >= 2) {
+    timeChart(wbox, {
+      points: wifi, from: wifi[0][0], to: wifi[wifi.length - 1][0], lo: -92, hi: -35, height: 130, left: 52,
+      grid: [[-50, "Strong"], [-68, "Good"], [-86, "Weak"]], ticks: 1,
+      label: `Wi-Fi signal over the last 7 days, now ${wifiWord(wifi[wifi.length - 1][1])}`,
+      tip: (v) => `${wifiWord(v)} (${v} dBm)`,
+    });
+  } else if (wbox) {
+    wbox.replaceChildren(mk("p", "fp-note", "Not enough check-ins this week to draw a chart."));
+  }
+}
+
+function renderFramePage() {
+  const page = $("#framePage");
+  const f = (state.adminData?.frames || []).find((x) => x.id === fleetUi.open);
+  if (!f) {
+    // A saved link to a frame that's gone: fall back to the list.
+    if (state.adminData) setAdminTab("fleet");
+    return;
+  }
+  const hadFocus = page.contains(document.activeElement) ? document.activeElement.dataset.fp : null;
+  const d = fleetUi.detail;
+  const online = fleetIsOnline(f);
+  page.textContent = "";
+
+  const back = mk("button", "fp-back", "‹ All frames");
+  back.type = "button";
+  back.dataset.fp = "back";
+  back.addEventListener("click", () => {
+    const id = closeFramePage();
+    setAdminTab("fleet");
+    renderAdminFleet(state.adminData?.frames || []);
+    [...$$("#adminFleetBody .fleet-open")].find((b) => b.dataset.frame === id)?.focus();
+  });
+  const top = mk("div", "fp-top");
+  top.append(mk("span", `fleet-dot ${!f.last_seen_at ? "idle" : online ? "ok" : "late"}`), mk("h3", "", f.name), fleetMenu(f));
+  const seen = !f.last_seen_at ? "Not set up yet" : `${online ? "Online" : "Hasn't checked in when expected"} · last check-in ${fleetAgo(f.last_seen_at)}`;
+  const body = mk("div", "fp-body");
+  page.append(back, top, mk("p", "fp-sub", seen), body);
+  if (!d) {
+    body.appendChild(mk("p", "fp-note", "Loading…"));
+    return;
+  }
+
+  const card = (title, note) => {
+    const c = mk("section", "fp-card");
+    c.appendChild(mk("h4", "", title));
+    if (note) c.appendChild(mk("p", "fp-note", note));
+    return c;
+  };
+  const b = d.battery;
+
+  const bat = card("Battery");
+  const [headline, story] = batteryStory(f, b);
+  const words = mk("div");
+  words.append(bat.firstChild, mk("div", "fp-hero", headline), mk("p", "fp-note", story));
+  const head = mk("div", "fp-head");
+  head.appendChild(words);
+  bat.appendChild(head);
+  if (d.battery_points.length) {
+    const seg = mk("div", "fp-seg");
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", "Chart range");
+    for (const [key, name] of [["charge", "This charge"], ["all", "90 days"]]) {
+      const s = mk("button", fleetUi.range === key ? "on" : "", name);
+      s.type = "button";
+      s.dataset.fp = key;
+      s.setAttribute("aria-pressed", fleetUi.range === key ? "true" : "false");
+      s.addEventListener("click", () => {
+        fleetUi.range = key;
+        renderFramePage();
+      });
+      seg.appendChild(s);
+    }
+    head.appendChild(seg);
+    const chart = mk("div", "fp-plot");
+    chart.id = "fpBattery";
+    const stats = mk("div", "fp-stats");
+    for (const [l, v] of [
+      ["Uses per day", b.pct_per_day != null ? `${b.pct_per_day}%` : "Not sure yet"],
+      ["Last charged", b.last_charged_at ? fmtDay(b.last_charged_at) : "Not seen yet"],
+      ["Wakes per day", b.wakes_per_day != null ? String(b.wakes_per_day) : "Not sure yet"],
+      ["Voltage", f.battery_mv ? `${(f.battery_mv / 1000).toFixed(2)} V` : "—"],
+    ]) {
+      const s = mk("div");
+      s.append(mk("div", "fp-l", l), mk("div", "fp-v", v));
+      stats.appendChild(s);
+    }
+    bat.append(chart, stats);
+  }
+  body.appendChild(bat);
+
+  const awake = card("What keeps it awake", "Time awake over the last 7 days");
+  const groups = [["Screen redraws", d.awake_redraw], ["Quick checks, no redraw", d.awake_quick]];
+  const most = Math.max(...groups.map(([, g]) => g.secs));
+  if (!most) awake.lastChild.textContent = "Nothing recorded in the last 7 days.";
+  else {
+    for (const [name, g] of groups) {
+      const line = mk("div", "fp-bl");
+      line.append(mk("span", "", `${name} (${g.n})`), mk("span", "", g.secs < 60 ? `${g.secs} sec` : `${(g.secs / 60).toFixed(1)} min`));
+      const bar = mk("div", "fp-bar");
+      bar.style.width = `${g.secs ? Math.max(2, (g.secs / most) * 100) : 0}%`;
+      awake.append(line, bar);
+    }
+  }
+  const lastWifi = d.wifi_points[d.wifi_points.length - 1]?.[1];
+  const wifi = card("Wi-Fi signal", lastWifi != null ? `${wifiWord(lastWifi)} at the last check-in (${lastWifi} dBm)` : null);
+  const wplot = mk("div", "fp-plot");
+  wplot.id = "fpWifi";
+  wifi.appendChild(wplot);
+
+  const recent = card("Recent check-ins", d.recent.length ? null : "None yet.");
+  if (d.recent.length) {
+    const table = mk("table", "fp-table");
+    const row = (cells, tag) => {
+      const tr = mk("tr");
+      cells.forEach((c, i) => tr.appendChild(mk(tag, i === 4 ? "fp-wide" : "", c)));
+      return tr;
+    };
+    table.appendChild(row(["When", "Why", "Battery", "Wi-Fi", "Awake"], "th"));
+    for (const r of d.recent) {
+      table.appendChild(row([fmtDayTime(r.at), WAKE_WORDS[r.why] || "—", r.battery_pct != null ? `${r.battery_pct}%` : "—", wifiWord(r.rssi) || "—", r.awake_ms ? `${Math.round(r.awake_ms / 1000)} s` : "—"], "td"));
+    }
+    recent.appendChild(table);
+  }
+
+  const details = card("Details");
+  const latest = state.adminData?.stats?.latest_firmware;
+  const bad = Object.entries(d.power?.bad_resets || {}).map(([k, n]) => `${n} ${k}`);
+  const gap = d.longest_gap_hours;
+  for (const [l, v] of [
+    ["Firmware", !f.firmware_version ? "—" : f.firmware_version === latest ? `v${f.firmware_version} (latest)` : `v${f.firmware_version} → v${latest} at its next check-in`],
+    ["New photo", every((f.refresh_hours || 24) * 60)],
+    ["Checks in between", f.checkin_minutes ? every(f.checkin_minutes) : "Off"],
+    ["Photos on the frame", String(f.cached_count ?? 0)],
+    ["Longest gap this week", gap == null ? "No check-ins this week" : gap < 1 ? "Under an hour" : `${Math.round(gap)} hour${Math.round(gap) === 1 ? "" : "s"}`],
+    ["Unexpected restarts", bad.length ? `${bad.join(", ")} this week` : "None this week"],
+  ]) {
+    const kv = mk("div", "fp-kv");
+    kv.append(mk("span", "", l), mk("span", "", v));
+    details.appendChild(kv);
+  }
+  const grid = mk("div", "fp-two");
+  grid.append(awake, wifi, recent, details);
+  body.appendChild(grid);
+  drawFrameCharts();
+  if (hadFocus) page.querySelector(`[data-fp="${hadFocus}"]`)?.focus({ preventScroll: true });
+}
+
+let fpResizeTimer = null;
+window.addEventListener("resize", () => {
+  clearTimeout(fpResizeTimer);
+  fpResizeTimer = setTimeout(drawFrameCharts, 150);
+});
 
 // ---------- Admin: People ----------
 const peopleUi = { circle: "all", open: null, openCircle: null, inviteHow: "link", inviteCircle: "" };

@@ -16,7 +16,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=72" />
+  <link rel="stylesheet" href="/static/styles.css?v=74" />
   <script type="module" src="/static/vendor/esp-web-tools-10.5.2/install-button.js"></script>
 </head>
 <body>
@@ -1295,6 +1295,7 @@
         </section>
 
         <section id="adminTabFleet" class="admin-panel">
+          <div id="fleetListView">
           <div class="fleet-filters" id="adminKpis" role="group" aria-label="Filter frames"></div>
           <div class="fleet-toolbar">
             <input type="search" id="adminFleetSearch" class="admin-filter-input" placeholder="Search frames" aria-label="Search frames by name, location, or claim code" />
@@ -1302,6 +1303,8 @@
           </div>
           <div class="fleet-list" id="adminFleetBody"></div>
           <p class="fleet-foot" id="adminFleetFoot"></p>
+          </div>
+          <div id="framePage" class="hidden"></div>
         </section>
 
         <div class="invite-panel hidden" id="invitePanel" role="region" aria-labelledby="inviteTitle">
@@ -1493,6 +1496,6 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=72"></script>
+  <script src="/static/app.js?v=74"></script>
 </body>
 </html>
