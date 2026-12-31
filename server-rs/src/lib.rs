@@ -165,6 +165,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/admin/users/{user_id}", patch(routes::api_admin_update_user))
         .route("/api/admin/users/{user_id}/frames", put(routes::api_admin_set_user_frames))
         .route("/api/admin/frames/{frame_id}/adoptable", post(routes::api_admin_toggle_adoptable))
+        .route("/api/admin/frames/{frame_id}/insights", get(routes::api_admin_frame_insights))
         .route("/api/admin/frames/{frame_id}/watch", put(routes::api_admin_watch_frame))
         .route("/api/client-errors", post(routes::api_client_error))
         // Segregated Friends, Board Notes & Threaded Comments
@@ -2953,6 +2954,28 @@ pub async fn run_self_tests() -> Result<(), String> {
             .unwrap();
         assert_eq!(row["battery"]["status"], "fast_drain", "{}", row["battery"]);
         assert!(row["battery"]["pct_per_day"].as_f64().unwrap() > 15.0);
+
+        // The frame's own page in Admin: same analysis plus the history, for admins only.
+        let insights = |id: &str, cookie: Option<&str>| {
+            let mut r = Request::builder().uri(format!("/api/admin/frames/{id}/insights"));
+            if let Some(c) = cookie {
+                r = r.header(header::COOKIE, c);
+            }
+            r.body(Body::empty()).unwrap()
+        };
+        assert_eq!(send(&app, insights(&bf.id, None)).await.0, StatusCode::UNAUTHORIZED);
+        let plain = state.db.create_invited_user("plain@example.com", "Plain Person", "user")?;
+        let plain_c = format!("{}={}", auth::SESSION_COOKIE, auth::create_session_cookie(&cfg, &plain.id));
+        assert_eq!(send(&app, insights(&bf.id, Some(&plain_c))).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(send(&app, insights("nope", Some(&sso_admin_cookie))).await.0, StatusCode::NOT_FOUND);
+        let (st, _, b) = send(&app, insights(&bf.id, Some(&sso_admin_cookie))).await;
+        assert_eq!(st, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["battery"]["status"], "fast_drain", "{v}");
+        assert_eq!(v["battery_points"].as_array().unwrap().len(), 14);
+        assert_eq!(v["recent"][0]["battery_pct"], 57);
+        assert!(v["longest_gap_hours"].as_f64().unwrap() >= 3.9, "{v}");
+        assert!(!String::from_utf8_lossy(&b).contains(&bf.token), "no device token in the page data");
 
         // Low battery: owner and admin both hear about it, once.
         let (st, _, _) = send(&app, tele(json!({ "battery_pct": 15, "battery_mv": 3600, "usb_power": false }))).await;

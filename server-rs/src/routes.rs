@@ -1027,6 +1027,21 @@ pub async fn api_admin_watch_frame(
     Ok(Json(json!({ "watch_offline": body.watch })))
 }
 
+/// One frame's battery, Wi-Fi and check-in history, for its page in Admin.
+pub async fn api_admin_frame_insights(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(frame_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    auth::require_admin(&headers, &state.cfg, &state.db).map_err(from_auth_err)?;
+    let frame = state
+        .db
+        .get_frame(&frame_id)
+        .map_err(db_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Frame not found"))?;
+    Ok(Json(state.db.frame_insights(&frame.id).map_err(db_err)?))
+}
+
 /// Runs every few minutes: pings admins once when a watched frame goes quiet.
 pub async fn check_silent_frames(state: &Arc<AppState>) {
     let admins = state.db.admin_user_ids().unwrap_or_default();
